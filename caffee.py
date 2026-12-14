@@ -67,6 +67,11 @@ except ImportError:
 # --- デフォルト設定 ---
 EDITOR_NAME = "CAFFEE"
 VERSION = "2.10.4"
+DEFAULT_AI_MODELS = {
+    "gemini": "gemini-3.5-flash-lite",
+    "openai": "gpt-4o-mini",
+    "claude": "claude-haiku-4-5-20251001",
+}
 DEFAULT_CONFIG = {
     "tab_width": 4,
     "history_limit": 50,
@@ -645,10 +650,14 @@ def load_ai_api_config():
     if os.path.exists(setting_file):
         try:
             with open(setting_file, 'r', encoding='utf-8') as f:
-                ai_config = json.load(f)
+                loaded_config = json.load(f)
+            if isinstance(loaded_config, dict):
+                ai_config = loaded_config
+            else:
+                load_error = "AI API Config load error: ai_api.json must contain a JSON object"
         except (json.JSONDecodeError, OSError) as e:
             load_error = f"AI API Config load error: {e}"
-            
+
     return ai_config, load_error
 
 
@@ -1831,6 +1840,8 @@ class Editor:
             self.set_status(config_error, timeout=5)
         elif load_err:
             self.set_status(load_err, timeout=5)
+        elif ai_api_error:
+            self.set_status(ai_api_error, timeout=5)
 
         # --- 起動画面制御 ---
         show_splash = self.config.get("show_splash", True)
@@ -2506,7 +2517,7 @@ class Editor:
         self.active_tab_idx = len(self.tabs) - 1
 
     def _get_context_for_ai(self):
-        """AIコマンド用のコンテキスト（選択範囲または全体）を取得"""
+        """AIコマンド用のコンテキスト（選択範囲）を取得"""
         sel = self.get_selection_range()
         if sel:
             start, end = sel
@@ -2521,6 +2532,51 @@ class Editor:
             return "\n".join(lines)
         return ""
 
+    def _get_ai_api_key(self, provider):
+        """AI APIキーを取得する。文字列でない値は未設定として扱う。"""
+        config = self.ai_api_config if isinstance(self.ai_api_config, dict) else {}
+        api_key = config.get(f"{provider}_api_key")
+        if isinstance(api_key, str) and api_key.strip():
+            return api_key.strip()
+        return None
+
+    def _get_ai_model(self, provider):
+        """AIモデル名を取得する。ai_api.jsonの<provider>_modelで上書き可能。"""
+        config = self.ai_api_config if isinstance(self.ai_api_config, dict) else {}
+        model = config.get(f"{provider}_model")
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+        return DEFAULT_AI_MODELS[provider]
+
+    def _build_ai_prompt(self, label, args):
+        """コマンド引数または入力プロンプトから、選択範囲付きプロンプトを作る。"""
+        prompt = " ".join(args).strip()
+        if not prompt:
+            prompt = self._prompt_for_input(f"{label} Prompt: ")
+        if not prompt:
+            return None
+        context = self._get_context_for_ai()
+        if context:
+            prompt += f"\n\nContext:\n{context}"
+        return prompt
+
+    def _format_ai_http_error(self, label, error):
+        """HTTPエラーレスポンスから、APIが返したメッセージを取り出す。"""
+        detail = ""
+        try:
+            body = error.read().decode('utf-8', errors='replace')
+            payload = json.loads(body)
+            api_error = payload.get("error") if isinstance(payload, dict) else None
+            if isinstance(api_error, dict):
+                detail = api_error.get("message") or api_error.get("status") or ""
+            elif isinstance(api_error, str):
+                detail = api_error
+        except Exception:
+            detail = ""
+        if not detail:
+            detail = str(error)
+        return f"{label} API Error: {detail[:200]}"
+
     def _show_ai_result(self, title, content):
         """AIの結果を新しいタブで表示"""
         lines = content.splitlines() if content else ["No response."]
@@ -2532,27 +2588,27 @@ class Editor:
 
     def _command_gemini(self, *args):
         """'gemini'コマンド: Gemini APIを呼び出す"""
-        api_key = self.ai_api_config.get("gemini_api_key")
+        api_key = self._get_ai_api_key("gemini")
         if not api_key:
             self.set_status("Error: gemini_api_key not found in .caffee_setting/ai_api.json", timeout=5)
             return
 
-        prompt = self._prompt_for_input("Gemini Prompt: ")
+        prompt = self._build_ai_prompt("Gemini", args)
         if not prompt:
             return
-
-        context = self._get_context_for_ai()
-        if context:
-            prompt += f"\n\nContext:\n{context}"
 
         self.set_status("Thinking (Gemini)...", timeout=10)
         self.redraw_screen()
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-lite:generateContent?key={api_key}"
+        model = self._get_ai_model("gemini")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         data = json.dumps({
             "contents": [{"parts": [{"text": prompt}]}]
         }).encode('utf-8')
-        req = urllib.request.Request(url, data=data, headers={'Content-Type': 'application/json'})
+        req = urllib.request.Request(url, data=data, headers={
+            'Content-Type': 'application/json',
+            'x-goog-api-key': api_key,
+        })
         
         max_retries = 3
         backoff_time = 5
@@ -2562,7 +2618,13 @@ class Editor:
                 with urllib.request.urlopen(req, timeout=15) as response:
                     result = json.loads(response.read().decode('utf-8'))
                     
-                text = result.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
+                candidates = result.get("candidates") or []
+                parts = []
+                if candidates and isinstance(candidates[0], dict):
+                    parts = (candidates[0].get("content") or {}).get("parts") or []
+                text = "".join(
+                    part.get("text", "") for part in parts if isinstance(part, dict)
+                )
                 self._show_ai_result("Gemini", text)
                 self.set_status("Gemini response received.", timeout=3)
                 return
@@ -2576,7 +2638,7 @@ class Editor:
                     else:
                         self.set_status("Gemini API Error: Rate limit exceeded (429 Too Many Requests). Please try again later.", timeout=5)
                 else:
-                    self.set_status(f"Gemini API Error: {e}", timeout=5)
+                    self.set_status(self._format_ai_http_error("Gemini", e), timeout=5)
                     return
             except Exception as e:
                 self.set_status(f"Gemini API Error: {e}", timeout=5)
@@ -2584,18 +2646,14 @@ class Editor:
 
     def _command_openai(self, *args):
         """'openai'コマンド: OpenAI APIを呼び出す"""
-        api_key = self.ai_api_config.get("openai_api_key")
+        api_key = self._get_ai_api_key("openai")
         if not api_key:
             self.set_status("Error: openai_api_key not found in .caffee_setting/ai_api.json", timeout=5)
             return
 
-        prompt = self._prompt_for_input("OpenAI Prompt: ")
+        prompt = self._build_ai_prompt("OpenAI", args)
         if not prompt:
             return
-
-        context = self._get_context_for_ai()
-        if context:
-            prompt += f"\n\nContext:\n{context}"
 
         self.set_status("Thinking (OpenAI)...", timeout=10)
         self.redraw_screen()
@@ -2603,7 +2661,7 @@ class Editor:
         try:
             url = "https://api.openai.com/v1/chat/completions"
             data = json.dumps({
-                "model": "gpt-4o-mini",
+                "model": self._get_ai_model("openai"),
                 "messages": [{"role": "user", "content": prompt}]
             }).encode('utf-8')
             req = urllib.request.Request(url, data=data, headers={
@@ -2614,26 +2672,27 @@ class Editor:
             with urllib.request.urlopen(req, timeout=15) as response:
                 result = json.loads(response.read().decode('utf-8'))
                 
-            text = result.get("choices", [{}])[0].get("message", {}).get("content", "")
+            choices = result.get("choices") or []
+            text = ""
+            if choices and isinstance(choices[0], dict):
+                text = (choices[0].get("message") or {}).get("content") or ""
             self._show_ai_result("OpenAI", text)
             self.set_status("OpenAI response received.", timeout=3)
+        except urllib.error.HTTPError as e:
+            self.set_status(self._format_ai_http_error("OpenAI", e), timeout=5)
         except Exception as e:
             self.set_status(f"OpenAI API Error: {e}", timeout=5)
 
     def _command_claude(self, *args):
         """'claude'コマンド: Anthropic APIを呼び出す"""
-        api_key = self.ai_api_config.get("claude_api_key")
+        api_key = self._get_ai_api_key("claude")
         if not api_key:
             self.set_status("Error: claude_api_key not found in .caffee_setting/ai_api.json", timeout=5)
             return
 
-        prompt = self._prompt_for_input("Claude Prompt: ")
+        prompt = self._build_ai_prompt("Claude", args)
         if not prompt:
             return
-
-        context = self._get_context_for_ai()
-        if context:
-            prompt += f"\n\nContext:\n{context}"
 
         self.set_status("Thinking (Claude)...", timeout=10)
         self.redraw_screen()
@@ -2641,7 +2700,7 @@ class Editor:
         try:
             url = "https://api.anthropic.com/v1/messages"
             data = json.dumps({
-                "model": "claude-3-5-haiku-20241022",
+                "model": self._get_ai_model("claude"),
                 "max_tokens": 1024,
                 "messages": [{"role": "user", "content": prompt}]
             }).encode('utf-8')
@@ -2654,9 +2713,16 @@ class Editor:
             with urllib.request.urlopen(req, timeout=15) as response:
                 result = json.loads(response.read().decode('utf-8'))
                 
-            text = result.get("content", [{}])[0].get("text", "")
+            blocks = result.get("content") or []
+            text = "".join(
+                block.get("text", "")
+                for block in blocks
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
             self._show_ai_result("Claude", text)
             self.set_status("Claude response received.", timeout=3)
+        except urllib.error.HTTPError as e:
+            self.set_status(self._format_ai_http_error("Claude", e), timeout=5)
         except Exception as e:
             self.set_status(f"Claude API Error: {e}", timeout=5)
 
