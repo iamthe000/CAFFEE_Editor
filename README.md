@@ -245,6 +245,10 @@ To use the AI commands (`:gemini`, `:openai`, `:claude`), you must configure you
 }
 ```
 
+You can pass the prompt directly, for example `:openai Explain this code`, or run the command without arguments and enter the prompt when asked. If text is selected, the selection is sent as context.
+
+The default models are `gemini-3.5-flash-lite`, `gpt-4o-mini`, and `claude-haiku-4-5-20251001`. You can override them by adding `gemini_model`, `openai_model`, and/or `claude_model` to the same JSON file.
+
 ---
 
 ## ☕ CAFFEINE Macro Language

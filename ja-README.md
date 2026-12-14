@@ -246,6 +246,10 @@ AIコマンド（`:gemini`, `:openai`, `:claude`）を使用するには、API�
 }
 ```
 
+`:openai このコードを説明して` のようにプロンプトを直接渡すことも、引数なしで実行して入力プロンプトから入力することもできます。テキストを選択している場合は、その選択範囲がコンテキストとして送信されます。
+
+デフォルトのモデルは `gemini-3.5-flash-lite`、`gpt-4o-mini`、`claude-haiku-4-5-20251001` です。同じJSONファイルに `gemini_model`、`openai_model`、`claude_model` を追加すると上書きできます。
+
 ---
 
 ## ☕ CAFFEINE マクロ言語
