@@ -15,7 +15,6 @@ import subprocess
 import time
 import urllib.request
 import platform
-import io
 
 from caffee_text import (
     format_csv_to_table,
