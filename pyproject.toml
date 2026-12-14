@@ -39,6 +39,6 @@ caffee = "caffee:start_app"
 path = "caffee.py"
 
 [tool.hatch.build.targets.wheel]
-include = ["/caffee.py"]
+include = ["/caffee.py", "/caffee_text.py"]
 
 
