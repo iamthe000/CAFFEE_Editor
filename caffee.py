@@ -38,6 +38,7 @@ CTRL_L = 12 # Next Tab
 CTRL_N = 14
 CTRL_O = 15
 CTRL_P = 16
+CTRL_Q = 17
 CTRL_R = 18
 CTRL_S = 19 # New Tab / Start Screen
 CTRL_T = 20
@@ -65,7 +66,12 @@ except ImportError:
 
 # --- デフォルト設定 ---
 EDITOR_NAME = "CAFFEE"
-VERSION = "2.10.4"
+VERSION = "2.10.5"
+DEFAULT_AI_MODELS = {
+    "gemini": "gemini-3.5-flash-lite",
+    "openai": "gpt-4o-mini",
+    "claude": "claude-haiku-4-5-20251001",
+}
 DEFAULT_CONFIG = {
     "tab_width": 4,
     "history_limit": 50,
@@ -308,6 +314,7 @@ DEFAULT_KEYBINDINGS = {
     "comment": {"key": "^/", "label": "Comment"},
     "explorer": {"key": "^F", "label": "Explorer"},
     "terminal": {"key": "^N", "label": "Terminal"},
+    "line_home": {"key": "^Q", "label": "LineHome"},
     "line_end": {"key": "^E", "label": "LineEnd"},
     "command": {"key": "^P", "label": "Command"},
     "diff": {"key": "^D", "label": "Diff"},
@@ -632,6 +639,26 @@ def load_config():
             load_error = f"Config load error: {e}"
             
     return user_config, load_error
+
+def load_ai_api_config():
+    """AI API設定ファイル(ai_api.json)を読み込む"""
+    setting_dir = get_config_dir()
+    setting_file = os.path.join(setting_dir, "ai_api.json")
+    ai_config = {}
+    load_error = None
+
+    if os.path.exists(setting_file):
+        try:
+            with open(setting_file, 'r', encoding='utf-8') as f:
+                loaded_config = json.load(f)
+            if isinstance(loaded_config, dict):
+                ai_config = loaded_config
+            else:
+                load_error = "AI API Config load error: ai_api.json must contain a JSON object"
+        except (json.JSONDecodeError, OSError) as e:
+            load_error = f"AI API Config load error: {e}"
+
+    return ai_config, load_error
 
 
 class Buffer:
@@ -1691,6 +1718,9 @@ class Editor:
             self.config["templates"].update(user_config.pop("templates"))
         self.config.update(user_config)
 
+        # AI API設定をロード
+        self.ai_api_config, ai_api_error = load_ai_api_config()
+
         self.vim_mode = self.config.get("vim_mode", False)
         self.vim_state = 'normal' if self.vim_mode else 'insert'
         self.vim_last_key = None
@@ -1796,6 +1826,9 @@ class Editor:
             'template': self._command_template,
             'macro': self._command_macro,
             'csv': self._command_csv,
+            'gemini': self._command_gemini,
+            'openai': self._command_openai,
+            'claude': self._command_claude
         }
 
         self.init_colors()
@@ -1807,6 +1840,8 @@ class Editor:
             self.set_status(config_error, timeout=5)
         elif load_err:
             self.set_status(load_err, timeout=5)
+        elif ai_api_error:
+            self.set_status(ai_api_error, timeout=5)
 
         # --- 起動画面制御 ---
         show_splash = self.config.get("show_splash", True)
@@ -2480,6 +2515,216 @@ class Editor:
 
         self.tabs.append(new_tab)
         self.active_tab_idx = len(self.tabs) - 1
+
+    def _get_context_for_ai(self):
+        """AIコマンド用のコンテキスト（選択範囲）を取得"""
+        sel = self.get_selection_range()
+        if sel:
+            start, end = sel
+            lines = []
+            if start[0] == end[0]:
+                lines.append(self.buffer.lines[start[0]][start[1]:end[1]])
+            else:
+                lines.append(self.buffer.lines[start[0]][start[1]:])
+                for i in range(start[0] + 1, end[0]):
+                    lines.append(self.buffer.lines[i])
+                lines.append(self.buffer.lines[end[0]][:end[1]])
+            return "\n".join(lines)
+        return ""
+
+    def _get_ai_api_key(self, provider):
+        """AI APIキーを取得する。文字列でない値は未設定として扱う。"""
+        config = self.ai_api_config if isinstance(self.ai_api_config, dict) else {}
+        api_key = config.get(f"{provider}_api_key")
+        if isinstance(api_key, str) and api_key.strip():
+            return api_key.strip()
+        return None
+
+    def _get_ai_model(self, provider):
+        """AIモデル名を取得する。ai_api.jsonの<provider>_modelで上書き可能。"""
+        config = self.ai_api_config if isinstance(self.ai_api_config, dict) else {}
+        model = config.get(f"{provider}_model")
+        if isinstance(model, str) and model.strip():
+            return model.strip()
+        return DEFAULT_AI_MODELS[provider]
+
+    def _build_ai_prompt(self, label, args):
+        """コマンド引数または入力プロンプトから、選択範囲付きプロンプトを作る。"""
+        prompt = " ".join(args).strip()
+        if not prompt:
+            prompt = self._prompt_for_input(f"{label} Prompt: ")
+        if not prompt:
+            return None
+        context = self._get_context_for_ai()
+        if context:
+            prompt += f"\n\nContext:\n{context}"
+        return prompt
+
+    def _format_ai_http_error(self, label, error):
+        """HTTPエラーレスポンスから、APIが返したメッセージを取り出す。"""
+        detail = ""
+        try:
+            body = error.read().decode('utf-8', errors='replace')
+            payload = json.loads(body)
+            api_error = payload.get("error") if isinstance(payload, dict) else None
+            if isinstance(api_error, dict):
+                detail = api_error.get("message") or api_error.get("status") or ""
+            elif isinstance(api_error, str):
+                detail = api_error
+        except Exception:
+            detail = ""
+        if not detail:
+            detail = str(error)
+        return f"{label} API Error: {detail[:200]}"
+
+    def _show_ai_result(self, title, content):
+        """AIの結果を新しいタブで表示"""
+        lines = content.splitlines() if content else ["No response."]
+        ai_tab_name = f"ai://{title}"
+        new_tab = EditorTab(Buffer(lines), ai_tab_name, self.syntax_rules.get(".txt"), None)
+        new_tab.read_only = True
+        self.tabs.append(new_tab)
+        self.active_tab_idx = len(self.tabs) - 1
+
+    def _command_gemini(self, *args):
+        """'gemini'コマンド: Gemini APIを呼び出す"""
+        api_key = self._get_ai_api_key("gemini")
+        if not api_key:
+            self.set_status("Error: gemini_api_key not found in .caffee_setting/ai_api.json", timeout=5)
+            return
+
+        prompt = self._build_ai_prompt("Gemini", args)
+        if not prompt:
+            return
+
+        self.set_status("Thinking (Gemini)...", timeout=10)
+        self.redraw_screen()
+
+        model = self._get_ai_model("gemini")
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        data = json.dumps({
+            "contents": [{"parts": [{"text": prompt}]}]
+        }).encode('utf-8')
+        req = urllib.request.Request(url, data=data, headers={
+            'Content-Type': 'application/json',
+            'x-goog-api-key': api_key,
+        })
+        
+        max_retries = 3
+        backoff_time = 5
+
+        for attempt in range(max_retries):
+            try:
+                with urllib.request.urlopen(req, timeout=15) as response:
+                    result = json.loads(response.read().decode('utf-8'))
+                    
+                candidates = result.get("candidates") or []
+                parts = []
+                if candidates and isinstance(candidates[0], dict):
+                    parts = (candidates[0].get("content") or {}).get("parts") or []
+                text = "".join(
+                    part.get("text", "") for part in parts if isinstance(part, dict)
+                )
+                self._show_ai_result("Gemini", text)
+                self.set_status("Gemini response received.", timeout=3)
+                return
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    if attempt < max_retries - 1:
+                        self.set_status(f"Gemini API: Rate limit hit, retrying in {backoff_time}s...", timeout=backoff_time)
+                        self.redraw_screen()
+                        time.sleep(backoff_time)
+                        backoff_time *= 2
+                    else:
+                        self.set_status("Gemini API Error: Rate limit exceeded (429 Too Many Requests). Please try again later.", timeout=5)
+                else:
+                    self.set_status(self._format_ai_http_error("Gemini", e), timeout=5)
+                    return
+            except Exception as e:
+                self.set_status(f"Gemini API Error: {e}", timeout=5)
+                return
+
+    def _command_openai(self, *args):
+        """'openai'コマンド: OpenAI APIを呼び出す"""
+        api_key = self._get_ai_api_key("openai")
+        if not api_key:
+            self.set_status("Error: openai_api_key not found in .caffee_setting/ai_api.json", timeout=5)
+            return
+
+        prompt = self._build_ai_prompt("OpenAI", args)
+        if not prompt:
+            return
+
+        self.set_status("Thinking (OpenAI)...", timeout=10)
+        self.redraw_screen()
+
+        try:
+            url = "https://api.openai.com/v1/chat/completions"
+            data = json.dumps({
+                "model": self._get_ai_model("openai"),
+                "messages": [{"role": "user", "content": prompt}]
+            }).encode('utf-8')
+            req = urllib.request.Request(url, data=data, headers={
+                'Content-Type': 'application/json',
+                'Authorization': f'Bearer {api_key}'
+            })
+            
+            with urllib.request.urlopen(req, timeout=15) as response:
+                result = json.loads(response.read().decode('utf-8'))
+                
+            choices = result.get("choices") or []
+            text = ""
+            if choices and isinstance(choices[0], dict):
+                text = (choices[0].get("message") or {}).get("content") or ""
+            self._show_ai_result("OpenAI", text)
+            self.set_status("OpenAI response received.", timeout=3)
+        except urllib.error.HTTPError as e:
+            self.set_status(self._format_ai_http_error("OpenAI", e), timeout=5)
+        except Exception as e:
+            self.set_status(f"OpenAI API Error: {e}", timeout=5)
+
+    def _command_claude(self, *args):
+        """'claude'コマンド: Anthropic APIを呼び出す"""
+        api_key = self._get_ai_api_key("claude")
+        if not api_key:
+            self.set_status("Error: claude_api_key not found in .caffee_setting/ai_api.json", timeout=5)
+            return
+
+        prompt = self._build_ai_prompt("Claude", args)
+        if not prompt:
+            return
+
+        self.set_status("Thinking (Claude)...", timeout=10)
+        self.redraw_screen()
+
+        try:
+            url = "https://api.anthropic.com/v1/messages"
+            data = json.dumps({
+                "model": self._get_ai_model("claude"),
+                "max_tokens": 1024,
+                "messages": [{"role": "user", "content": prompt}]
+            }).encode('utf-8')
+            req = urllib.request.Request(url, data=data, headers={
+                'Content-Type': 'application/json',
+                'x-api-key': api_key,
+                'anthropic-version': '2023-06-01'
+            })
+            
+            with urllib.request.urlopen(req, timeout=15) as response:
+                result = json.loads(response.read().decode('utf-8'))
+                
+            blocks = result.get("content") or []
+            text = "".join(
+                block.get("text", "")
+                for block in blocks
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+            self._show_ai_result("Claude", text)
+            self.set_status("Claude response received.", timeout=3)
+        except urllib.error.HTTPError as e:
+            self.set_status(self._format_ai_http_error("Claude", e), timeout=5)
+        except Exception as e:
+            self.set_status(f"Claude API Error: {e}", timeout=5)
 
     def _command_csv(self, *args):
         """'csv' command: Show a table preview of the current CSV buffer."""
@@ -4743,7 +4988,11 @@ class Editor:
                     self.set_status("Mark Set", timeout=2)
             elif key_code == CTRL_G: self.goto_line()
             elif key_code == CTRL_A: self.select_all()
+            elif key_code == CTRL_Q:
+                self.suggestion_active = False
+                self.move_cursor(self.cursor_y, 0, update_desired_x=True)
             elif key_code == CTRL_E: 
+                self.suggestion_active = False
                 self.move_cursor(self.cursor_y, len(self.buffer.lines[self.cursor_y]), update_desired_x=True)
             elif key_code == CTRL_SLASH: self.toggle_comment()
             elif key_code == CTRL_Y: self.delete_line()
@@ -4768,6 +5017,12 @@ class Editor:
             elif key_code == curses.KEY_RIGHT:
                 self.suggestion_active = False
                 self.move_cursor(self.cursor_y, self.cursor_x + 1, update_desired_x=True)
+            elif key_code == curses.KEY_HOME:
+                self.suggestion_active = False
+                self.move_cursor(self.cursor_y, 0, update_desired_x=True)
+            elif key_code == curses.KEY_END:
+                self.suggestion_active = False
+                self.move_cursor(self.cursor_y, len(self.buffer.lines[self.cursor_y]), update_desired_x=True)
             elif key_code == curses.KEY_PPAGE:
                 self.suggestion_active = False
                 self.move_cursor(self.cursor_y - self.get_edit_height(), self.cursor_x, update_desired_x=True)

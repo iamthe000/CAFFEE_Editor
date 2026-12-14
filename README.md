@@ -9,6 +9,7 @@
 </div>
 
 <div align="center">
+ PyPI total downloads exceeded 20K! 🎉<br>
  PyPI total downloads exceeded 10K! 🎉<br>
  PyPI total downloads exceeded 5K! 🎉
     
@@ -136,6 +137,7 @@ For significantly faster startup, compile with Nuitka. See the [Nuitka Compilati
 |-----|--------|
 | `Ctrl+W` | Search (with regex support) |
 | `Ctrl+G` | Go to line number |
+| `Ctrl+Q` | Move to beginning of line |
 | `Ctrl+E` | Move to end of line |
 | `Ctrl+A` | Select all / Clear selection |
 | `Ctrl+6` | Set/Unset mark (selection start) |
@@ -149,7 +151,7 @@ For significantly faster startup, compile with Nuitka. See the [Nuitka Compilati
 | `Ctrl+T` | Insert template |
 | `Ctrl+B` | Build/Run current file |
 | `Ctrl+D` | Show Git diff for the current file |
-| `Ctrl+P` | Enter Command Mode |
+| `Ctrl+P` | Enter Command Mode (or Open Plugin Manager on Start Screen) |
 | `Esc` | Return to editor from panels |
 
 ---
@@ -182,6 +184,9 @@ Press `Ctrl+P` to enter Command Mode, then type a command and press Enter.
 | `template <lang>` | | Insert a template for the specified language. |
 | `macro <file>` | | Execute a CAFFEINE macro file. |
 | `csv` | | Show a formatted table preview of the current CSV buffer. |
+| `gemini <prompt>` | | Ask Google's Gemini AI a question using the buffer as context. |
+| `openai <prompt>` | | Ask OpenAI's ChatGPT a question using the buffer as context. |
+| `claude <prompt>` | | Ask Anthropic's Claude AI a question using the buffer as context. |
 
 ---
 
@@ -228,6 +233,21 @@ User settings are stored in `~/.caffee_setting/setting.json`. You can edit this 
 - **`explorer_show_details`**: Show file size and modification date in the explorer.
 - **`displayed_keybindings`**: Customize which keybindings appear in the footer bar.
 - **`colors`**: Comprehensive color customization for all UI elements.
+
+### AI Configuration
+To use the AI commands (`:gemini`, `:openai`, `:claude`), you must configure your API keys. Create a file named `~/.caffee_setting/ai_api.json` with the following format:
+
+```json
+{
+  "gemini_api_key": "your_google_gemini_api_key",
+  "openai_api_key": "your_openai_api_key",
+  "claude_api_key": "your_anthropic_claude_api_key"
+}
+```
+
+You can pass the prompt directly, for example `:openai Explain this code`, or run the command without arguments and enter the prompt when asked. If text is selected, the selection is sent as context.
+
+The default models are `gemini-3.5-flash-lite`, `gpt-4o-mini`, and `claude-haiku-4-5-20251001`. You can override them by adding `gemini_model`, `openai_model`, and/or `claude_model` to the same JSON file.
 
 ---
 

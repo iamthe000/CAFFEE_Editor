@@ -9,6 +9,7 @@
 </div>
 
 <div align="center">
+【祝】PyPI 全期間でのダウンロードが2万を超えました🎉<br>
 【祝】PyPI 全期間でのダウンロードが1万を超えました🎉<br>
 【祝】PyPI 全期間でのダウンロードが5千を超えました🎉
 
@@ -138,6 +139,7 @@ pip install caffee --upgrade
 |-----|------|
 | `Ctrl+W` | 検索（正規表現サポート） |
 | `Ctrl+G` | 行番号へジャンプ |
+| `Ctrl+Q` | 行頭へ移動 |
 | `Ctrl+E` | 行末へ移動 |
 | `Ctrl+A` | 全選択 / 選択解除 |
 | `Ctrl+6` | マークを設定/解除 |
@@ -151,7 +153,7 @@ pip install caffee --upgrade
 | `Ctrl+T` | テンプレートを挿入 |
 | `Ctrl+B` | 現在のファイルをビルド/実行 |
 | `Ctrl+D` | 現在のファイルのGit差分を表示 |
-| `Ctrl+P` | コマンドモードに入る |
+| `Ctrl+P` | コマンドモードに入る（スタート画面ではプラグインマネージャーを開く） |
 | `Esc` | パネルからエディタに戻る |
 
 ---
@@ -184,6 +186,9 @@ pip install caffee --upgrade
 | `template <lang>` | | 指定した言語のテンプレートを挿入する。 |
 | `macro <file>` | | CAFFEINE マクロファイルを実行する。 |
 | `csv` | | 現在のCSVバッファを整形されたテーブル形式でプレビュー表示する。 |
+| `gemini <prompt>` | | 現在のバッファをコンテキストにしてGoogleのGemini AIに質問する。 |
+| `openai <prompt>` | | 現在のバッファをコンテキストにしてOpenAIのChatGPTに質問する。 |
+| `claude <prompt>` | | 現在のバッファをコンテキストにしてAnthropicのClaude AIに質問する。 |
 
 ---
 
@@ -229,6 +234,21 @@ pip install caffee --upgrade
 - **`explorer_show_details`**: エクスプローラーでファイルサイズと更新日時を表示。
 - **`displayed_keybindings`**: フッターバーに表示するキーバインドをカスタマイズ。
 - **`colors`**: すべてのUI要素の包括的な色カスタマイズ。
+
+### AI 設定
+AIコマンド（`:gemini`, `:openai`, `:claude`）を使用するには、APIキーの設定が必要です。以下のフォーマットで `~/.caffee_setting/ai_api.json` というファイルを作成してください。
+
+```json
+{
+  "gemini_api_key": "あなたのGoogle_GeminiのAPIキー",
+  "openai_api_key": "あなたのOpenAIのAPIキー",
+  "claude_api_key": "あなたのAnthropic_ClaudeのAPIキー"
+}
+```
+
+`:openai このコードを説明して` のようにプロンプトを直接渡すことも、引数なしで実行して入力プロンプトから入力することもできます。テキストを選択している場合は、その選択範囲がコンテキストとして送信されます。
+
+デフォルトのモデルは `gemini-3.5-flash-lite`、`gpt-4o-mini`、`claude-haiku-4-5-20251001` です。同じJSONファイルに `gemini_model`、`openai_model`、`claude_model` を追加すると上書きできます。
 
 ---
 
