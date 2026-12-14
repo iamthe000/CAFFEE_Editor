@@ -9,14 +9,12 @@ import glob
 import datetime
 import shutil
 import traceback
-import unicodedata
 import select
 import difflib
 import subprocess
 import time
 import urllib.request
 import platform
-import csv
 import io
 
 from caffee_text import (
