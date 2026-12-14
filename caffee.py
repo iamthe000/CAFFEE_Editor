@@ -66,7 +66,7 @@ except ImportError:
 
 # --- デフォルト設定 ---
 EDITOR_NAME = "CAFFEE"
-VERSION = "2.10.4"
+VERSION = "2.10.5"
 DEFAULT_AI_MODELS = {
     "gemini": "gemini-3.5-flash-lite",
     "openai": "gpt-4o-mini",
