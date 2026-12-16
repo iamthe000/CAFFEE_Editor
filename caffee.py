@@ -26,6 +26,18 @@ from caffee_text import (
 )
 from caffee_constants import DEFAULT_KEYBINDINGS, EDITOR_NAME, VERSION
 from caffee_draw import EditorDrawMixin
+from caffee_features import (
+    AUTO_CLOSE_PAIRS,
+    add_recent_file,
+    bracket_at_cursor,
+    duplicate_line,
+    fuzzy_filter,
+    list_files_for_fuzzy,
+    load_recent_files,
+    load_session,
+    move_line,
+    save_session,
+)
 
 # --- 定数定義 (Key Codes) ---
 CTRL_A = 1
@@ -96,6 +108,11 @@ DEFAULT_CONFIG = {
     "show_relative_linenum": False, # 相対行数を表示するか
     "show_breadcrumb": True, # ファイルパスやシンボルを表示するか
     "vim_mode": False, # vimモードを有効にするか
+    "session_restore": True, # 前回開いていたタブを復元するか
+    "autosave": False, # 自動保存を有効にするか
+    "autosave_interval": 30, # 自動保存の間隔(秒)
+    "auto_close_brackets": True, # 括弧・クォートを自動で閉じるか
+    "show_char_count": True, # ステータスバーに文字数を表示するか
     # --------------------------
     # --- Keybinding Display ---
     "displayed_keybindings": [
@@ -1720,6 +1737,17 @@ class Editor(EditorDrawMixin):
         # 最初のタブの履歴初期化
         self.save_history(init=True)
 
+        # --- セッション復元 / 最近開いたファイル / 自動保存 ---
+        self._session_path = os.path.join(get_config_dir(), "session.json")
+        self._recent_path = os.path.join(get_config_dir(), "recent.json")
+        self._last_session_save = 0.0
+        self._last_autosave = time.time()
+        self._session_restored = False
+        if filename:
+            add_recent_file(self._recent_path, filename)
+        elif self.config.get("session_restore", True):
+            self._restore_session()
+
         # レイアウト管理
         self.menu_height = 1
         self.status_height = 1
@@ -1801,7 +1829,13 @@ class Editor(EditorDrawMixin):
             'csv': self._command_csv,
             'gemini': self._command_gemini,
             'openai': self._command_openai,
-            'claude': self._command_claude
+            'claude': self._command_claude,
+            'recent': self._command_recent,
+            'ff': self._command_fuzzy_open,
+            'fuzzy': self._command_fuzzy_open,
+            'dup': lambda: self.duplicate_current_line(1),
+            'moveup': lambda: self.move_current_line(-1),
+            'movedown': lambda: self.move_current_line(1)
         }
 
         self.init_colors()
@@ -1821,13 +1855,13 @@ class Editor(EditorDrawMixin):
         
         if show_splash:
             # 1. ファイルなし & スタートスクリーンモードONの場合 -> インタラクティブ待機
-            if not filename and self.config.get("start_screen_mode", False):
+            if not filename and not self._session_restored and self.config.get("start_screen_mode", False):
                 self.run_interactive_start_screen()
             # 2. それ以外 (ファイル指定あり or モードOFF) -> 通常のスプラッシュ (時間指定)
             else:
                 duration = self.config.get("splash_duration", 2000)
                 # ファイルなしでモードOFFなら待機、ファイルありなら一定時間
-                if not filename:
+                if not filename and not self._session_restored:
                     self.show_start_screen(duration_ms=None, interactive=False)
                 else:
                     self.show_start_screen(duration_ms=duration, interactive=False)
@@ -3279,6 +3313,12 @@ class Editor(EditorDrawMixin):
             elif ch == CTRL_F:
                 self.active_pane = 'full_screen_explorer'
                 break
+            elif ord('1') <= ch <= ord('5'):
+                recent = load_recent_files(self._recent_path)[:5]
+                idx = ch - ord('1')
+                if idx < len(recent):
+                    self._command_open(recent[idx])
+                break
             elif ch != -1:
                 # 任意のキーでエディタへ
                 break
@@ -3361,6 +3401,13 @@ class Editor(EditorDrawMixin):
             menu_y = my + len(logo) + 4
             menu_text = "[^F] File Explorer [^S] Settings [^P] Plugins [Any Key] Empty Buffer"
             self.safe_addstr(menu_y, max(0, mx - len(menu_text)//2), menu_text, curses.color_pair(3))
+            recent = load_recent_files(self._recent_path)[:5]
+            if recent:
+                self.safe_addstr(menu_y + 2, max(0, mx - 30), "Recent files:", curses.color_pair(3) | curses.A_BOLD)
+                for i, path in enumerate(recent):
+                    label = f"[{i + 1}] {path}"
+                    self.safe_addstr(menu_y + 3 + i, max(0, mx - 30),
+                                     truncate_to_width(label, 60), curses.color_pair(3))
         
         # --- 通常のメッセージ ---
         elif not duration_ms:
@@ -3867,6 +3914,7 @@ class Editor(EditorDrawMixin):
             
             self.current_syntax_rules = self.detect_syntax(self.filename)
             self.modified = False
+            add_recent_file(self._recent_path, self.filename)
             self._update_tab_git_status(self.current_tab)
             self.save_history(init=True)
             self.set_status(f"Saved {len(self.buffer)} lines to {self.filename}.", timeout=3)
@@ -4012,6 +4060,7 @@ class Editor(EditorDrawMixin):
             self.tabs.append(new_tab)
             self.active_tab_idx = len(self.tabs) - 1
             self.save_history(init=True)
+            add_recent_file(self._recent_path, filename)
             self.set_status(f"Opened {filename}", timeout=3)
         else:
             self.set_status(err, timeout=4)
@@ -4334,8 +4383,226 @@ class Editor(EditorDrawMixin):
 
     # -----------------------------
 
+    # --- セッション復元 / 最近開いたファイル / 自動保存 ---
+    def _restore_session(self):
+        """前回終了時に開いていたタブを復元する。"""
+        session = load_session(self._session_path)
+        if not session:
+            return
+        restored = []
+        for entry in session["tabs"]:
+            filename = entry["filename"]
+            lines, err = self.load_file(filename)
+            if err:
+                continue
+            try:
+                mtime = os.path.getmtime(filename)
+            except OSError:
+                mtime = None
+            tab = EditorTab(Buffer(lines), filename, self.detect_syntax(filename), mtime)
+            tab.cursor_y = max(0, min(entry.get("cursor_y", 0), len(lines) - 1))
+            tab.cursor_x = max(0, min(entry.get("cursor_x", 0), len(lines[tab.cursor_y])))
+            tab.scroll_offset = max(0, entry.get("scroll_offset", 0))
+            tab.desired_x = tab.cursor_x
+            self._update_tab_git_status(tab)
+            restored.append(tab)
+        if not restored:
+            return
+        self.tabs = restored
+        self.active_tab_idx = min(session["active_idx"], len(restored) - 1)
+        self._session_restored = True
+        self.save_history(init=True)
+
+    def _save_session_now(self):
+        if not self.config.get("session_restore", True):
+            return
+        tabs = [
+            {
+                "filename": tab.filename,
+                "cursor_y": tab.cursor_y,
+                "cursor_x": tab.cursor_x,
+                "scroll_offset": tab.scroll_offset,
+            }
+            for tab in self.tabs
+        ]
+        save_session(self._session_path, tabs, self.active_tab_idx)
+        self._last_session_save = time.time()
+
+    def _maybe_autosave(self):
+        """自動保存が有効で間隔を過ぎていれば、変更のあるタブを保存する。"""
+        if not self.config.get("autosave", False):
+            return
+        interval = self.config.get("autosave_interval", 30)
+        now = time.time()
+        if now - self._last_autosave < interval:
+            return
+        self._last_autosave = now
+        current = self.active_tab_idx
+        for idx, tab in enumerate(self.tabs):
+            if tab.modified and tab.filename and not tab.read_only:
+                self.active_tab_idx = idx
+                self.save_file()
+                self.set_status(f"Autosaved {tab.filename}", timeout=2)
+        self.active_tab_idx = current
+
+    # --- 行の複製 / 移動 ---
+    def duplicate_current_line(self, direction=1):
+        if self.current_tab.read_only:
+            return
+        self.save_history()
+        new_y = duplicate_line(self.buffer.lines, self.cursor_y, direction)
+        self.move_cursor(new_y, self.cursor_x, update_desired_x=True)
+        self.modified = True
+
+    def move_current_line(self, direction):
+        if self.current_tab.read_only:
+            return
+        self.save_history()
+        new_y = move_line(self.buffer.lines, self.cursor_y, direction)
+        self.move_cursor(new_y, self.cursor_x, update_desired_x=True)
+        self.modified = True
+
+    # --- 最近開いたファイル / ファジーファイルオープン ---
+    def _command_recent(self):
+        recent = load_recent_files(self._recent_path)
+        if not recent:
+            self.set_status("No recent files.", timeout=3)
+            return
+        choice = self._select_from_list("--- Recent Files ---", recent)
+        if choice is not None:
+            self._command_open(choice)
+
+    def _command_fuzzy_open(self, query=None):
+        files = list_files_for_fuzzy(".")
+        if not files:
+            self.set_status("No files found.", timeout=3)
+            return
+        choice = self._fuzzy_select(files, initial_query=query or "")
+        if choice is not None:
+            self._command_open(choice)
+
+    def _select_from_list(self, title, items):
+        """リストから1件選ばせる。選択された項目か None を返す。"""
+        selected = 0
+        while True:
+            self.stdscr.erase()
+            self.height, self.width = self.stdscr.getmaxyx()
+            self.safe_addstr(1, 2, title, curses.color_pair(1) | curses.A_BOLD)
+            max_items = max(1, self.height - 4)
+            offset = 0
+            if selected >= max_items:
+                offset = selected - max_items + 1
+            for i in range(max_items):
+                idx = offset + i
+                if idx >= len(items):
+                    break
+                attr = curses.color_pair(1) | curses.A_REVERSE if idx == selected else curses.color_pair(1)
+                self.safe_addstr(3 + i, 2, f" {items[idx]} ", attr)
+            self.safe_addstr(self.height - 1, 2, "[Up/Down] Select  [Enter] Open  [Esc] Cancel", curses.color_pair(3))
+            self.stdscr.refresh()
+            try:
+                ch = self.stdscr.getch()
+            except curses.error:
+                continue
+            if ch == curses.KEY_UP:
+                selected = (selected - 1) % len(items)
+            elif ch == curses.KEY_DOWN:
+                selected = (selected + 1) % len(items)
+            elif ch in (KEY_ENTER, KEY_RETURN):
+                return items[selected]
+            elif ch == KEY_ESC or ch == CTRL_C:
+                return None
+
+    def _fuzzy_select(self, files, initial_query=""):
+        """入力で絞り込みながらファイルを選ばせる。"""
+        query = initial_query
+        selected = 0
+        while True:
+            matches = fuzzy_filter(query, files, limit=200)
+            if selected >= len(matches):
+                selected = max(0, len(matches) - 1)
+            self.stdscr.erase()
+            self.height, self.width = self.stdscr.getmaxyx()
+            self.safe_addstr(1, 2, f"Fuzzy open: {query}", curses.color_pair(1) | curses.A_BOLD)
+            max_items = max(1, self.height - 5)
+            offset = 0
+            if selected >= max_items:
+                offset = selected - max_items + 1
+            for i in range(max_items):
+                idx = offset + i
+                if idx >= len(matches):
+                    break
+                attr = curses.color_pair(1) | curses.A_REVERSE if idx == selected else curses.color_pair(1)
+                self.safe_addstr(3 + i, 2, f" {matches[idx]} ", attr)
+            self.safe_addstr(self.height - 1, 2, "[Type] Filter  [Up/Down] Select  [Enter] Open  [Esc] Cancel", curses.color_pair(3))
+            try:
+                self.stdscr.move(1, 2 + len("Fuzzy open: ") + len(query))
+            except curses.error:
+                pass
+            self.stdscr.refresh()
+            try:
+                ch = self.stdscr.get_wch()
+            except curses.error:
+                continue
+            if ch == curses.KEY_UP:
+                if matches:
+                    selected = (selected - 1) % len(matches)
+            elif ch == curses.KEY_DOWN:
+                if matches:
+                    selected = (selected + 1) % len(matches)
+            elif ch in (KEY_ENTER, KEY_RETURN, "\n", "\r"):
+                return matches[selected] if matches else None
+            elif ch in (KEY_ESC, CTRL_C, "\x1b", "\x03"):
+                return None
+            elif ch in (curses.KEY_BACKSPACE, KEY_BACKSPACE, KEY_BACKSPACE2, "\x7f", "\x08"):
+                query = query[:-1]
+                selected = 0
+            elif isinstance(ch, str) and len(ch) == 1 and ord(ch) >= 32:
+                query += ch
+                selected = 0
+
+    def _alt_arrow_action(self, key_code):
+        """Alt+矢印のキーコードなら (操作, 方向) を返す。"""
+        try:
+            name = curses.keyname(key_code).decode()
+        except (ValueError, UnicodeDecodeError):
+            return None
+        return {
+            'kUP3': ('move', -1), 'kDN3': ('move', 1),
+            'kUP4': ('dup', -1), 'kDN4': ('dup', 1),
+        }.get(name)
+
+    # --- 括弧の対応ハイライト ---
+    def _draw_bracket_highlight(self):
+        if self.active_pane != 'editor' or self.search_mode:
+            return
+        pair = bracket_at_cursor(self.buffer.lines, self.cursor_y, self.cursor_x)
+        if not pair:
+            return
+        linenum_width = max(4, len(str(len(self.buffer)))) + 1
+        edit_y, edit_x, edit_h, edit_w = self.get_edit_rect()
+        for (by, bx) in pair:
+            screen_y = by - self.scroll_offset + edit_y
+            if not (edit_y <= screen_y < edit_y + edit_h):
+                continue
+            if bx < self.col_offset:
+                continue
+            screen_x = edit_x + linenum_width
+            for char in self.buffer.lines[by][self.col_offset:bx]:
+                screen_x += get_char_width(char)
+            if screen_x >= self.width:
+                continue
+            try:
+                self.stdscr.addstr(screen_y, screen_x, self.buffer.lines[by][bx],
+                                   curses.color_pair(4) | curses.A_BOLD)
+            except curses.error:
+                pass
+
     def main_loop(self):
         while not self.should_exit:
+            self._maybe_autosave()
+            if time.time() - self._last_session_save > 2:
+                self._save_session_now()
             self.stdscr.erase()
             self.height, self.width = self.stdscr.getmaxyx()
             
@@ -4354,6 +4621,7 @@ class Editor(EditorDrawMixin):
 
             self.draw_ui()
             self.draw_content()
+            self._draw_bracket_highlight()
             self._draw_suggestions()
             
             if self.active_pane == 'editor':
@@ -4403,32 +4671,53 @@ class Editor(EditorDrawMixin):
                 key_in = self.stdscr.get_wch()
                 self.stdscr.timeout(-1)
                 
-                # ブラケットペースト開始シーケンス \x1b[200~ の検知
+                # ブラケットペースト開始シーケンス \x1b[200~ と Alt+矢印 の検知
                 if key_in == '\x1b' or key_in == 27:
                     self.stdscr.nodelay(True)
                     paste_detected = False
+                    alt_handled = False
                     consumed = []
                     try:
                         seq = ""
-                        for _ in range(5):
+                        for _ in range(8):
                             ch = self.stdscr.get_wch()
                             consumed.append(ch)
                             if isinstance(ch, str):
                                 seq += ch
                             else:
                                 break
-                            
+
                             if seq == "[200~":
                                 self._handle_bracketed_paste()
                                 paste_detected = True
                                 break
-                            elif not "[200~".startswith(seq):
+                            elif seq in ("[1;3A", "[1;3B", "[1;4A", "[1;4B"):
+                                # Alt+Up/Down = 行移動, Alt+Shift+Up/Down = 行複製
+                                if self.active_pane == 'editor' and not self.search_mode:
+                                    if seq == "[1;3A":
+                                        self.move_current_line(-1)
+                                    elif seq == "[1;3B":
+                                        self.move_current_line(1)
+                                    elif seq == "[1;4A":
+                                        self.duplicate_current_line(-1)
+                                    else:
+                                        self.duplicate_current_line(1)
+                                alt_handled = True
+                                break
+                            elif not ("[200~".startswith(seq) or "[1;3A".startswith(seq)
+                                      or "[1;3B".startswith(seq) or "[1;4A".startswith(seq)
+                                      or "[1;4B".startswith(seq)):
                                 break
                     except curses.error:
                         pass
-                    
+
                     self.stdscr.nodelay(False)
-                    if paste_detected:
+                    if paste_detected or alt_handled:
+                        continue
+                    elif len(consumed) == 1 and consumed[0] in (curses.KEY_UP, curses.KEY_DOWN):
+                        # ESC の直後に矢印キーが来る端末では Alt+矢印として扱う
+                        if self.active_pane == 'editor' and not self.search_mode:
+                            self.move_current_line(-1 if consumed[0] == curses.KEY_UP else 1)
                         continue
                     else:
                         # 読みすぎた文字をキューに戻す
@@ -4455,6 +4744,16 @@ class Editor(EditorDrawMixin):
                         char_input = key_in
             
             if key_code == -1 and char_input is None: continue
+
+            # Alt+Up/Down = 行移動, Alt+Shift+Up/Down = 行複製
+            alt_action = self._alt_arrow_action(key_code) if key_code != -1 else None
+            if alt_action and self.active_pane == 'editor' and not self.search_mode:
+                action, direction = alt_action
+                if action == 'move':
+                    self.move_current_line(direction)
+                else:
+                    self.duplicate_current_line(direction)
+                continue
 
             if key_code == CTRL_F:
                 self.toggle_explorer()
@@ -4655,7 +4954,17 @@ class Editor(EditorDrawMixin):
                 self.suggestion_active = False
                 self.move_cursor(self.cursor_y + self.get_edit_height(), self.cursor_x, update_desired_x=True)
             elif key_code in (curses.KEY_BACKSPACE, KEY_BACKSPACE, KEY_BACKSPACE2):
-                if self.mark_pos: self.perform_cut() 
+                if self.mark_pos: self.perform_cut()
+                elif (self.config.get("auto_close_brackets", True)
+                        and 0 < self.cursor_x < len(self.buffer.lines[self.cursor_y])
+                        and AUTO_CLOSE_PAIRS.get(self.buffer.lines[self.cursor_y][self.cursor_x - 1])
+                            == self.buffer.lines[self.cursor_y][self.cursor_x]):
+                    # 空の括弧ペアの内側では両方消す
+                    self.save_history()
+                    line = self.buffer.lines[self.cursor_y]
+                    self.buffer.lines[self.cursor_y] = line[:self.cursor_x - 1] + line[self.cursor_x + 1:]
+                    self.move_cursor(self.cursor_y, self.cursor_x - 1, update_desired_x=True)
+                    self.modified = True
                 elif self.cursor_x > 0:
                     self.save_history()
                     line = self.buffer.lines[self.cursor_y]
@@ -4712,11 +5021,30 @@ class Editor(EditorDrawMixin):
                 self.modified = True
             
             elif char_input:
-                self.save_history()
                 line = self.buffer.lines[self.cursor_y]
-                self.buffer.lines[self.cursor_y] = line[:self.cursor_x] + char_input + line[self.cursor_x:]
-                self.move_cursor(self.cursor_y, self.cursor_x + 1, update_desired_x=True)
-                self.modified = True
+                next_char = line[self.cursor_x] if self.cursor_x < len(line) else ""
+                if (self.config.get("auto_close_brackets", True)
+                        and char_input in AUTO_CLOSE_PAIRS.values()
+                        and next_char == char_input):
+                    # 閉じ括弧/クォートの直前で同じ文字を打ったら乗り越える
+                    self.move_cursor(self.cursor_y, self.cursor_x + 1, update_desired_x=True)
+                elif (self.config.get("auto_close_brackets", True)
+                        and char_input in AUTO_CLOSE_PAIRS
+                        and not (char_input in ('"', "'", '`')
+                                 and self.cursor_x > 0
+                                 and line[self.cursor_x - 1].isalnum())):
+                    self.save_history()
+                    closing = AUTO_CLOSE_PAIRS[char_input]
+                    self.buffer.lines[self.cursor_y] = (
+                        line[:self.cursor_x] + char_input + closing + line[self.cursor_x:]
+                    )
+                    self.move_cursor(self.cursor_y, self.cursor_x + 1, update_desired_x=True)
+                    self.modified = True
+                else:
+                    self.save_history()
+                    self.buffer.lines[self.cursor_y] = line[:self.cursor_x] + char_input + line[self.cursor_x:]
+                    self.move_cursor(self.cursor_y, self.cursor_x + 1, update_desired_x=True)
+                    self.modified = True
                 self._update_suggestions()
 
 def main(stdscr, start_time):
