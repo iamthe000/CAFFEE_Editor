@@ -19,6 +19,7 @@ import copy
 import stat
 import tempfile
 import shlex
+import threading
 
 from caffee_text import (
     display_width_between,
@@ -54,6 +55,11 @@ from caffee_features import (
     move_item,
     parse_git_blame_porcelain,
     split_content,
+    fetch_latest_stable_version,
+    load_update_state,
+    save_update_state,
+    should_check_update,
+    update_available,
 )
 
 # --- 定数定義 (Key Codes) ---
@@ -133,6 +139,7 @@ DEFAULT_CONFIG = {
     "show_minimap": False, # ミニマップを表示するか (:minimap で切替)
     "minimap_width": 12, # ミニマップの幅
     "snippet_tab_expand": True, # Tabキーでスニペットを展開するか
+    "check_updates": True, # 起動時にPyPIで新しい正式版を確認するか (1日1回、失敗時は無言)
     "snippets": {}, # ユーザースニペット {"common": {"todo": "..."}, "python": {...}}
     # --------------------------
     # --- Keybinding Display ---
@@ -1756,6 +1763,7 @@ class Editor(EditorDrawMixin):
         self.plugin_commands = {}
         self.status_message = ""
         self.status_expire_time = None
+        self._pending_update_version = None # アップデート通知待ちの新バージョン
 
         # プラグインをロードして、カスタム設定とシンタックスを登録
         self.load_plugins()
@@ -1770,6 +1778,9 @@ class Editor(EditorDrawMixin):
 
         # AI API設定をロード
         self.ai_api_config, ai_api_error = load_ai_api_config()
+
+        # アップデート確認 (バックグラウンド、UIをブロックしない)
+        self._start_update_check()
 
         self.vim_mode = self.config.get("vim_mode", False)
         self.vim_state = 'normal' if self.vim_mode else 'insert'
@@ -4087,6 +4098,50 @@ class Editor(EditorDrawMixin):
         self.modified = True
         self.status_message = "Deleted line."
 
+    # --- アップデート確認 ---
+    def _start_update_check(self):
+        """PyPIで新しい正式版が出ていないか、控えめに確認する。
+
+        ネットワーク確認はバックグラウンドスレッドで行い、UIは
+        ブロックしない。オフライン・失敗・タイムアウト時は無言。
+        確認は1日1回までで、それ以外はキャッシュした最新版で判定する。
+        """
+        if not self.config.get("check_updates", True):
+            return
+        state_path = os.path.join(get_config_dir(), "update_check.json")
+        state = load_update_state(state_path)
+        if not should_check_update(state.get("last_checked"), time.time()):
+            cached = state.get("latest_version")
+            if update_available(VERSION, cached):
+                self._pending_update_version = cached
+            return
+        thread = threading.Thread(
+            target=self._update_check_worker, args=(state_path,), daemon=True)
+        thread.start()
+
+    def _update_check_worker(self, state_path):
+        latest = fetch_latest_stable_version(timeout=3)
+        if latest is None:
+            return # オフライン等。黙って終了 (次回起動時に再試行)
+        save_update_state(state_path, time.time(), latest)
+        if update_available(VERSION, latest):
+            self._pending_update_version = latest
+
+    def _maybe_show_update_notice(self):
+        """確認結果が届いていれば、ステータスバーに一度だけ通知する。"""
+        version = self._pending_update_version
+        if not version:
+            return
+        # 他の重要なステータス表示中は上書きせず、次の機会に回す
+        if self.status_message and self.status_expire_time \
+                and datetime.datetime.now() < self.status_expire_time:
+            return
+        self._pending_update_version = None
+        self.set_status(
+            f"caffee {version} がリリースされています。"
+            "pip install --upgrade caffee で更新できます",
+            timeout=10)
+
     def set_status(self, msg, timeout=3):
         self.status_message = msg
         try:
@@ -5075,6 +5130,7 @@ class Editor(EditorDrawMixin):
 
     def main_loop(self):
         while not self.should_exit:
+            self._maybe_show_update_notice()
             self._maybe_autosave()
             if time.time() - self._last_session_save > 2:
                 self._save_session_now()

@@ -648,3 +648,175 @@ def is_safe_child_name(name):
     if os.path.isabs(name):
         return False
     return True
+
+
+# --- アップデート確認 (PyPI) ---
+
+PYPI_JSON_URL = "https://pypi.org/pypi/caffee/json"
+UPDATE_CHECK_INTERVAL = 24 * 60 * 60  # 確認は1日1回まで
+
+_PRE_LABELS = {
+    "a": 0, "alpha": 0,
+    "b": 1, "beta": 1,
+    "c": 2, "rc": 2, "pre": 2, "preview": 2,
+}
+_VERSION_RE = re.compile(
+    r"^\s*(?:(\d+)!)?"                       # epoch
+    r"(\d+(?:\.\d+)*)"                       # release segment
+    r"(?:[-_.]?(alpha|beta|preview|pre|rc|a|b|c)[-_.]?(\d*))?"  # pre-release
+    r"(?:(?:-(\d+))|(?:[-_.]?post[-_.]?(\d*)))?"                # post-release
+    r"(?:[-_.]?dev[-_.]?(\d*))?"             # dev-release
+    r"(?:\+([0-9a-z]+(?:[-_.][0-9a-z]+)*))?"  # local version
+    r"\s*$",
+    re.IGNORECASE,
+)
+
+
+def parse_version(version):
+    """PEP 440 のバージョン文字列を比較可能なキーに変換する。
+
+    解析できない文字列には None を返す。packaging に依存しない
+    自前実装で、epoch / pre / post / dev / local を扱う。
+    例: 2.12.0b1 < 2.12.0 < 2.12.0.post1、2.11.0 < 2.12.0b1
+    """
+    if not isinstance(version, str):
+        return None
+    m = _VERSION_RE.match(version)
+    if not m:
+        return None
+    epoch_s, release_s, pre_label, pre_num, post_dash, post_num, dev_num, local = m.groups()
+    epoch = int(epoch_s) if epoch_s else 0
+    release = tuple(int(p) for p in release_s.split("."))
+    while release and release[-1] == 0:
+        release = release[:-1]
+    post = None
+    if post_dash is not None:
+        post = int(post_dash)
+    elif post_num is not None:
+        post = int(post_num) if post_num else 0
+    dev = None
+    if dev_num is not None:
+        dev = int(dev_num) if dev_num else 0
+    if pre_label is None and post is None and dev is not None:
+        # 1.0.dev1 は 1.0a1 より前
+        pre_key = (-1, 0)
+    elif pre_label is None:
+        # 正式版・post は pre より後
+        pre_key = (3, 0)
+    else:
+        pre_key = (_PRE_LABELS[pre_label.lower()], int(pre_num) if pre_num else 0)
+    post_key = -1 if post is None else post
+    dev_key = float("inf") if dev is None else dev
+    if local is None:
+        local_key = (-1,)
+    else:
+        parts = []
+        for part in re.split(r"[-_.]", local.lower()):
+            if part.isdigit():
+                parts.append((1, int(part), ""))
+            else:
+                parts.append((0, 0, part))
+        local_key = (0, tuple(parts))
+    return (epoch, release, pre_key, post_key, dev_key, local_key)
+
+
+def is_prerelease(version):
+    """pre / dev リリースなら True。解析不能な文字列も True 扱い
+    (正式版として採用しない)。"""
+    if not isinstance(version, str):
+        return True
+    m = _VERSION_RE.match(version)
+    if not m:
+        return True
+    return m.group(3) is not None or m.group(7) is not None
+
+
+def latest_stable_from_pypi(data):
+    """PyPI JSON API のレスポンスから最新「正式版」バージョンを返す。
+
+    releases のキーからプレリリースを除外し、ファイルが1つもない
+    (または全て yanked の) バージョンも除外する。releases が使えない
+    場合は info.version にフォールバックする。なければ None。
+    """
+    if not isinstance(data, dict):
+        return None
+    releases = data.get("releases")
+    candidates = []
+    if isinstance(releases, dict):
+        for version, files in releases.items():
+            if is_prerelease(version):
+                continue
+            if isinstance(files, list):
+                if not files:
+                    continue
+                if all(isinstance(f, dict) and f.get("yanked") for f in files):
+                    continue
+            candidates.append(version)
+    if not candidates:
+        info = data.get("info")
+        if isinstance(info, dict):
+            version = info.get("version")
+            if isinstance(version, str) and not is_prerelease(version):
+                candidates.append(version)
+    best = None
+    best_key = None
+    for version in candidates:
+        key = parse_version(version)
+        if key is not None and (best_key is None or key > best_key):
+            best, best_key = version, key
+    return best
+
+
+def update_available(current_version, latest_version):
+    """latest が current より新しい正式版なら True。"""
+    if not latest_version or is_prerelease(latest_version):
+        return False
+    cur_key = parse_version(current_version)
+    lat_key = parse_version(latest_version)
+    if cur_key is None or lat_key is None:
+        return False
+    return lat_key > cur_key
+
+
+def should_check_update(last_checked, now, interval=UPDATE_CHECK_INTERVAL):
+    """前回確認から interval 秒以上経っていれば True。"""
+    if not isinstance(last_checked, (int, float)) or isinstance(last_checked, bool):
+        return True
+    return now - last_checked >= interval
+
+
+def load_update_state(path):
+    """前回確認時刻と最新正式版のキャッシュを読む。壊れていれば空 dict。"""
+    data = _load_json(path, {})
+    return data if isinstance(data, dict) else {}
+
+
+def save_update_state(path, last_checked, latest_version):
+    return _save_json(path, {
+        "last_checked": last_checked,
+        "latest_version": latest_version,
+    })
+
+
+def fetch_latest_stable_version(url=PYPI_JSON_URL, timeout=3, opener=None):
+    """PyPI から最新正式版を取得する。失敗時は黙って None。
+
+    opener はテスト用の差し替え口: opener(url, timeout) が
+    bytes か read() を持つオブジェクトを返す想定。
+    """
+    try:
+        if opener is not None:
+            raw = opener(url, timeout)
+        else:
+            import urllib.request
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "caffee-update-check"})
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read()
+        if hasattr(raw, "read"):
+            raw = raw.read()
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8")
+        return latest_stable_from_pypi(json.loads(raw))
+    except Exception:
+        return None

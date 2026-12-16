@@ -90,6 +90,7 @@
 - **Tab Pinning/Reordering** - `:pin` to pin a tab (asks before closing), `:tabmove <position>` / `:moveleft` / `:moveright` to reorder.
 - **Regex Search** - Toggle regex/literal in the search UI with `Ctrl+R`; replacements support `\1` backreferences.
 - **Git Blame** - `:blame` shows per-line last change (hash, author, date) in a read-only tab.
+- **Update Check** - On startup, checks PyPI in the background (at most once a day) and shows a status-bar notice when a newer stable release is available. Silent when offline; disable with the `check_updates` config.
 
 ---
 
