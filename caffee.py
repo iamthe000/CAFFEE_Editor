@@ -4784,7 +4784,7 @@ class Editor(EditorDrawMixin):
                     self.plugin_manager.navigate(-1)
                 elif key_code == curses.KEY_DOWN:
                     self.plugin_manager.navigate(1)
-                elif key_code in (KEY_ENTER, KEY_RETURN, ord(' ')):
+                elif key_code in (KEY_ENTER, KEY_RETURN) or char_input == ' ':
                     msg = self.plugin_manager.toggle_current()
                     if msg: self.set_status(msg, timeout=4)
                 elif key_code == KEY_ESC:
@@ -4797,7 +4797,7 @@ class Editor(EditorDrawMixin):
                     self.keybinding_settings_manager.navigate(-1)
                 elif key_code == curses.KEY_DOWN:
                     self.keybinding_settings_manager.navigate(1)
-                elif key_code in (KEY_ENTER, KEY_RETURN, ord(' ')):
+                elif key_code in (KEY_ENTER, KEY_RETURN) or char_input == ' ':
                     msg = self.keybinding_settings_manager.toggle_current()
                     if msg: self.set_status(msg, timeout=3)
                 elif key_code == KEY_ESC:
@@ -4817,7 +4817,7 @@ class Editor(EditorDrawMixin):
                         self.settings_manager.navigate(1)
                     elif key_code in (KEY_ENTER, KEY_RETURN):
                         self.settings_manager.start_edit(self)
-                    elif key_code == ord(' '):
+                    elif char_input == ' ':
                         res = self.settings_manager.toggle_bool()
                         if res: self.set_status(res, timeout=3)
                     elif key_code == CTRL_O:
