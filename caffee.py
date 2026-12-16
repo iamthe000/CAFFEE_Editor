@@ -24,6 +24,8 @@ from caffee_text import (
     strip_ansi,
     truncate_to_width,
 )
+from caffee_constants import DEFAULT_KEYBINDINGS, EDITOR_NAME, VERSION
+from caffee_draw import EditorDrawMixin
 
 # --- 定数定義 (Key Codes) ---
 CTRL_A = 1
@@ -65,8 +67,6 @@ except ImportError:
     HAS_PTY = False
 
 # --- デフォルト設定 ---
-EDITOR_NAME = "CAFFEE"
-VERSION = "2.10.5"
 DEFAULT_AI_MODELS = {
     "gemini": "gemini-3.5-flash-lite",
     "openai": "gpt-4o-mini",
@@ -294,33 +294,6 @@ COLOR_MAP = {
     "DEFAULT": -1
 }
 
-# --- デフォルトのキーバインディング定義 ---
-DEFAULT_KEYBINDINGS = {
-    "close_tab": {"key": "^X", "label": "CloseTab"},
-    "new_start": {"key": "^S", "label": "New/Start"},
-    "next_tab": {"key": "^L", "label": "NextTab"},
-    "save": {"key": "^O", "label": "Save"},
-    "cut": {"key": "^K", "label": "Cut"},
-    "paste": {"key": "^V", "label": "Paste"},
-    "search": {"key": "^W", "label": "Search"},
-    "undo": {"key": "^Z", "label": "Undo"},
-    "redo": {"key": "^R", "label": "Redo"},
-    "copy": {"key": "^C", "label": "Copy"},
-    "build": {"key": "^B", "label": "Build"},
-    "mark": {"key": "^6", "label": "Mark"},
-    "select_all": {"key": "^A", "label": "All"},
-    "goto": {"key": "^G", "label": "Goto"},
-    "delete_line": {"key": "^Y", "label": "DelLine"},
-    "comment": {"key": "^/", "label": "Comment"},
-    "explorer": {"key": "^F", "label": "Explorer"},
-    "terminal": {"key": "^N", "label": "Terminal"},
-    "line_home": {"key": "^Q", "label": "LineHome"},
-    "line_end": {"key": "^E", "label": "LineEnd"},
-    "command": {"key": "^P", "label": "Command"},
-    "diff": {"key": "^D", "label": "Diff"},
-    "template": {"key": "^T", "label": "Template"},
-    "relative_linenum": {"key": "^U", "label": "RelNum"},
-}
 
 # --- File Icons for Explorer ---
 EMOJI_ICONS = {
@@ -1698,7 +1671,7 @@ class EditorTab:
         self.git_status = None # Can be 'M' (modified), 'A' (added/untracked), or None
         self.read_only = False
 
-class Editor:
+class Editor(EditorDrawMixin):
     def __init__(self, stdscr, filename=None, start_time=None):
         self.stdscr = stdscr
         self.config = DEFAULT_CONFIG.copy()
@@ -3462,186 +3435,6 @@ class Editor:
         _, _, h, _ = self.get_edit_rect()
         return max(1, h)
 
-    def draw_content(self):
-        # Plugin Manager Draw Handling
-        if self.active_pane == 'plugin_manager':
-            colors = {
-                "header": curses.color_pair(1),
-                "ui_border": curses.color_pair(10)
-            }
-            self.plugin_manager.draw(self.stdscr, self.height, self.width, colors)
-            return
-
-        if self.active_pane == 'settings_manager':
-            colors = {
-                "header": curses.color_pair(1),
-                "ui_border": curses.color_pair(10)
-            }
-            self.settings_manager.draw(self.stdscr, self.height, self.width, colors)
-            return
-
-        if self.active_pane == 'keybinding_settings':
-            colors = {
-                "header": curses.color_pair(1),
-                "ui_border": curses.color_pair(10)
-            }
-            self.keybinding_settings_manager.draw(self.stdscr, self.height, self.width, colors)
-            return
-            
-        if self.active_pane == 'full_screen_explorer':
-            colors = {
-                "ui_border": curses.color_pair(10),
-                "header": curses.color_pair(1),
-                "dir": curses.color_pair(11),
-                "file": curses.color_pair(12)
-            }
-            # フルスクリーンなのでy=0, x=0, h=self.height-1, w=self.width
-            self.explorer.draw(self.stdscr, 1, 0, self.height - 2, self.width, colors)
-            return
-
-        linenum_width = max(4, len(str(len(self.buffer)))) + 1
-        edit_y, edit_x, edit_h, edit_w = self.get_edit_rect()
-        
-        ATTR_NORMAL = 0
-        ATTR_KEYWORD = curses.color_pair(5)
-        ATTR_STRING = curses.color_pair(6)
-        ATTR_COMMENT = curses.color_pair(7)
-        ATTR_NUMBER = curses.color_pair(8)
-        ATTR_ZENKAKU = curses.color_pair(9)
-        ATTR_SELECT = curses.color_pair(4)
-        ATTR_DIFF_ADD = curses.color_pair(16)
-        ATTR_DIFF_REMOVE = curses.color_pair(17)
-
-        is_diff_view = self.current_syntax_rules and self.current_syntax_rules.get("language_name") == "diff"
-        is_csv_preview = self.current_syntax_rules and self.current_syntax_rules.get("language_name") == "csv_preview"
-
-        for i in range(edit_h):
-            file_line_idx = self.scroll_offset + i
-            draw_y = edit_y + i
-            
-            try:
-                self.stdscr.addstr(draw_y, edit_x, " " * edit_w)
-            except curses.error: pass
-            
-            if file_line_idx >= len(self.buffer):
-                self.safe_addstr(draw_y, edit_x, "~", curses.color_pair(3))
-            else:
-                # --- 相対行数表示の処理 ---
-                show_relative = self.config.get("show_relative_linenum", False)
-                ln_str = ""
-                if show_relative:
-                    if file_line_idx == self.cursor_y:
-                        # カーソル行は絶対行数を表示
-                        ln_str = str(file_line_idx + 1).rjust(linenum_width - 1) + " "
-                    else:
-                        # それ以外は相対行数を表示
-                        relative_num = abs(file_line_idx - self.cursor_y)
-                        ln_str = str(relative_num).rjust(linenum_width - 1) + " "
-                else:
-                    # 通常の絶対行数表示
-                    ln_str = str(file_line_idx + 1).rjust(linenum_width - 1) + " "
-                
-                self.safe_addstr(draw_y, edit_x, ln_str, curses.color_pair(3))
-                
-                line = self.buffer[file_line_idx]
-                
-                # --- 横スクロール対応: 表示領域に合わせて文字列をスライス ---
-                max_content_width = edit_w - linenum_width
-                
-                # col_offsetに基づいて表示部分を切り出し
-                display_line = line[self.col_offset : self.col_offset + max_content_width]
-                
-                # --- シンタックスハイライト (全体に対して計算し、表示時にシフト) ---
-                line_attrs = [ATTR_NORMAL] * len(line)
-                
-                if is_diff_view:
-                    if line.startswith('+'):
-                        for j in range(len(line_attrs)): line_attrs[j] = ATTR_DIFF_ADD
-                    elif line.startswith('-'):
-                        for j in range(len(line_attrs)): line_attrs[j] = ATTR_DIFF_REMOVE
-                elif is_csv_preview:
-                    if file_line_idx == 1: # Header row
-                        for j in range(len(line_attrs)): line_attrs[j] = ATTR_STRING
-                
-                if self.current_syntax_rules:
-                    if "keywords" in self.current_syntax_rules:
-                        for match in re.finditer(self.current_syntax_rules["keywords"], line):
-                            for j in range(match.start(), match.end()):
-                                if j < len(line_attrs): line_attrs[j] = ATTR_KEYWORD
-                    if "numbers" in self.current_syntax_rules:
-                        for match in re.finditer(self.current_syntax_rules["numbers"], line):
-                             for j in range(match.start(), match.end()):
-                                if j < len(line_attrs): line_attrs[j] = ATTR_NUMBER
-                    if "strings" in self.current_syntax_rules:
-                        for match in re.finditer(self.current_syntax_rules["strings"], line):
-                            for j in range(match.start(), match.end()):
-                                if j < len(line_attrs): line_attrs[j] = ATTR_STRING
-                    if "comments" in self.current_syntax_rules:
-                         for match in re.finditer(self.current_syntax_rules["comments"], line):
-                            for j in range(match.start(), match.end()):
-                                if j < len(line_attrs): line_attrs[j] = ATTR_COMMENT
-
-                # --- 描画ループ ---
-                base_x = edit_x + linenum_width
-                current_screen_x = base_x
-
-                for cx, char in enumerate(display_line):
-                    if current_screen_x >= edit_x + edit_w:
-                        break
-
-                    # 実際のバッファ上のインデックス
-                    real_index = self.col_offset + cx
-                    
-                    attr = ATTR_NORMAL
-                    if real_index < len(line_attrs):
-                        attr = line_attrs[real_index]
-
-                    # Apply search highlighting, but allow selection to override it
-                    highlight_type = self._get_search_highlight_at(file_line_idx, real_index)
-                    if highlight_type == 'active':
-                        attr = curses.color_pair(21)
-                    elif highlight_type == 'normal':
-                        attr = curses.color_pair(20)
-                    
-                    if self.is_in_selection(file_line_idx, real_index):
-                        attr = ATTR_SELECT
-
-                    char_width = get_char_width(char)
-                    
-                    if current_screen_x + char_width > edit_x + edit_w:
-                        break
-
-                    if char == '\u3000':
-                        self.safe_addstr(draw_y, current_screen_x, "　", ATTR_ZENKAKU)
-                    else:
-                        self.safe_addstr(draw_y, current_screen_x, char, attr)
-
-                    current_screen_x += char_width
-
-        # --- Explorer & Terminal Draw ---
-        if self.show_explorer:
-            ey, ex, eh, ew = self.get_explorer_rect()
-            colors = {
-                "ui_border": curses.color_pair(10),
-                "header": curses.color_pair(1),
-                "dir": curses.color_pair(11),
-                "file": curses.color_pair(12)
-            }
-            if self.active_pane == 'explorer':
-                colors["ui_border"] = colors["ui_border"] | curses.A_BOLD
-            self.explorer.draw(self.stdscr, ey, ex, eh, ew, colors)
-
-        if self.show_terminal:
-            ty, tx, th, tw = self.get_terminal_rect()
-            colors = {
-                "ui_border": curses.color_pair(10),
-                "header": curses.color_pair(1),
-                "bg": curses.color_pair(13)
-            }
-            if self.active_pane == 'terminal':
-                colors["ui_border"] = colors["ui_border"] | curses.A_BOLD
-            self.terminal.draw(self.stdscr, ty, tx, th, tw, colors)
-
     def _draw_suggestions(self):
         """Draw the predictive text suggestions box if active."""
         if not self.suggestion_active or not self.suggestions:
@@ -3686,174 +3479,6 @@ class Editor:
             
             display_str = f" {suggestion.ljust(max_len)} "
             self.safe_addstr(y, popup_x, display_str, attr | bg_attr)
-
-    def draw_search_ui(self):
-        """Draws the search/replace UI at the bottom of the screen."""
-        if not self.search_mode:
-            return
-
-        # 検索UIはフッターメニューの上に2行表示
-        ui_h = 2
-        start_y = self.height - self.menu_height - self.status_height - ui_h
-        
-        search_label = "Search: "
-        replace_label = "Replace: "
-        
-        # 検索ボックス
-        self.safe_addstr(start_y, 0, " " * self.width, curses.color_pair(19))
-        self.safe_addstr(start_y, 0, search_label, curses.color_pair(19))
-        self.safe_addstr(start_y, len(search_label), self.search_query, curses.color_pair(19))
-        if self.search_input_focused == "search":
-            self.safe_addstr(start_y, len(search_label) + len(self.search_query), "_", curses.color_pair(19) | curses.A_BLINK)
-
-        # 置換ボックス
-        self.safe_addstr(start_y + 1, 0, " " * self.width, curses.color_pair(19))
-        self.safe_addstr(start_y + 1, 0, replace_label, curses.color_pair(19))
-        self.safe_addstr(start_y + 1, len(replace_label), self.replace_query, curses.color_pair(19))
-        if self.search_input_focused == "replace":
-            self.safe_addstr(start_y + 1, len(replace_label) + len(self.replace_query), "_", curses.color_pair(19) | curses.A_BLINK)
-
-    def draw_ui(self):
-        # Plugin Manager Mode doesn't use standard UI
-        if self.active_pane in ('plugin_manager', 'settings_manager'):
-            return
-            
-        if self.active_pane == 'full_screen_explorer':
-            # This pane now uses the explorer's own draw method which includes headers/footers
-            return
-
-        # --- Tab Bar Drawing ---
-        self.draw_tab_bar()
-        
-        # --- Breadcrumb ---
-        self.draw_breadcrumb()
-
-        mark_status = "[MARK]" if self.mark_pos else ""
-        menu_lines = []
-
-        if self.search_mode:
-            self.draw_search_ui()
-            self.menu_height = 0 # 検索UIが表示されている間はキーバインドヒントを非表示
-        else:
-            current_line_text = ""
-            
-            displayed_ids = self.config.get("displayed_keybindings", [])
-            
-            for binding_id in displayed_ids:
-                binding_info = DEFAULT_KEYBINDINGS.get(binding_id)
-                if not binding_info: continue
-
-                key_str = binding_info["key"]
-                label = binding_info["label"]
-                item_str = f"{key_str} {label}  "
-                if len(current_line_text) + len(item_str) > self.width:
-                    menu_lines.append(current_line_text)
-                    current_line_text = item_str
-                else:
-                    current_line_text += item_str
-            if current_line_text:
-                menu_lines.append(current_line_text)
-
-            self.menu_height = len(menu_lines)
-            
-            for i, line in enumerate(reversed(menu_lines)):
-                y = self.height - 1 - i
-                self.safe_addstr(y, 0, line.ljust(self.width), curses.color_pair(1))
-
-        mod_char = " *" if self.modified else ""
-        syntax_name = "Text"
-        if self.current_syntax_rules:
-            ext_list = self.current_syntax_rules.get("extensions", [])
-            if ext_list: syntax_name = ext_list[0].upper().replace(".", "")
-
-        focus_map = {'editor': 'EDT', 'explorer': 'EXP', 'terminal': 'TRM', 'full_screen_explorer': 'F-EXP'}
-        focus_str = f"[{focus_map.get(self.active_pane, '---')}]"
-
-        branch_info = f" ({self.git_branch})" if self.git_branch else ""
-        header = f" {EDITOR_NAME} v{VERSION}{branch_info} | {self.filename or 'New Buffer'} {mod_char} | {syntax_name} | {focus_str} {mark_status}"
-        header = header.ljust(self.width)
-        self.safe_addstr(1, 0, header, curses.color_pair(1) | curses.A_BOLD)
-        self.header_height = 1
-        self.status_height = 1
-
-        status_y = self.height - self.menu_height - 1
-        
-        now = datetime.datetime.now()
-        display_msg = ""
-        if self.status_message:
-            if not self.status_expire_time or now <= self.status_expire_time:
-                display_msg = self.status_message
-            else:
-                self.status_message = ""
-                self.status_expire_time = None
-        
-        pos_info = f" {self.cursor_y + 1}:{self.cursor_x + 1} "
-        
-        vim_status_str = ""
-        if self.vim_mode:
-            vim_status_str = f" -- {self.vim_state.upper()} -- "
-
-        max_msg_len = self.width - len(pos_info) - len(vim_status_str) - 1
-        if len(display_msg) > max_msg_len:
-            display_msg = display_msg[:max_msg_len]
-            
-        self.safe_addstr(status_y, 0, " " * self.width, curses.color_pair(2))
-        self.safe_addstr(status_y, 0, display_msg, curses.color_pair(2))
-        
-        # Draw vim status then position
-        right_status_x = self.width - len(pos_info)
-        self.safe_addstr(status_y, right_status_x, pos_info, curses.color_pair(1))
-        
-        if vim_status_str:
-            right_status_x -= len(vim_status_str)
-            self.safe_addstr(status_y, right_status_x, vim_status_str, curses.color_pair(1))
-
-    def draw_tab_bar(self):
-        """Draws the tab bar at the top of the screen"""
-        self.safe_addstr(0, 0, " " * self.width, curses.color_pair(10))
-        current_x = 0
-        for i, tab in enumerate(self.tabs):
-            name = os.path.basename(tab.filename) if tab.filename else "untitled"
-            mod = "*" if tab.modified else ""
-
-            git_mod = ""
-            if tab.git_status == 'M': git_mod = "~"
-            elif tab.git_status == 'A': git_mod = "+"
-
-            display = f" {i+1}:{name}{mod}{git_mod} "
-            
-            pair = curses.color_pair(14) if i == self.active_tab_idx else curses.color_pair(15)
-            self.safe_addstr(0, current_x, display, pair)
-            current_x += len(display)
-            if current_x >= self.width: break
-
-    def draw_breadcrumb(self):
-        """Draws the breadcrumb bar below the header"""
-        if not self.config.get("show_breadcrumb", True):
-            return
-
-        breadcrumb_y = self.tab_bar_height + self.header_height
-
-        path_str = self.filename or "untitled"
-        
-        # パスを読みやすくする
-        home = os.path.expanduser("~")
-        if self.filename and self.filename.startswith(home):
-            path_str = os.path.join("~", os.path.relpath(self.filename, home))
-
-        path_parts = path_str.split(os.sep)
-        breadcrumb_text = " › ".join(path_parts)
-
-        symbol = self._get_current_symbol()
-        if symbol:
-            breadcrumb_text += f" › {symbol}"
-
-        # 描画属性を新しいカラーペアに設定
-        breadcrumb_attr = curses.color_pair(18)
-        
-        # 背景をクリアし、テキストを描画
-        self.safe_addstr(breadcrumb_y, 0, " " * self.width, breadcrumb_attr)
-        self.safe_addstr(breadcrumb_y, 0, f" {truncate_to_width(breadcrumb_text, self.width - 2)}", breadcrumb_attr)
 
     def move_cursor(self, y, x, update_desired_x=False, check_bounds=False):
         new_y = max(0, min(y, len(self.buffer) - 1))
