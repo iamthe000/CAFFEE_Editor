@@ -167,6 +167,13 @@ class EditorDrawMixin:
                         self.safe_addstr(draw_y, run_x, "".join(run_text), run_attr)
                         run_text.clear()
 
+                tab_width = self.config.get("tab_width", 4)
+                if not isinstance(tab_width, int) or tab_width < 1:
+                    tab_width = 4
+                # col_offset 時点の表示列 (タブストップ計算用)
+                line_col = 0
+                for _ch in line[:self.col_offset]:
+                    line_col += char_display_width(_ch, line_col, tab_width)
                 for cx, char in enumerate(display_line):
                     if current_screen_x >= edit_x + edit_w:
                         break
