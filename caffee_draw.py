@@ -9,7 +9,12 @@ import os
 import re
 
 from caffee_constants import DEFAULT_KEYBINDINGS, EDITOR_NAME, VERSION
-from caffee_features import count_characters, count_selection_characters
+from caffee_features import (
+    count_characters,
+    count_selection_characters,
+    minimap_rows,
+    minimap_visible_range,
+)
 from caffee_text import get_char_width, truncate_to_width
 
 
@@ -203,7 +208,8 @@ class EditorDrawMixin:
         ui_h = 2
         start_y = self.height - self.menu_height - self.status_height - ui_h
         
-        search_label = "Search: "
+        mode_label = "[.*]" if getattr(self, "search_regex", True) else "[Aa]"
+        search_label = f"Search {mode_label}: "
         replace_label = "Replace: "
         
         # 検索ボックス
@@ -335,7 +341,8 @@ class EditorDrawMixin:
             if tab.git_status == 'M': git_mod = "~"
             elif tab.git_status == 'A': git_mod = "+"
 
-            display = f" {i+1}:{name}{mod}{git_mod} "
+            pin = "[P]" if getattr(tab, "pinned", False) else ""
+            display = f" {i+1}:{pin}{name}{mod}{git_mod} "
             
             pair = curses.color_pair(14) if i == self.active_tab_idx else curses.color_pair(15)
             self.safe_addstr(0, current_x, display, pair)
@@ -369,3 +376,19 @@ class EditorDrawMixin:
         # 背景をクリアし、テキストを描画
         self.safe_addstr(breadcrumb_y, 0, " " * self.width, breadcrumb_attr)
         self.safe_addstr(breadcrumb_y, 0, f" {truncate_to_width(breadcrumb_text, self.width - 2)}", breadcrumb_attr)
+
+    def _draw_minimap(self):
+        """右端にバッファ全体の縮小表示を描く。"""
+        width = self._minimap_width()
+        if width <= 0 or self.active_pane != 'editor':
+            return
+        edit_y, edit_x, edit_h, edit_w = self.get_edit_rect()
+        map_x = self.width - width
+        rows = minimap_rows(self.buffer.lines, edit_h, width - 1)
+        vis_start, vis_end = minimap_visible_range(
+            len(self.buffer.lines), self.scroll_offset, edit_h, edit_h)
+        for i in range(edit_h):
+            y = edit_y + i
+            in_view = vis_start <= i <= vis_end
+            attr = curses.color_pair(3) | (curses.A_REVERSE if in_view else curses.A_DIM)
+            self.safe_addstr(y, map_x, "|" + rows[i].ljust(width - 1), attr)

@@ -4,8 +4,10 @@
 括弧の対応検索・ファジーマッチなど、curses に依存しない部分を集める。
 Editor 本体 (caffee.py) から呼ばれるほか、tests/ から直接テストできる。
 """
+import datetime
 import json
 import os
+import re
 
 # --- 括弧 ---
 BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}"}
@@ -255,3 +257,207 @@ def add_recent_file(path, filename, limit=20):
     recent = recent[:limit]
     _save_json(path, recent)
     return recent
+
+
+# --- スニペット ---
+
+DEFAULT_SNIPPETS = {
+    "common": {
+        "todo": "# TODO: $0",
+        "fixme": "# FIXME: $0",
+    },
+    "python": {
+        "def": "def ${1:name}(${2:args}):\n    $0",
+        "class": "class ${1:Name}:\n    def __init__(self$2):\n        $0",
+        "ifmain": "if __name__ == \"__main__\":\n    $0",
+        "for": "for ${1:item} in ${2:items}:\n    $0",
+        "try": "try:\n    $1\nexcept ${2:Exception} as e:\n    $0",
+    },
+    "javascript": {
+        "func": "function ${1:name}(${2:args}) {\n    $0\n}",
+        "arrow": "const ${1:name} = (${2:args}) => {\n    $0\n};",
+        "clog": "console.log($0);",
+    },
+    "go": {
+        "func": "func ${1:name}(${2:args}) {\n    $0\n}",
+        "iferr": "if err != nil {\n    return $0\n}",
+    },
+}
+
+# 拡張子 -> スニペットの言語キー
+SNIPPET_LANGUAGE_BY_EXT = {
+    ".py": "python",
+    ".js": "javascript", ".mjs": "javascript", ".ts": "javascript",
+    ".go": "go",
+    ".rs": "rust",
+    ".c": "c", ".h": "c",
+    ".cpp": "cpp", ".cc": "cpp", ".hpp": "cpp",
+    ".java": "java",
+    ".rb": "ruby",
+    ".php": "php",
+    ".lua": "lua",
+    ".sh": "shell",
+    ".html": "html",
+    ".css": "css",
+}
+
+
+def get_snippets(config_snippets, language=None):
+    """デフォルトとユーザー設定をマージしたスニペット辞書を返す。
+
+    config_snippets は {"common": {トリガー: 本文}, "python": {...}} 形式。
+    言語固有のものが common を上書きする。
+    """
+    merged = dict(DEFAULT_SNIPPETS.get("common", {}))
+    if language:
+        merged.update(DEFAULT_SNIPPETS.get(language, {}))
+    if isinstance(config_snippets, dict):
+        common = config_snippets.get("common")
+        if isinstance(common, dict):
+            merged.update(common)
+        if language:
+            lang = config_snippets.get(language)
+            if isinstance(lang, dict):
+                merged.update(lang)
+    return merged
+
+
+def expand_snippet(body, indent=""):
+    """スニペット本文を展開する。
+
+    $1..$9 / ${1:デフォルト} / $0 のタブストップを処理し、
+    (行リスト, タブストップ位置リスト) を返す。位置は (行オフセット,
+    列, デフォルト文字列の長さ) で、$1, $2, ..., $0 の順。2行目以降には indent を付ける。
+    """
+    tabstops = {}  # 番号 -> (dy, dx)
+    lines = []
+    for dy, raw_line in enumerate(body.split("\n")):
+        prefix = indent if dy > 0 else ""
+        out = prefix
+        pos = 0
+        for m in re.finditer(r"\$\{(\d+)(?::([^}]*))?\}|\$(\d+)", raw_line):
+            out += raw_line[pos:m.start()]
+            number = int(m.group(1) or m.group(3))
+            default = m.group(2) or ""
+            if number not in tabstops:
+                tabstops[number] = (dy, len(out), len(default))
+            out += default
+            pos = m.end()
+        out += raw_line[pos:]
+        lines.append(out)
+    ordered = [tabstops[n] for n in sorted(tabstops, key=lambda n: (n == 0, n))]
+    return lines, ordered
+
+
+# --- ミニマップ ---
+
+def minimap_rows(lines, height, width):
+    """バッファ全体を height 行 x width 列の縮小表示文字列にする。
+
+    各行は、対応する範囲の行のうち最も長いものの長さを
+    ブロック文字の密度で表す。空行は空白。
+    """
+    if height <= 0 or width <= 0:
+        return []
+    total = len(lines)
+    rows = []
+    for r in range(height):
+        start = r * total // height
+        end = max(start + 1, (r + 1) * total // height)
+        segment = lines[start:end]
+        if not segment or all(not line.strip() for line in segment):
+            rows.append("")
+            continue
+        max_len = max(len(line) for line in segment)
+        # 80文字で全幅になるようにスケール
+        filled = max(1, min(width, round(max_len / 80 * width)))
+        rows.append("▮" * filled)
+    return rows
+
+
+def minimap_visible_range(total_lines, scroll_offset, edit_height, minimap_height):
+    """ミニマップ上で現在の表示範囲に対応する行範囲 (start, end) を返す。"""
+    if total_lines <= 0 or minimap_height <= 0:
+        return (0, 0)
+    start = scroll_offset * minimap_height // total_lines
+    end = (scroll_offset + edit_height) * minimap_height // total_lines
+    return (max(0, start), min(minimap_height - 1, max(start, end)))
+
+
+# --- タブ並び替え ---
+
+def move_item(items, index, new_index):
+    """items の index 番目を new_index へ移動した新しいリストを返す。
+
+    範囲外の new_index は端にクランプする。元のリストは変更しない。
+    """
+    result = list(items)
+    if not result or index < 0 or index >= len(result):
+        return result
+    new_index = max(0, min(new_index, len(result) - 1))
+    item = result.pop(index)
+    result.insert(new_index, item)
+    return result
+
+
+# --- 正規表現検索 ---
+
+def compile_search_pattern(query, regex_mode):
+    """検索パターンをコンパイルする。(pattern, error) を返す。
+
+    regex_mode が False ならクエリをリテラルとして扱う。
+    大文字小文字は区別しない（従来動作）。
+    """
+    source = query if regex_mode else re.escape(query)
+    try:
+        return re.compile(source, re.IGNORECASE), None
+    except re.error as e:
+        return None, str(e)
+
+
+def expand_replacement(match, template, regex_mode):
+    """置換文字列を展開する。regex_mode なら \\1 等の後方参照を解決する。
+
+    不正な後方参照の場合は (None, エラー文字列) を返す。
+    """
+    if not regex_mode:
+        return template, None
+    try:
+        return match.expand(template), None
+    except Exception as e:  # re.error / IndexError 等
+        return None, str(e)
+
+
+# --- Git blame ---
+
+def parse_git_blame_porcelain(output):
+    """`git blame --line-porcelain` の出力を整形済み行リストにする。
+
+    各行は "短縮ハッシュ 作者名 日付 | 元の行" 形式。
+    """
+    entries = []
+    current = {}
+    for raw in output.splitlines():
+        if raw.startswith("\t"):
+            current["content"] = raw[1:]
+            entries.append(current)
+            current = {}
+        elif " " in raw:
+            key, _, value = raw.partition(" ")
+            if key == "author":
+                current["author"] = value
+            elif key == "author-time":
+                try:
+                    ts = int(value)
+                    current["date"] = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+                except (ValueError, OverflowError, OSError):
+                    current["date"] = ""
+            elif len(key) >= 7 and all(c in "0123456789abcdef" for c in key):
+                current["hash"] = key[:7]
+    lines = []
+    for e in entries:
+        lines.append(
+            f"{e.get('hash', '???????')} {e.get('author', '?')} "
+            f"{e.get('date', '')} | {e.get('content', '')}"
+        )
+    return lines

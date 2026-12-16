@@ -85,6 +85,11 @@
 - **Autosave** - Periodically saves modified tabs (`autosave` / `autosave_interval`, off by default).
 - **Bracket Support** - Auto-closing brackets/quotes and matching-bracket highlighting.
 - **Fuzzy File Open** - Open files by fuzzy name search with `:ff`.
+- **Snippets** - Expand trigger words with Tab (or `:snippet`), with `$1`/`$0` tabstops. Customizable via the `snippets` config.
+- **Minimap** - Overview of the whole buffer on the right edge (`show_minimap`, toggle with `:minimap`).
+- **Tab Pinning/Reordering** - `:pin` to pin a tab (asks before closing), `:tabmove <position>` / `:moveleft` / `:moveright` to reorder.
+- **Regex Search** - Toggle regex/literal in the search UI with `Ctrl+R`; replacements support `\1` backreferences.
+- **Git Blame** - `:blame` shows per-line last change (hash, author, date) in a read-only tab.
 
 ---
 
