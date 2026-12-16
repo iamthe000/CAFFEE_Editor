@@ -48,8 +48,14 @@ from caffee_features import (
     sanitize_config,
     save_session,
     SNIPPET_LANGUAGE_BY_EXT,
+    add_search_history,
     compile_search_pattern,
     expand_replacement,
+    find_all_matches,
+    grep_search,
+    load_search_history,
+    next_match_index,
+    parse_grep_command,
     expand_snippet,
     get_snippets,
     move_item,
@@ -143,6 +149,7 @@ DEFAULT_CONFIG = {
     "minimap_width": 12, # ミニマップの幅
     "snippet_tab_expand": True, # Tabキーでスニペットを展開するか
     "check_updates": True, # 起動時にPyPIで新しい正式版を確認するか (1日1回、失敗時は無言)
+    "keep_search_highlight": False, # 検索UIを閉じた後もマッチのハイライトを残すか
     "snippets": {}, # ユーザースニペット {"common": {"todo": "..."}, "python": {...}}
     # --------------------------
     # --- Keybinding Display ---
@@ -1753,6 +1760,8 @@ class EditorTab:
         self.active_search_idx = -1
         self.search_input_focused = "search"
         self.search_regex = True # 正規表現検索 (検索UIでCtrl+R切替、タブ単位)
+        self.search_case_sensitive = False # 大文字小文字を区別 (Ctrl+S切替、タブ単位)
+        self.search_whole_word = False # 単語単位検索 (Ctrl+W切替、タブ単位)
 
 class Editor(EditorDrawMixin):
     def __init__(self, stdscr, filename=None, start_time=None):
@@ -1820,6 +1829,10 @@ class Editor(EditorDrawMixin):
         # --- セッション復元 / 最近開いたファイル / 自動保存 ---
         self._session_path = os.path.join(get_config_dir(), "session.json")
         self._recent_path = os.path.join(get_config_dir(), "recent.json")
+        self._search_history_path = os.path.join(get_config_dir(), "search_history.json")
+        self._search_history = load_search_history(self._search_history_path)
+        self._search_history_idx = None # 履歴ナビゲーション中の位置 (None=未使用)
+        self._search_history_draft = "" # 履歴を辿る前の入力中クエリ
         self._last_session_save = 0.0
         self._last_autosave = time.time()
         self._session_restored = False
@@ -1915,7 +1928,9 @@ class Editor(EditorDrawMixin):
             'moveright': lambda: self._move_current_tab(self.active_tab_idx + 1),
             'minimap': self._command_minimap,
             'blame': self._command_blame,
-            'upgrade': self._command_upgrade
+            'upgrade': self._command_upgrade,
+            'grep': self._command_grep,
+            'replaceall': self._command_replaceall
         }
 
         self.init_colors()
@@ -2023,6 +2038,16 @@ class Editor(EditorDrawMixin):
     def search_regex(self): return self.current_tab.search_regex
     @search_regex.setter
     def search_regex(self, val): self.current_tab.search_regex = val
+
+    @property
+    def search_case_sensitive(self): return self.current_tab.search_case_sensitive
+    @search_case_sensitive.setter
+    def search_case_sensitive(self, val): self.current_tab.search_case_sensitive = val
+
+    @property
+    def search_whole_word(self): return self.current_tab.search_whole_word
+    @search_whole_word.setter
+    def search_whole_word(self, val): self.current_tab.search_whole_word = val
 
     @property
     def modified(self): return self.current_tab.modified
@@ -2480,6 +2505,8 @@ class Editor(EditorDrawMixin):
         # This check can be slow if there are many results.
         # A more optimized version might use a set or a different data structure.
         for i, (res_y, start, end) in enumerate(self.search_results):
+            if res_y > y:
+                break
             if y == res_y and start <= x < end:
                 if i == self.active_search_idx:
                     return 'active'
@@ -2494,14 +2521,15 @@ class Editor(EditorDrawMixin):
             self.set_status("Search cleared.", timeout=2)
             return
 
-        pattern, error = compile_search_pattern(self.search_query, self.search_regex)
+        pattern, error = compile_search_pattern(
+            self.search_query, self.search_regex,
+            case_sensitive=self.search_case_sensitive,
+            whole_word=self.search_whole_word)
         if error:
             self.set_status(f"Regex Error: {error}", timeout=4)
             return
 
-        for y, line in enumerate(self.buffer.lines):
-            for match in pattern.finditer(line):
-                self.search_results.append((y, match.start(), match.end()))
+        self.search_results = find_all_matches(self.buffer.lines, pattern)
         
         if self.search_results:
             if jump_to_first:
@@ -3067,15 +3095,88 @@ class Editor(EditorDrawMixin):
         elif cmd_key == KEY_ESC:
             self.active_pane = 'editor'
 
+    def _record_search_history(self):
+        """現在の検索語を履歴に記録する。"""
+        if self.search_query.strip():
+            self._search_history = add_search_history(
+                self._search_history_path, self.search_query)
+        self._search_history_idx = None
+
+    def _jump_to_match(self, direction):
+        """次/前のマッチへジャンプする（回り込み）。"""
+        if not self.search_results:
+            self.set_status("No matches.", timeout=2)
+            return
+        self.active_search_idx = next_match_index(
+            self.active_search_idx, len(self.search_results), direction)
+        y, x, _ = self.search_results[self.active_search_idx]
+        self.move_cursor_to(y, x)
+        self.set_status(
+            f"Match {self.active_search_idx + 1}/{len(self.search_results)}",
+            timeout=3)
+
+    def _search_history_move(self, direction):
+        """検索履歴を辿る。direction=-1 が古い方、+1 が新しい方。"""
+        if not self._search_history:
+            self.set_status("No search history.", timeout=2)
+            return
+        if self._search_history_idx is None:
+            if direction > 0:
+                return
+            self._search_history_draft = self.search_query
+            self._search_history_idx = 0
+        else:
+            self._search_history_idx -= direction
+            if self._search_history_idx < 0:
+                # 最新より新しい側へ戻ったら入力中だったクエリを復元
+                self._search_history_idx = None
+                self.search_query = self._search_history_draft
+                self._find_all_matches()
+                return
+            if self._search_history_idx >= len(self._search_history):
+                self._search_history_idx = len(self._search_history) - 1
+        self.search_query = self._search_history[self._search_history_idx]
+        self._find_all_matches()
+
+    def _close_search(self):
+        """検索UIを閉じる。履歴に記録し、設定次第でハイライトを残す。"""
+        self._record_search_history()
+        self.search_mode = False
+        if not self.config.get("keep_search_highlight", False):
+            self.search_results = []
+            self.active_search_idx = -1
+
     def _process_search_input(self, key_code, char_input):
-        """Handles key presses when the search UI is active."""
+        """Handles key presses when the search UI is active.
+
+        Enter/Ctrl+N: 次のマッチ、Ctrl+P: 前のマッチ（回り込み）。
+        ↑/↓: 検索履歴。Tab: 検索/置換フィールド切替。
+        Ctrl+R: 正規表現、Ctrl+S: 大文字小文字区別、Ctrl+W: 単語単位。
+        置換フィールドで Enter: 1件置換して次へ。Ctrl+A: 確認付き一括置換。
+        Esc: 閉じる（keep_search_highlight 設定でハイライト保持）。
+        """
         if key_code == CTRL_R:
             self.search_regex = not self.search_regex
             self.set_status(f"Regex search {'on' if self.search_regex else 'off'}", timeout=2)
             if self.search_query:
                 self._find_all_matches()
+        elif key_code == CTRL_S:
+            self.search_case_sensitive = not self.search_case_sensitive
+            self.set_status(
+                f"Case sensitive {'on' if self.search_case_sensitive else 'off'}",
+                timeout=2)
+            if self.search_query:
+                self._find_all_matches()
+        elif key_code == CTRL_W:
+            self.search_whole_word = not self.search_whole_word
+            self.set_status(
+                f"Whole word {'on' if self.search_whole_word else 'off'}",
+                timeout=2)
+            if self.search_query:
+                self._find_all_matches()
         # Handle text input
         elif char_input:
+            self._search_history_idx = None
             if self.search_input_focused == "search":
                 self.search_query += char_input
                 self._find_all_matches() # Live search
@@ -3084,6 +3185,7 @@ class Editor(EditorDrawMixin):
 
         # Handle special keys
         elif key_code in (curses.KEY_BACKSPACE, KEY_BACKSPACE, KEY_BACKSPACE2):
+            self._search_history_idx = None
             if self.search_input_focused == "search":
                 if self.search_query:
                     self.search_query = self.search_query[:-1]
@@ -3096,36 +3198,40 @@ class Editor(EditorDrawMixin):
             self.search_input_focused = "replace" if self.search_input_focused == "search" else "search"
 
         elif key_code == KEY_ESC:
-            self.search_mode = False
-            self.search_results = []
-            self.active_search_idx = -1
-            self.set_status("Search cancelled.", timeout=2)
+            self._close_search()
+            self.set_status("Search closed.", timeout=2)
 
-        elif key_code == curses.KEY_DOWN or (self.search_input_focused == "search" and key_code in (KEY_ENTER, KEY_RETURN)):
-            if self.search_results:
-                self.active_search_idx = (self.active_search_idx + 1) % len(self.search_results)
-                y, x, _ = self.search_results[self.active_search_idx]
-                self.move_cursor_to(y, x)
-                self.set_status(f"Match {self.active_search_idx + 1}/{len(self.search_results)}", timeout=3)
+        elif key_code == curses.KEY_UP and self.search_input_focused == "search":
+            self._search_history_move(-1)
 
-        elif key_code == curses.KEY_UP:
-            if self.search_results:
-                self.active_search_idx = (self.active_search_idx - 1 + len(self.search_results)) % len(self.search_results)
-                y, x, _ = self.search_results[self.active_search_idx]
-                self.move_cursor_to(y, x)
-                self.set_status(f"Match {self.active_search_idx + 1}/{len(self.search_results)}", timeout=3)
-        
+        elif key_code == curses.KEY_DOWN and self.search_input_focused == "search":
+            self._search_history_move(1)
+
+        elif key_code == CTRL_N or (
+                self.search_input_focused == "search"
+                and key_code in (KEY_ENTER, KEY_RETURN)):
+            self._record_search_history()
+            self._jump_to_match(1)
+
+        elif key_code == CTRL_P:
+            self._jump_to_match(-1)
+
         elif key_code in (KEY_ENTER, KEY_RETURN) and self.search_input_focused == "replace":
+            # 1件ずつ確認しながら置換（置換後に次のマッチへ進む）
+            self._record_search_history()
             self._replace_current()
-        
-        elif key_code == CTRL_A: # Ctrl+A for Replace All
+
+        elif key_code == CTRL_A: # Ctrl+A for Replace All (確認付き)
             self._replace_all()
 
     def _expanded_replacement(self, line, start_x):
         """置換文字列を後方参照展開して返す。エラー時は None。"""
         if not self.search_regex:
             return self.replace_query
-        pattern, error = compile_search_pattern(self.search_query, True)
+        pattern, error = compile_search_pattern(
+            self.search_query, True,
+            case_sensitive=self.search_case_sensitive,
+            whole_word=self.search_whole_word)
         if error:
             self.set_status(f"Regex Error: {error}", timeout=4)
             return None
@@ -3188,6 +3294,12 @@ class Editor(EditorDrawMixin):
         if not self.search_results:
             self.set_status("No matches to replace.", timeout=2)
             return
+        # 一括置換は件数を確認してから実行する (軽いマルチカーソル代替)
+        if not self._prompt_for_confirmation(
+                f"Replace all {len(self.search_results)} matches? (y/n)"):
+            self.set_status("Replace all cancelled.", timeout=2)
+            return
+        self._record_search_history()
 
         self.save_history()
         replacements_count = len(self.search_results)
@@ -4377,7 +4489,7 @@ class Editor(EditorDrawMixin):
         cmd = stripped.split(None, 1)[0]
         rest = stripped[len(cmd):].strip()
         # ファイル名を取るコマンドは、空白入りパスをそのまま1引数として渡す
-        if cmd in ('open', 'o', 'saveas', 'macro'):
+        if cmd in ('open', 'o', 'saveas', 'macro', 'grep'):
             args = [rest] if rest else []
             if len(args) == 1 and len(args[0]) >= 2 and args[0][0] == args[0][-1] and args[0][0] in ('"', "'"):
                 args = [args[0][1:-1]]
@@ -4514,6 +4626,7 @@ class Editor(EditorDrawMixin):
         self.search_input_focused = "search"
         if query:
             self.search_query = query
+            self._record_search_history()
             self._find_all_matches()
         else:
             self.set_status("Search mode enabled. Type query below.", timeout=3)
@@ -4530,6 +4643,58 @@ class Editor(EditorDrawMixin):
         else:
             self.search_input_focused = "search"
             self.set_status("Replace mode enabled.", timeout=3)
+
+    def _command_grep(self, rest=None):
+        """'grep'コマンド: ファイル横断検索して結果からジャンプする。
+
+        使い方: :grep [-r] [-s] [-w] <query>
+        デフォルトはリテラル・大文字小文字を区別しない。
+        -r 正規表現、-s 大文字小文字を区別、-w 単語単位。
+        ripgrep があれば使い、なければ Python 走査（.env系・バイナリ除外）。
+        """
+        options, error = parse_grep_command(rest or "")
+        if error:
+            self.set_status(error, timeout=3)
+            return
+        self.search_query = options["query"]
+        self._record_search_history()
+        results, truncated, error = grep_search(
+            ".", options["query"], regex=options["regex"],
+            case_sensitive=options["case_sensitive"],
+            whole_word=options["whole_word"])
+        if error:
+            self.set_status(error, timeout=4)
+            return
+        if not results:
+            self.set_status(f"No matches for '{options['query']}'", timeout=3)
+            return
+        items = [f"{path}:{lineno}: {text.strip()}"
+                 for path, lineno, _col, text in results]
+        title = f"--- Grep: {options['query']} ({len(results)} matches"
+        title += ", truncated)" if truncated else ")"
+        idx = self._select_from_list(title, items, return_index=True)
+        if idx is None:
+            return
+        path, lineno, col, _text = results[idx]
+        if self._command_open(path):
+            self.move_cursor_to(max(0, lineno - 1), col)
+            self.set_status(f"{path}:{lineno}", timeout=3)
+
+    def _command_replaceall(self, old=None, new=None, *args):
+        """'replaceall'コマンド: 全マッチを確認付きで一括置換する。
+
+        引数なしなら現在の検索状態を使う（軽いマルチカーソル代替）。
+        """
+        if old:
+            self.search_query = old
+            if new is not None:
+                self.replace_query = new
+            self._record_search_history()
+            self._find_all_matches(jump_to_first=False)
+        elif not self.search_query:
+            self.set_status("Usage: replaceall <old> <new>", timeout=3)
+            return
+        self._replace_all()
 
     def _command_delcomm(self, *args):
         """'delcomm' command: Delete all comments in the current buffer."""
@@ -4879,8 +5044,11 @@ class Editor(EditorDrawMixin):
         if choice is not None:
             self._command_open(choice)
 
-    def _select_from_list(self, title, items):
-        """リストから1件選ばせる。選択された項目か None を返す。"""
+    def _select_from_list(self, title, items, return_index=False):
+        """リストから1件選ばせる。選択された項目か None を返す。
+
+        return_index=True なら選択位置（int）か None を返す。
+        """
         selected = 0
         while True:
             self.stdscr.erase()
@@ -4907,7 +5075,7 @@ class Editor(EditorDrawMixin):
             elif ch == curses.KEY_DOWN:
                 selected = (selected + 1) % len(items)
             elif ch in (KEY_ENTER, KEY_RETURN):
-                return items[selected]
+                return selected if return_index else items[selected]
             elif ch == KEY_ESC or ch == CTRL_C:
                 return None
 

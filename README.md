@@ -89,6 +89,9 @@
 - **Minimap** - Overview of the whole buffer on the right edge (`show_minimap`, toggle with `:minimap`).
 - **Tab Pinning/Reordering** - `:pin` to pin a tab (asks before closing), `:tabmove <position>` / `:moveleft` / `:moveright` to reorder.
 - **Regex Search** - Toggle regex/literal in the search UI with `Ctrl+R`; replacements support `\1` backreferences.
+- **Search Highlight & Count** - All matches are highlighted (current match in a different color) with a `(current/total)` count in the search UI. `Enter`/`Ctrl+N` jumps to the next match, `Ctrl+P` to the previous (wraps around). `↑`/`↓` recalls search history (kept across sessions). Closing search clears the highlight unless `keep_search_highlight` is set.
+- **Search Toggles** - In the search UI: `Ctrl+R` regex/literal, `Ctrl+S` case-sensitive, `Ctrl+W` whole-word. Replacing one by one is `Enter` in the replace field; `Ctrl+A` replaces all after a confirmation showing the match count (`:replaceall <old> <new>` also works).
+- **Project Grep** - `:grep [-r] [-s] [-w] <query>` searches the current directory tree and jumps to the chosen match. Literal and case-insensitive by default; `-r` regex, `-s` case-sensitive, `-w` whole-word. Uses ripgrep when available (respects `.gitignore`), otherwise a Python scan. `.env*` files, binaries, hidden directories, and files over 1MB are excluded; results are capped at 500.
 - **Git Blame** - `:blame` shows per-line last change (hash, author, date) in a read-only tab.
 - **Update Check** - On startup, checks PyPI in the background (at most once a day) and shows a status-bar notice when a newer stable release is available; run `:upgrade` (Ctrl+P) to update via pip. Silent when offline; disable with the `check_updates` config.
 
@@ -190,6 +193,8 @@ Press `Ctrl+P` to enter Command Mode, then type a command and press Enter.
 | `prev` | `tabp` | Switch to the previous tab. |
 | `find <query>` | | Search for the specified query. |
 | `replace <old> <new>` | | Replace occurrences of `<old>` with `<new>`. |
+| `grep [-r] [-s] [-w] <query>` | | Search the directory tree and jump to a match (literal/case-insensitive by default). |
+| `replaceall <old> <new>` | | Replace all matches after a confirmation. |
 | `expw <width>` | `explorer_width` | Set the file explorer width. |
 | `termh <height>` | `terminal_height` | Set the integrated terminal height. |
 | `diff` | | Show a Git diff of the current file in a new tab. |

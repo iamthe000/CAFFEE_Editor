@@ -218,10 +218,20 @@ class EditorDrawMixin:
         ui_h = 2
         start_y = max(0, self.height - ui_h)
         
-        mode_label = "[.*]" if getattr(self, "search_regex", True) else "[Aa]"
-        search_label = f"Search {mode_label}: "
+        # トグル状態: [regex] のように括弧付きがON。Ctrl+R/S/W で切替
+        def _toggle(label, on):
+            return f"[{label}]" if on else label
+        toggles = " ".join([
+            _toggle("regex", getattr(self, "search_regex", True)),
+            _toggle("case", getattr(self, "search_case_sensitive", False)),
+            _toggle("word", getattr(self, "search_whole_word", False)),
+        ])
+        total = len(getattr(self, "search_results", []))
+        active = getattr(self, "active_search_idx", -1)
+        count_label = f"({active + 1 if active >= 0 else 0}/{total})"
+        search_label = f"Search {toggles} {count_label}: "
         replace_label = "Replace: "
-        
+
         # 検索ボックス
         self.safe_addstr(start_y, 0, " " * self.width, curses.color_pair(19))
         self.safe_addstr(start_y, 0, search_label, curses.color_pair(19))
@@ -235,6 +245,12 @@ class EditorDrawMixin:
         self.safe_addstr(start_y + 1, len(replace_label), self.replace_query, curses.color_pair(19))
         if self.search_input_focused == "replace":
             self.safe_addstr(start_y + 1, len(replace_label) + len(self.replace_query), "_", curses.color_pair(19) | curses.A_BLINK)
+
+        # キー案内（右端、幅が足りる場合のみ）
+        hint = "Enter:next ^P:prev ^R:regex ^S:case ^W:word ^A:all"
+        if self.width > len(hint) + len(replace_label) + len(self.replace_query) + 2:
+            self.safe_addstr(start_y + 1, self.width - len(hint), hint,
+                             curses.color_pair(19))
 
     def draw_ui(self):
         # Plugin Manager Mode doesn't use standard UI

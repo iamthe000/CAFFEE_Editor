@@ -8,6 +8,9 @@ import datetime
 import json
 import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
 
 # --- 括弧 ---
@@ -434,17 +437,255 @@ def move_item(items, index, new_index):
 
 # --- 正規表現検索 ---
 
-def compile_search_pattern(query, regex_mode):
+def compile_search_pattern(query, regex_mode, case_sensitive=False,
+                           whole_word=False):
     """検索パターンをコンパイルする。(pattern, error) を返す。
 
     regex_mode が False ならクエリをリテラルとして扱う。
-    大文字小文字は区別しない（従来動作）。
+    case_sensitive が False なら大文字小文字を区別しない（従来動作）。
+    whole_word が True なら単語境界で囲む。
     """
     source = query if regex_mode else re.escape(query)
+    if whole_word:
+        source = r"\b(?:" + source + r")\b"
+    flags = 0 if case_sensitive else re.IGNORECASE
     try:
-        return re.compile(source, re.IGNORECASE), None
+        return re.compile(source, flags), None
     except re.error as e:
         return None, str(e)
+
+
+def find_all_matches(lines, pattern):
+    """lines 中の全マッチを (y, start, end) のリストで返す。"""
+    results = []
+    for y, line in enumerate(lines):
+        for match in pattern.finditer(line):
+            results.append((y, match.start(), match.end()))
+    return results
+
+
+def next_match_index(current, total, direction=1):
+    """次のマッチ番号を返す（末尾/先頭で回り込む）。total=0 なら -1。"""
+    if total <= 0:
+        return -1
+    if current < 0:
+        return 0 if direction >= 0 else total - 1
+    return (current + direction) % total
+
+
+# --- 検索履歴 ---
+
+SEARCH_HISTORY_LIMIT = 50
+
+
+def load_search_history(path):
+    """検索履歴（新しい順の文字列リスト）を返す。壊れていれば空。"""
+    data = _load_json(path, [])
+    if not isinstance(data, list):
+        return []
+    return [q for q in data if isinstance(q, str) and q][:SEARCH_HISTORY_LIMIT]
+
+
+def add_search_history(path, query, limit=SEARCH_HISTORY_LIMIT):
+    """検索語を履歴の先頭に追加して保存し、新しい履歴を返す。
+
+    空文字は追加しない。同じ語が既にあれば先頭へ繰り上げる。
+    """
+    history = load_search_history(path)
+    query = (query or "").strip()
+    if not query:
+        return history
+    history = [q for q in history if q != query]
+    history.insert(0, query)
+    history = history[:limit]
+    _save_json(path, history)
+    return history
+
+
+# --- ファイル横断検索 (:grep) ---
+
+GREP_RESULT_LIMIT = 500
+GREP_MAX_FILE_SIZE = 1024 * 1024
+_GREP_SKIP_DIRS = {"__pycache__", "node_modules", ".venv", "venv"}
+
+
+def _is_secret_filename(name):
+    return name == ".env" or name.startswith(".env.")
+
+
+def parse_grep_command(rest):
+    """`:grep` の引数文字列を解釈する。
+
+    戻り値: (options dict, error)。options は query / regex /
+    case_sensitive / whole_word。デフォルトはリテラル・大文字小文字を
+    区別しない。-r/--regex、-s/--case-sensitive、-w/--whole-word、
+    `--` 以降はそのまま検索語（空白入り可）。
+    """
+    options = {"query": "", "regex": False,
+               "case_sensitive": False, "whole_word": False}
+    rest = (rest or "").strip()
+    if not rest:
+        return options, "Usage: grep [-r] [-s] [-w] <query>"
+    try:
+        parts = shlex.split(rest)
+    except ValueError:
+        parts = rest.split()
+    query_parts = []
+    i = 0
+    while i < len(parts):
+        part = parts[i]
+        if part == "--":
+            query_parts.extend(parts[i + 1:])
+            break
+        if query_parts:
+            query_parts.append(part)
+        elif part in ("-r", "--regex"):
+            options["regex"] = True
+        elif part in ("-s", "--case-sensitive"):
+            options["case_sensitive"] = True
+        elif part in ("-w", "--whole-word"):
+            options["whole_word"] = True
+        elif part.startswith("-") and len(part) > 1 and all(
+                c in "rsw" for c in part[1:]):
+            for c in part[1:]:
+                if c == "r":
+                    options["regex"] = True
+                elif c == "s":
+                    options["case_sensitive"] = True
+                else:
+                    options["whole_word"] = True
+        else:
+            query_parts.append(part)
+        i += 1
+    options["query"] = " ".join(query_parts).strip()
+    if not options["query"]:
+        return options, "Usage: grep [-r] [-s] [-w] <query>"
+    return options, None
+
+
+def _grep_python(root, pattern, limit):
+    """Python走査で grep する。(results, truncated) を返す。
+
+    results は (相対パス, 行番号1始まり, 列0始まり, 行テキスト)。
+    隠しディレクトリ・.env系・バイナリ・1MB超は除外する。
+    """
+    results = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not d.startswith(".") and d not in _GREP_SKIP_DIRS)
+        for name in sorted(filenames):
+            if _is_secret_filename(name):
+                continue
+            full = os.path.join(dirpath, name)
+            try:
+                if not os.path.isfile(full) or os.path.getsize(full) > GREP_MAX_FILE_SIZE:
+                    continue
+                with open(full, "rb") as f:
+                    raw = f.read()
+            except OSError:
+                continue
+            if b"\x00" in raw[:8192]:
+                continue
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            rel = os.path.relpath(full, root)
+            for lineno, line in enumerate(text.splitlines(), 1):
+                match = pattern.search(line)
+                if match:
+                    results.append((rel, lineno, match.start(), line))
+                    if len(results) > limit:
+                        return results[:limit], True
+    return results, False
+
+
+def parse_rg_output(output):
+    """`rg --null --line-number --column` の出力を結果リストにする。"""
+    results = []
+    for record in output.split("\n"):
+        if not record or "\x00" not in record:
+            continue
+        path, _, rest = record.partition("\x00")
+        parts = rest.split(":", 2)
+        if len(parts) != 3:
+            continue
+        try:
+            lineno = int(parts[0])
+            col = max(0, int(parts[1]) - 1)
+        except ValueError:
+            continue
+        if _is_secret_filename(os.path.basename(path)):
+            continue
+        if path.startswith("./"):
+            path = path[2:]
+        results.append((path, lineno, col, parts[2]))
+    return results
+
+
+def _grep_rg(root, options, limit):
+    """ripgrep で grep する。失敗時は None（フォールバック用）。"""
+    cmd = ["rg", "--no-heading", "--line-number", "--column", "--null",
+           "--color=never", "--max-filesize", "1M",
+           "--glob", "!.env", "--glob", "!.env.*"]
+    if not options["regex"]:
+        cmd.append("--fixed-strings")
+    if not options["case_sensitive"]:
+        cmd.append("--ignore-case")
+    if options["whole_word"]:
+        cmd.append("--word-regexp")
+    cmd += ["--", options["query"], "."]
+    try:
+        proc = subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True,
+                                errors="replace")
+    except OSError:
+        return None
+    lines = []
+    truncated = False
+    try:
+        for line in proc.stdout:
+            lines.append(line.rstrip("\n"))
+            if len(lines) > limit:
+                truncated = True
+                proc.kill()
+                break
+        proc.wait(timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return None
+    if proc.returncode not in (0, 1, -9) and not lines:
+        return None
+    results = parse_rg_output("\n".join(lines))
+    if len(results) > limit:
+        return results[:limit], True
+    return results, truncated
+
+
+def grep_search(root, query, regex=False, case_sensitive=False,
+                whole_word=False, limit=GREP_RESULT_LIMIT, use_rg=True):
+    """root 以下を横断検索する。(results, truncated, error) を返す。
+
+    results は (相対パス, 行番号1始まり, 列0始まり, 行テキスト)。
+    ripgrep があれば使い（.gitignore 尊重）、なければ Python 走査。
+    """
+    pattern, error = compile_search_pattern(
+        query, regex, case_sensitive=case_sensitive, whole_word=whole_word)
+    if error:
+        return [], False, f"Regex Error: {error}"
+    options = {"query": query, "regex": regex,
+               "case_sensitive": case_sensitive, "whole_word": whole_word}
+    if use_rg and shutil.which("rg"):
+        got = _grep_rg(root, options, limit)
+        if got is not None:
+            results, truncated = got
+            return results, truncated, None
+    results, truncated = _grep_python(root, pattern, limit)
+    return results, truncated, None
 
 
 def expand_replacement(match, template, regex_mode):
