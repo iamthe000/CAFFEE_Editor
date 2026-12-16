@@ -15,8 +15,13 @@ import subprocess
 import time
 import urllib.request
 import platform
+import copy
+import stat
+import tempfile
+import shlex
 
 from caffee_text import (
+    display_width_between,
     format_csv_to_table,
     get_char_width,
     get_string_display_width,
@@ -28,15 +33,20 @@ from caffee_constants import DEFAULT_KEYBINDINGS, EDITOR_NAME, VERSION
 from caffee_draw import EditorDrawMixin
 from caffee_features import (
     AUTO_CLOSE_PAIRS,
+    UndoHistory,
     add_recent_file,
     bracket_at_cursor,
     duplicate_line,
     fuzzy_filter,
+    is_safe_child_name,
+    join_content,
     list_files_for_fuzzy,
     load_recent_files,
     load_session,
     move_line,
+    sanitize_config,
     save_session,
+    split_content,
 )
 
 # --- 定数定義 (Key Codes) ---
@@ -624,7 +634,11 @@ def load_config():
     if os.path.exists(setting_file):
         try:
             with open(setting_file, 'r', encoding='utf-8') as f:
-                user_config = json.load(f)
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                user_config = loaded
+            else:
+                load_error = "Config load error: setting.json must contain a JSON object"
         except (json.JSONDecodeError, OSError) as e:
             load_error = f"Config load error: {e}"
             
@@ -666,10 +680,18 @@ class Buffer:
         return self.lines[:]
     
     def set_content(self, lines):
-        self.lines = lines
+        self.lines = list(lines) if lines else [""]
     
     def clone(self):
         return Buffer([line for line in self.lines])
+
+def _decode_macro_escapes(text):
+    """マクロ文字列中のエスケープだけを展開する (日本語を壊さない)。"""
+    return (text.replace('\\\\', '\x00')
+                .replace('\\n', '\n').replace('\\t', '\t')
+                .replace('\\r', '\r').replace('\\"', '"')
+                .replace("\\'", "'").replace('\x00', '\\'))
+
 
 class MacroManager:
     """CAFFEINE マクロ言語の実行を管理するクラス"""
@@ -850,7 +872,7 @@ class MacroManager:
                     if (text.startswith('"') and text.endswith('"')) or (text.startswith("'") and text.endswith("'")):
                         text = text[1:-1]
                     # Escape sequences handling
-                    text = text.encode('utf-8').decode('unicode_escape')
+                    text = _decode_macro_escapes(text)
                     self.editor.insert_text(text)
                     pc += 1
                 elif cmd == 'WAIT':
@@ -875,7 +897,7 @@ class MacroManager:
                     text = self._substitute_vars(args)
                     if (text.startswith('"') and text.endswith('"')) or (text.startswith("'") and text.endswith("'")):
                         text = text[1:-1]
-                    text = text.encode('utf-8').decode('unicode_escape')
+                    text = _decode_macro_escapes(text)
                     for char in text:
                         self.editor.insert_text(char)
                         self.editor.draw_ui()
@@ -1187,6 +1209,7 @@ class SettingsManager:
                  user_config[key] = value
 
         try:
+            os.makedirs(setting_dir, exist_ok=True)
             with open(setting_file, 'w', encoding='utf-8') as f:
                 json.dump(user_config, f, indent=4)
             return "Settings saved to setting.json"
@@ -1362,15 +1385,19 @@ class FileExplorer:
         name = self.editor._prompt_for_input("Create (file or dir/): ")
         if not name:
             return "Creation cancelled."
+        if not is_safe_child_name(name):
+            return "Invalid name (path separators and .. are not allowed)."
 
-        target_path = os.path.join(self.current_path, name)
+        target_path = os.path.join(self.current_path, name.rstrip('/'))
+        if os.path.lexists(target_path):
+            return f"'{name}' already exists."
 
         try:
             if name.endswith('/'):
                 os.makedirs(target_path)
                 msg = f"Directory '{name}' created."
             else:
-                with open(target_path, 'w') as f: pass
+                with open(target_path, 'x') as f: pass
                 msg = f"File '{name}' created."
 
             self.refresh_list()
@@ -1417,13 +1444,20 @@ class FileExplorer:
 
         if not new_name or new_name == old_name:
             return "Rename cancelled."
+        if not is_safe_child_name(new_name):
+            return "Invalid name (path separators and .. are not allowed)."
 
         old_path = os.path.join(self.current_path, old_name)
         new_path = os.path.join(self.current_path, new_name)
+        if os.path.lexists(new_path):
+            return f"'{new_name}' already exists."
 
         try:
             os.rename(old_path, new_path)
             self.refresh_list()
+            for tab in self.editor.tabs:
+                if tab.filename and os.path.abspath(tab.filename) == os.path.abspath(old_path):
+                    tab.filename = new_path
             # Try to re-select the renamed item
             for i, f in enumerate(self.files):
                 if f["name"] == new_name:
@@ -1679,34 +1713,47 @@ class EditorTab:
         self.scroll_offset = 0
         self.col_offset = 0
         self.desired_x = 0
-        self.history = []
-        self.history_index = -1
+        self.history_obj = UndoHistory()
         self.modified = False
         self.mark_pos = None
         self.file_mtime = mtime
         self.current_syntax_rules = syntax_rules
         self.git_status = None # Can be 'M' (modified), 'A' (added/untracked), or None
         self.read_only = False
+        self.saved_lines = list(buffer.lines)
+        self.newline = "\n"
+        self.final_newline = False
+        # 検索状態はタブ単位 (別タブを置換で壊さない)
+        self.search_mode = False
+        self.search_query = ""
+        self.replace_query = ""
+        self.search_results = []
+        self.active_search_idx = -1
+        self.search_input_focused = "search"
 
 class Editor(EditorDrawMixin):
     def __init__(self, stdscr, filename=None, start_time=None):
         self.stdscr = stdscr
-        self.config = DEFAULT_CONFIG.copy()
-        self.syntax_rules = DEFAULT_SYNTAX_RULES.copy()
-        self.build_commands = DEFAULT_BUILD_COMMANDS.copy()
-        self.emoji_icons = EMOJI_ICONS.copy()
-        self.nerd_font_icons = NERD_FONT_ICONS.copy()
+        self.config = copy.deepcopy(DEFAULT_CONFIG)
+        self.syntax_rules = copy.deepcopy(DEFAULT_SYNTAX_RULES)
+        self.build_commands = dict(DEFAULT_BUILD_COMMANDS)
+        self.emoji_icons = dict(EMOJI_ICONS)
+        self.nerd_font_icons = dict(NERD_FONT_ICONS)
+        self.plugin_key_bindings = {}
+        self.plugin_commands = {}
+        self.status_message = ""
+        self.status_expire_time = None
 
         # プラグインをロードして、カスタム設定とシンタックスを登録
         self.load_plugins()
 
         # ユーザー設定をロード（プラグイン設定を上書き可能）
         user_config, config_error = load_config()
-        if "colors" in user_config and isinstance(user_config["colors"], dict):
-            self.config["colors"].update(user_config.pop("colors"))
-        if "templates" in user_config and isinstance(user_config["templates"], dict):
-            self.config["templates"].update(user_config.pop("templates"))
-        self.config.update(user_config)
+        plugin_defaults = {k: v for k, v in self.config.items()
+                           if k not in DEFAULT_CONFIG}
+        self.config = sanitize_config(user_config, DEFAULT_CONFIG)
+        for k, v in plugin_defaults.items():
+            self.config.setdefault(k, v)
 
         # AI API設定をロード
         self.ai_api_config, ai_api_error = load_ai_api_config()
@@ -1723,14 +1770,18 @@ class Editor(EditorDrawMixin):
         self.active_tab_idx = 0
         
         # 最初のタブを作成
-        initial_lines, load_err = self.load_file(filename)
+        initial_lines, load_err, nl, final_nl = self.load_file_detailed(filename)
         mtime = None
-        if filename and os.path.exists(filename):
+        if filename and not load_err and os.path.exists(filename):
             try: mtime = os.path.getmtime(filename)
             except OSError: pass
-        
-        rules = self.detect_syntax(filename)
-        first_tab = EditorTab(Buffer(initial_lines), filename, rules, mtime)
+
+        # 読込失敗時はファイル名を保持しない (空バッファ保存で元ファイルを消さない)
+        tab_filename = None if load_err else filename
+        rules = self.detect_syntax(tab_filename)
+        first_tab = EditorTab(Buffer(initial_lines), tab_filename, rules, mtime)
+        first_tab.newline = nl
+        first_tab.final_newline = final_nl
         self._update_tab_git_status(first_tab)
         self.tabs.append(first_tab)
         
@@ -1743,7 +1794,7 @@ class Editor(EditorDrawMixin):
         self._last_session_save = 0.0
         self._last_autosave = time.time()
         self._session_restored = False
-        if filename:
+        if filename and not load_err:
             add_recent_file(self._recent_path, filename)
         elif self.config.get("session_restore", True):
             self._restore_session()
@@ -1769,8 +1820,6 @@ class Editor(EditorDrawMixin):
         self.settings_manager = SettingsManager(self.config)
         self.keybinding_settings_manager = KeybindingSettingsManager(self)
         
-        self.status_message = ""
-        self.status_expire_time = None
         self.clipboard = []
         
         # --- 予測変換の状態 ---
@@ -1779,18 +1828,10 @@ class Editor(EditorDrawMixin):
         self.selected_suggestion_idx = 0
         self.suggestion_word_start = None # (y, x) 補完中の単語の開始位置
 
-        # --- 検索・置換の状態 ---
-        self.search_mode = False
-        self.search_query = ""
-        self.replace_query = ""
-        self.search_results = [] # list of (y, start_x, end_x)
-        self.active_search_idx = -1
-        self.search_input_focused = "search" # "search" or "replace"
+        # 検索・置換の状態はタブ単位 (EditorTab 参照)
 
         self.height, self.width = stdscr.getmaxyx()
         
-        self.plugin_key_bindings = {}
-        self.plugin_commands = {} 
         self.should_exit = False
         self.start_time = start_time
         
@@ -1910,14 +1951,34 @@ class Editor(EditorDrawMixin):
     def desired_x(self, val): self.current_tab.desired_x = val
 
     @property
-    def history(self): return self.current_tab.history
-    @history.setter
-    def history(self, val): self.current_tab.history = val
+    def search_mode(self): return self.current_tab.search_mode
+    @search_mode.setter
+    def search_mode(self, val): self.current_tab.search_mode = val
 
     @property
-    def history_index(self): return self.current_tab.history_index
-    @history_index.setter
-    def history_index(self, val): self.current_tab.history_index = val
+    def search_query(self): return self.current_tab.search_query
+    @search_query.setter
+    def search_query(self, val): self.current_tab.search_query = val
+
+    @property
+    def replace_query(self): return self.current_tab.replace_query
+    @replace_query.setter
+    def replace_query(self, val): self.current_tab.replace_query = val
+
+    @property
+    def search_results(self): return self.current_tab.search_results
+    @search_results.setter
+    def search_results(self, val): self.current_tab.search_results = val
+
+    @property
+    def active_search_idx(self): return self.current_tab.active_search_idx
+    @active_search_idx.setter
+    def active_search_idx(self, val): self.current_tab.active_search_idx = val
+
+    @property
+    def search_input_focused(self): return self.current_tab.search_input_focused
+    @search_input_focused.setter
+    def search_input_focused(self, val): self.current_tab.search_input_focused = val
 
     @property
     def modified(self): return self.current_tab.modified
@@ -1958,7 +2019,9 @@ class Editor(EditorDrawMixin):
                 try: ch = self.stdscr.getch()
                 except: ch = -1
                 if ch in (ord('y'), ord('Y')):
-                    self.save_file()
+                    if not self.save_file():
+                        self.status_message = "Save failed. Tab kept open."
+                        return None
                     break
                 elif ch in (ord('n'), ord('N')):
                     break
@@ -2036,14 +2099,32 @@ class Editor(EditorDrawMixin):
         return None
 
     def load_file(self, filename):
-        if filename and os.path.exists(filename):
-            try:
-                with open(filename, 'r', encoding='utf-8') as f:
-                    content = f.read().splitlines()
-                    return (content if content else [""]), None
-            except (OSError, UnicodeDecodeError) as e:
-                return [""], f"Error loading file: {e}"
-        return [""], None
+        lines, err, _nl, _final = self.load_file_detailed(filename)
+        return lines, err
+
+    def load_file_detailed(self, filename):
+        """(lines, error, newline, final_newline) を返す。
+
+        存在しないファイルは新規作成としてエラーなし。FIFO/デバイス/
+        ディレクトリ等の通常ファイル以外はハング回避のためエラーにする。
+        """
+        if not filename:
+            return [""], None, "\n", False
+        try:
+            st = os.stat(filename)
+        except FileNotFoundError:
+            return [""], None, "\n", False
+        except OSError as e:
+            return [""], f"Error loading file: {e}", "\n", False
+        if not stat.S_ISREG(st.st_mode):
+            return [""], f"Not a regular file: {filename}", "\n", False
+        try:
+            with open(filename, 'r', encoding='utf-8', newline='') as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            return [""], f"Error loading file: {e}", "\n", False
+        lines, newline, final_newline = split_content(text)
+        return lines, None, newline, final_newline
     
     def load_plugins(self):
         plugin_dir = os.path.join(get_config_dir(), "plugins")
@@ -2082,7 +2163,14 @@ class Editor(EditorDrawMixin):
             self.set_status(f"Reload Error: {load_error}", timeout=5)
             return
 
-        self.config = new_config
+        plugin_defaults = {k: v for k, v in self.config.items()
+                           if k not in DEFAULT_CONFIG}
+        self.config = sanitize_config(new_config, DEFAULT_CONFIG)
+        for k, v in plugin_defaults.items():
+            self.config.setdefault(k, v)
+        self.vim_mode = self.config.get("vim_mode", False)
+        if not self.vim_mode:
+            self.vim_state = 'insert'
 
         # Update components
         self.init_colors() # Recalculate color pairs
@@ -2091,6 +2179,8 @@ class Editor(EditorDrawMixin):
 
         # Refresh settings manager's view of the config
         self.settings_manager = SettingsManager(self.config)
+        self.keybinding_settings_manager.config = self.config
+        self.keybinding_settings_manager.refresh_list()
 
         self.set_status("Configuration reloaded.", timeout=3)
         self.redraw_screen()
@@ -2125,7 +2215,7 @@ class Editor(EditorDrawMixin):
     def register_template(self, language, template_string):
         """プラグインから新しいテンプレートを登録する"""
         if language and isinstance(template_string, str):
-            self.config['templates'][language] = template_string
+            self.config.setdefault('templates', {})[language] = template_string
             self.set_status(f"Template for '{language}' registered.", timeout=2)
         else:
             self.set_status(f"Invalid template for '{language}'.", timeout=4)
@@ -2139,7 +2229,9 @@ class Editor(EditorDrawMixin):
         if os.path.exists(setting_file):
             try:
                 with open(setting_file, 'r', encoding='utf-8') as f:
-                    user_config = json.load(f)
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    user_config = loaded
             except (json.JSONDecodeError, OSError):
                 pass
 
@@ -2258,6 +2350,8 @@ class Editor(EditorDrawMixin):
         self.modified = state
 
     def delete_range(self, start_pos, end_pos):
+        if self.current_tab.read_only:
+            return
         y1, x1 = start_pos
         y2, x2 = end_pos
         if not (0 <= y1 < len(self.buffer) and 0 <= y2 < len(self.buffer)): return
@@ -2278,6 +2372,8 @@ class Editor(EditorDrawMixin):
         self.modified = True
 
     def replace_text(self, y, start_x, end_x, new_text):
+        if self.current_tab.read_only:
+            return
         if not (0 <= y < len(self.buffer)): return
         self.save_history()
         line = self.buffer.lines[y]
@@ -2793,6 +2889,21 @@ class Editor(EditorDrawMixin):
     def _process_vim_input(self, key_code, char_input):
         """vimモードのキー入力を処理する"""
         if self.vim_state == 'normal':
+            # normal モードでも終了・保存・Undo 等の手段を残す
+            if key_code == CTRL_X:
+                if self.close_current_tab():
+                    self.should_exit = True
+                return
+            if key_code == CTRL_O:
+                self.save_file(); return
+            if key_code == CTRL_Z:
+                self.undo(); return
+            if key_code == CTRL_R:
+                self.redo(); return
+            if key_code == CTRL_P or char_input == ':':
+                self.enter_command_mode(); return
+            if key_code == CTRL_L:
+                self.next_tab(); return
             # Handle 'yy' command
             if self.vim_last_key == 'y' and char_input == 'y':
                 line_content = self.buffer.lines[self.cursor_y]
@@ -2802,6 +2913,10 @@ class Editor(EditorDrawMixin):
                 return
             # Handle 'dd' command
             if self.vim_last_key == 'd' and char_input == 'd':
+                if self.current_tab.read_only:
+                    self.set_status("This is a read-only buffer.", timeout=2)
+                    self.vim_last_key = None
+                    return
                 line_content = self.buffer.lines[self.cursor_y]
                 self._update_clipboard([line_content], is_line=True)
                 self.delete_line()
@@ -2826,7 +2941,9 @@ class Editor(EditorDrawMixin):
             elif char_input == 'y':
                 self.vim_last_key = 'y'
             elif char_input == 'x':
-                if self.buffer.lines:
+                if self.current_tab.read_only:
+                    self.set_status("This is a read-only buffer.", timeout=2)
+                elif self.buffer.lines:
                     self.save_history()
                     line = self.buffer.lines[self.cursor_y]
                     if line and self.cursor_x < len(line):
@@ -2835,6 +2952,9 @@ class Editor(EditorDrawMixin):
                         self.buffer.lines[self.cursor_y] = line[:self.cursor_x] + line[self.cursor_x+1:]
                         self.modified = True
             elif char_input == 'p' or char_input == 'P':
+                if self.current_tab.read_only:
+                    self.set_status("This is a read-only buffer.", timeout=2)
+                    return
                 # システムクリップボードとの同期
                 self._sync_from_system_clipboard()
 
@@ -2871,20 +2991,9 @@ class Editor(EditorDrawMixin):
         elif cmd_key in (KEY_ENTER, KEY_RETURN):
             res = self.explorer.enter()
             if res:
-                new_lines, err = self.load_file(res)
-                if not err:
-                    self.buffer = Buffer(new_lines)
-                    self.filename = res
-                    try:
-                        self.file_mtime = os.path.getmtime(res)
-                    except OSError:
-                        self.file_mtime = None
-                    self.current_syntax_rules = self.detect_syntax(res)
-                    self.cursor_y, self.cursor_x, self.col_offset = 0, 0, 0
-                    self.save_history(init=True)
+                # 現在タブを上書きせず、新規タブ (または既存タブ切替) で開く
+                if self._command_open(res):
                     self.active_pane = 'editor'
-                else:
-                    self.set_status(err)
         elif cmd_key == ord('s'):
             msg = self.explorer.cycle_sort_mode()
             self.set_status(msg, timeout=2)
@@ -2963,14 +3072,22 @@ class Editor(EditorDrawMixin):
 
     def _replace_current(self):
         """Replaces the currently active search result with the replace_query."""
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
         if not self.search_results or self.active_search_idx == -1:
             self.set_status("No active match to replace.", timeout=2)
             return
 
-        self.save_history()
-
         y, start_x, end_x = self.search_results[self.active_search_idx]
+        if not (0 <= y < len(self.buffer)):
+            self.search_results, self.active_search_idx = [], -1
+            self.set_status("Search results are stale. Search again.", timeout=3)
+            return
+        self.save_history()
         line = self.buffer.lines[y]
+        start_x = max(0, min(start_x, len(line)))
+        end_x = max(start_x, min(end_x, len(line)))
         
         # Replace the text
         new_line = line[:start_x] + self.replace_query + line[end_x:]
@@ -2995,6 +3112,9 @@ class Editor(EditorDrawMixin):
 
     def _replace_all(self):
         """Replaces all occurrences of search_query with replace_query."""
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
         if not self.search_results:
             self.set_status("No matches to replace.", timeout=2)
             return
@@ -3003,7 +3123,11 @@ class Editor(EditorDrawMixin):
         replacements_count = len(self.search_results)
         # Iterate backwards to avoid messing up indices
         for y, start_x, end_x in reversed(self.search_results):
+            if not (0 <= y < len(self.buffer)):
+                continue
             line = self.buffer.lines[y]
+            start_x = max(0, min(start_x, len(line)))
+            end_x = max(start_x, min(end_x, len(line)))
             self.buffer.lines[y] = line[:start_x] + self.replace_query + line[end_x:]
         self.modified = True
         self.search_results, self.active_search_idx = [], -1
@@ -3193,6 +3317,9 @@ class Editor(EditorDrawMixin):
     # ==========================================
 
     def insert_text(self, text):
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
         self.save_history()
         lines_to_insert = text.split('\n')
         current_line = self.buffer.lines[self.cursor_y]
@@ -3212,37 +3339,53 @@ class Editor(EditorDrawMixin):
         self.modified = True
 
     def save_history(self, init=False):
-        snapshot = (self.buffer.get_content(), self.cursor_y, self.cursor_x)
-        if self.history_index < len(self.history) - 1:
-            self.history = self.history[:self.history_index + 1]
-        if not init and self.history and self.history[-1][0] == snapshot[0]:
+        """編集直前に呼ぶ。init=True は履歴リセット+保存済み状態の記録。"""
+        tab = self.current_tab
+        if init:
+            tab.history_obj = UndoHistory(self.config.get("history_limit", 50))
+            tab.saved_lines = list(self.buffer.lines)
             return
-        self.history.append(snapshot)
-        self.history_index = len(self.history) - 1
-        limit = self.config.get("history_limit", 50)
-        if len(self.history) > limit:
-            self.history.pop(0)
-            self.history_index -= 1
-        if not init:
-            self.modified = True
+        tab.history_obj.limit = self.config.get("history_limit", 50) \
+            if isinstance(self.config.get("history_limit", 50), int) else 50
+        tab.history_obj.record(self.buffer.lines, self.cursor_y, self.cursor_x)
+        self.modified = True
 
-    def apply_history(self, index):
-        if 0 <= index < len(self.history):
-            self.history_index = index
-            snapshot = self.history[index]
-            self.buffer.set_content(snapshot[0])
-            self.move_cursor(snapshot[1], snapshot[2], update_desired_x=True, check_bounds=True)
-            self.scroll_offset = max(0, self.cursor_y - self.get_edit_height() // 2)
-            self.modified = self.history_index != 0
-            self.status_message = f"Applied history state {index+1}/{len(self.history)}"
+    def _apply_snapshot(self, snapshot):
+        lines, y, x = snapshot
+        self.buffer.set_content(lines)
+        self.move_cursor(y, x, update_desired_x=True, check_bounds=True)
+        self.scroll_offset = max(0, min(self.scroll_offset, max(0, len(self.buffer) - 1)))
+        if self.cursor_y < self.scroll_offset:
+            self.scroll_offset = self.cursor_y
+        # 保存済み内容と一致するかで未保存マークを決める
+        self.modified = list(self.buffer.lines) != list(self.current_tab.saved_lines)
+        self.mark_pos = None
+        self.search_results = []
+        self.active_search_idx = -1
 
     def undo(self):
-        if self.history_index > 0: self.apply_history(self.history_index - 1)
-        else: self.status_message = "Nothing to undo."
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
+        snapshot = self.current_tab.history_obj.undo(
+            self.buffer.lines, self.cursor_y, self.cursor_x)
+        if snapshot is None:
+            self.status_message = "Nothing to undo."
+        else:
+            self._apply_snapshot(snapshot)
+            self.status_message = "Undo."
 
     def redo(self):
-        if self.history_index < len(self.history) - 1: self.apply_history(self.history_index + 1)
-        else: self.status_message = "Nothing to redo."
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
+        snapshot = self.current_tab.history_obj.redo(
+            self.buffer.lines, self.cursor_y, self.cursor_x)
+        if snapshot is None:
+            self.status_message = "Nothing to redo."
+        else:
+            self._apply_snapshot(snapshot)
+            self.status_message = "Redo."
 
     def safe_addstr(self, y, x, string, attr=0):
         try:
@@ -3281,19 +3424,11 @@ class Editor(EditorDrawMixin):
                                 json.dump({}, f)
                         except OSError: pass
 
-                    new_lines, err = self.load_file(setting_file)
-                    if not err:
-                        self.buffer = Buffer(new_lines)
-                        self.filename = setting_file
-                        try:
-                            self.file_mtime = os.path.getmtime(setting_file)
-                        except OSError: self.file_mtime = None
-                        self.current_syntax_rules = self.detect_syntax(setting_file)
-                        self.save_history(init=True)
+                    if self._command_open(setting_file):
                         self.active_pane = 'editor'
                         break
                     else:
-                        self.set_status(err)
+                        self.set_status("Could not open setting.json", timeout=3)
                 elif choice == 1: # Choice setting
                     self.active_pane = 'settings_manager'
                     break
@@ -3422,8 +3557,12 @@ class Editor(EditorDrawMixin):
 
     def get_selection_range(self):
         if not self.mark_pos: return None
-        p1 = self.mark_pos
-        p2 = (self.cursor_y, self.cursor_x)
+        def clamp(pos):
+            y = max(0, min(pos[0], len(self.buffer) - 1))
+            x = max(0, min(pos[1], len(self.buffer.lines[y])))
+            return (y, x)
+        p1 = clamp(self.mark_pos)
+        p2 = clamp((self.cursor_y, self.cursor_x))
         if p1 > p2: return p2, p1
         return p1, p2
 
@@ -3436,36 +3575,42 @@ class Editor(EditorDrawMixin):
         if y == end[0]: return x < end[1]
         return start[0] < y < end[0]
 
+    def _bottom_reserved(self):
+        # ステータス行 + メニュー/検索UI の行数
+        if getattr(self, 'tabs', None) and self.search_mode:
+            return self.status_height + 2
+        return self.status_height + self.menu_height
+
     def get_edit_rect(self):
         breadcrumb_h = 1 if self.config.get("show_breadcrumb", True) else 0
         y = self.tab_bar_height + self.header_height + breadcrumb_h
         x = 0
-        h = self.height - self.tab_bar_height - self.header_height - breadcrumb_h - self.status_height - self.menu_height
+        h = self.height - y - self._bottom_reserved()
         w = self.width
-        
+
         if self.show_terminal:
-            term_h = min(self.terminal_height, h - 5)
+            term_h = max(0, min(self.terminal_height, h - 5))
             h -= term_h
-            
+
         if self.show_explorer:
-            exp_w = min(self.explorer_width, w - 20)
+            exp_w = max(0, min(self.explorer_width, w - 20))
             w -= exp_w
-            
-        return y, x, h, w
+
+        return y, x, max(1, h), max(1, w)
 
     def get_explorer_rect(self):
         if not self.show_explorer: return 0,0,0,0
         
         breadcrumb_h = 1 if self.config.get("show_breadcrumb", True) else 0
         y = self.tab_bar_height + self.header_height + breadcrumb_h
-        w = min(self.explorer_width, self.width - 20)
+        w = max(1, min(self.explorer_width, self.width - 20))
         x = self.width - w
-        h = self.height - self.tab_bar_height - self.header_height - breadcrumb_h - self.status_height - self.menu_height
+        h = self.height - y - self._bottom_reserved()
         if self.show_terminal:
-            term_h = min(self.terminal_height, h - 5)
+            term_h = max(0, min(self.terminal_height, h - 5))
             h -= term_h
-            
-        return y, x, h, w
+
+        return y, x, max(1, h), max(1, w)
 
     def get_terminal_rect(self):
         if not self.show_terminal: return 0,0,0,0
@@ -3474,8 +3619,8 @@ class Editor(EditorDrawMixin):
         y = edit_y + edit_h
         x = 0
         w = self.width
-        total_h = self.height - self.tab_bar_height - self.header_height - breadcrumb_h - self.status_height - self.menu_height
-        h = min(self.terminal_height, total_h - 5)
+        total_h = self.height - self.tab_bar_height - self.header_height - breadcrumb_h - self._bottom_reserved()
+        h = max(1, min(self.terminal_height, total_h - 5))
         return y, x, h, w
 
     def get_edit_height(self):
@@ -3496,9 +3641,10 @@ class Editor(EditorDrawMixin):
         screen_x = edit_x + linenum_width
         if self.cursor_y < len(self.buffer):
             if self.cursor_x >= self.col_offset:
-                visible_segment = self.buffer.lines[self.cursor_y][self.col_offset : self.cursor_x]
-                for char in visible_segment:
-                    screen_x += get_char_width(char)
+                _tw = self.config.get("tab_width", 4)
+                screen_x += display_width_between(
+                    self.buffer.lines[self.cursor_y], self.col_offset,
+                    self.cursor_x, _tw if isinstance(_tw, int) and _tw >= 1 else 4)
 
         # Basic layout for the suggestion box
         popup_y = screen_y + 1
@@ -3548,16 +3694,22 @@ class Editor(EditorDrawMixin):
         elif self.cursor_y >= self.scroll_offset + edit_height:
             self.scroll_offset = self.cursor_y - edit_height + 1
 
-        # 横スクロール調整 (nano風: カーソルが画面端に行くとスクロール)
+        # 横スクロール調整: 表示幅 (全角=2, タブ=タブストップ) で計算する
         edit_w = self.get_edit_rect()[3]
         linenum_width = max(4, len(str(len(self.buffer)))) + 1
-        actual_edit_w = edit_w - linenum_width
-
+        actual_edit_w = max(1, edit_w - linenum_width)
+        tab_width = self.config.get("tab_width", 4)
+        if not isinstance(tab_width, int) or tab_width < 1:
+            tab_width = 4
+        line = self.buffer.lines[self.cursor_y]
         if self.cursor_x < self.col_offset:
             self.col_offset = self.cursor_x
-        elif self.cursor_x >= self.col_offset + actual_edit_w:
-            # 右端に到達した場合、見える範囲を右にシフト
-            self.col_offset = self.cursor_x - actual_edit_w + 1
+        # カーソルが右端を超える間、左端を1文字ずつ進める
+        while self.col_offset < self.cursor_x:
+            width = display_width_between(line, self.col_offset, self.cursor_x, tab_width)
+            if width < actual_edit_w:
+                break
+            self.col_offset += 1
 
     def _update_clipboard(self, lines, is_line=False):
         """内部クリップボードとシステムクリップボードを更新する"""
@@ -3679,6 +3831,9 @@ class Editor(EditorDrawMixin):
         self.mark_pos = None
 
     def perform_cut(self):
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
         self.save_history()
         sel = self.get_selection_range()
         if not sel:
@@ -3707,6 +3862,9 @@ class Editor(EditorDrawMixin):
         self.set_status("Cut selection.", timeout=2)
 
     def perform_paste(self):
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
         # システムクリップボードとの同期を試みる
         self._sync_from_system_clipboard()
 
@@ -3754,6 +3912,9 @@ class Editor(EditorDrawMixin):
         self.stdscr.nodelay(False)
         
         if text:
+            if self.current_tab.read_only or self.active_pane != 'editor' or self.search_mode:
+                self.set_status("This is a read-only buffer.", timeout=2)
+                return
             # 改行コードの正規化
             text = text.replace('\r\n', '\n').replace('\r', '\n')
             self._insert_text_at_cursor(text)
@@ -3761,6 +3922,9 @@ class Editor(EditorDrawMixin):
     def _insert_text_at_cursor(self, text):
         """カーソル位置にテキストを挿入する（自動インデントなし）"""
         if not text: return
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
         self.save_history()
         lines = text.split('\n')
         
@@ -3782,6 +3946,9 @@ class Editor(EditorDrawMixin):
         self.set_status(f"Pasted {len(lines)} lines from terminal.", timeout=2)
 
     def toggle_comment(self):
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
         if not self.buffer.lines: return
         
         # Get comment symbol
@@ -3848,6 +4015,9 @@ class Editor(EditorDrawMixin):
         self.set_status(("Commented" if any_not_commented else "Uncommented") + " lines.")
 
     def delete_line(self):
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
         if not self.buffer.lines: return
         self.save_history()
         if len(self.buffer.lines) > 1:
@@ -3866,68 +4036,100 @@ class Editor(EditorDrawMixin):
         except Exception:
             self.status_expire_time = None
 
-    def save_file(self):
-        if not self.filename:
+    def save_file(self, target_filename=None, make_backup=True):
+        """保存する。成功したら True、中止・失敗なら False。"""
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=3)
+            return False
+        filename = target_filename or self.filename
+        if not filename:
             fn = self._prompt_for_input("Filename: ")
             if fn is not None and fn.strip():
-                self.filename = fn.strip()
+                filename = fn.strip()
             else:
                 self.set_status("Aborted", timeout=2)
-                return
+                return False
+
+        # シンボリックリンクはリンク先へ書き、リンク自体を残す
+        write_path = os.path.realpath(filename) if os.path.islink(filename) else filename
+        orig_mode = None
+        if os.path.exists(write_path):
+            try:
+                orig_mode = stat.S_IMODE(os.stat(write_path).st_mode)
+            except OSError:
+                orig_mode = None
+            if orig_mode is not None and not (orig_mode & 0o222):
+                self.set_status(f"File is read-only: {filename}", timeout=4)
+                return False
 
         try:
-            if os.path.exists(self.filename):
+            backup_count = self.config.get("backup_count", 5)
+            if make_backup and os.path.exists(write_path) and isinstance(backup_count, int) and backup_count > 0:
                 try:
                     setting_dir = get_config_dir()
                     backup_subdir = self.config.get("backup_subdir", "backup")
+                    if not isinstance(backup_subdir, str) or not backup_subdir:
+                        backup_subdir = "backup"
                     backup_dir = os.path.join(setting_dir, backup_subdir)
-
-                    if not os.path.exists(backup_dir):
-                        os.makedirs(backup_dir, exist_ok=True)
-
-                    safe_filename = self.filename.replace(os.path.sep, '_').replace(':', '_')
-                    timestamp = datetime.datetime.now().strftime('%Y%m%d%H%M%S')
+                    os.makedirs(backup_dir, exist_ok=True)
+                    safe_filename = filename.replace(os.path.sep, '_').replace(':', '_')
+                    timestamp = datetime.datetime.now().strftime('%Y%m%d%H%M%S%f')
                     bak_name = os.path.join(backup_dir, f"{safe_filename}.{timestamp}.bak")
-
-                    shutil.copy2(self.filename, bak_name)
-
-                    backup_limit = self.config.get("backup_count", 5)
-                    backup_pattern = os.path.join(backup_dir, f"{safe_filename}.*.bak")
+                    shutil.copy2(write_path, bak_name)
+                    backup_pattern = os.path.join(
+                        backup_dir, glob.escape(safe_filename) + ".*.bak")
                     existing_backups = sorted(glob.glob(backup_pattern))
-
-                    if len(existing_backups) > backup_limit:
-                        for old_backup in existing_backups[:-backup_limit]:
+                    if len(existing_backups) > backup_count:
+                        for old_backup in existing_backups[:-backup_count]:
                             try: os.remove(old_backup)
                             except OSError: pass
                 except (IOError, OSError) as e:
                     self.set_status(f"Backup warning: {e}", timeout=4)
 
-            tmp_name = f"{self.filename}.tmp"
-            with open(tmp_name, 'w', encoding='utf-8') as f:
-                f.write("\n".join(self.buffer.lines))
-            os.replace(tmp_name, self.filename)
-            
-            try: 
-                self.file_mtime = os.path.getmtime(self.filename)
-            except OSError: 
-                self.file_mtime = None
-            
-            self.current_syntax_rules = self.detect_syntax(self.filename)
-            self.modified = False
-            add_recent_file(self._recent_path, self.filename)
-            self._update_tab_git_status(self.current_tab)
-            self.save_history(init=True)
-            self.set_status(f"Saved {len(self.buffer)} lines to {self.filename}.", timeout=3)
+            content = join_content(self.buffer.lines,
+                                   self.current_tab.newline,
+                                   self.current_tab.final_newline)
+            directory = os.path.dirname(os.path.abspath(write_path))
+            fd, tmp_name = tempfile.mkstemp(
+                dir=directory, prefix=".caffee-", suffix=".tmp")
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+                    f.write(content)
+                    f.flush()
+                    try: os.fsync(f.fileno())
+                    except OSError: pass
+                if orig_mode is not None:
+                    try: os.chmod(tmp_name, orig_mode)
+                    except OSError: pass
+                os.replace(tmp_name, write_path)
+            except BaseException:
+                try: os.remove(tmp_name)
+                except OSError: pass
+                raise
 
-            # CSVプレビューが開いている場合は更新
-            if self.filename:
-                csv_tab_name = f"csv://{os.path.basename(self.filename)}"
+            self.filename = filename
+            try:
+                self.file_mtime = os.path.getmtime(write_path)
+            except OSError:
+                self.file_mtime = None
+            self.current_syntax_rules = self.detect_syntax(filename)
+            self.modified = False
+            self.current_tab.saved_lines = list(self.buffer.lines)
+            add_recent_file(self._recent_path, filename)
+            self._update_tab_git_status(self.current_tab)
+            self.set_status(f"Saved {len(self.buffer)} lines to {filename}.", timeout=3)
+
+            if filename:
+                csv_tab_name = f"csv://{os.path.basename(filename)}"
                 for tab in self.tabs:
                     if tab.filename == csv_tab_name:
-                        content = "\n".join(self.buffer.lines)
-                        tab.buffer = Buffer(format_csv_to_table(content))
+                        content_text = "\n".join(self.buffer.lines)
+                        tab.buffer = Buffer(format_csv_to_table(content_text))
+                        tab.saved_lines = list(tab.buffer.lines)
+            return True
         except (IOError, OSError) as e:
             self.set_status(f"Error saving file: {e}", timeout=5)
+            return False
 
     def select_all(self):
         if self.mark_pos:
@@ -3990,7 +4192,9 @@ class Editor(EditorDrawMixin):
             
         # Run前に自動保存
         if self.modified:
-            self.save_file()
+            if not self.save_file():
+                self.set_status("Build aborted: save failed.", timeout=4)
+                return
             
         ext = os.path.splitext(self.filename)[1].lower()
         base = os.path.splitext(self.filename)[0]
@@ -4019,14 +4223,23 @@ class Editor(EditorDrawMixin):
         """コマンド文字列を解釈して実行する"""
         if not command_str.strip():
             return
-            
-        parts = command_str.strip().split()
-        cmd = parts[0]
-        args = parts[1:]
+        stripped = command_str.strip()
+        cmd = stripped.split(None, 1)[0]
+        rest = stripped[len(cmd):].strip()
+        # ファイル名を取るコマンドは、空白入りパスをそのまま1引数として渡す
+        if cmd in ('open', 'o', 'saveas', 'macro'):
+            args = [rest] if rest else []
+            if len(args) == 1 and len(args[0]) >= 2 and args[0][0] == args[0][-1] and args[0][0] in ('"', "'"):
+                args = [args[0][1:-1]]
+        else:
+            try:
+                parts = shlex.split(stripped)
+            except ValueError:
+                parts = stripped.split()
+            args = parts[1:]
 
         if cmd in self.commands:
             try:
-                # コマンドに対応するメソッドを引数付きで呼び出す
                 self.commands[cmd](*args)
             except Exception as e:
                 self.set_status(f"Command error: {e}", timeout=4)
@@ -4035,35 +4248,41 @@ class Editor(EditorDrawMixin):
 
     # --- Command Methods ---
     def _command_open(self, filename=None):
-        """'open'コマンド: 新しいファイルを開く"""
+        """'open'コマンド: 新しいファイルを開く。成功したら True。"""
         if not filename:
             self.set_status("Usage: open <filename>", timeout=3)
-            return
+            return False
 
-        # すでに開いているかチェック
         abs_path = os.path.abspath(filename)
-        for tab in self.tabs:
+        for i, tab in enumerate(self.tabs):
             if tab.filename and os.path.abspath(tab.filename) == abs_path:
-                self.active_tab_idx = self.tabs.index(tab)
+                self.active_tab_idx = i
                 self.set_status(f"Switched to already open file: {filename}", timeout=3)
-                return
+                return True
 
-        # 新しいタブで開く
-        new_lines, err = self.load_file(filename)
-        if not err:
-            mtime = None
-            try: mtime = os.path.getmtime(filename)
-            except OSError: pass
-            rules = self.detect_syntax(filename)
-            new_tab = EditorTab(Buffer(new_lines), filename, rules, mtime)
-            self._update_tab_git_status(new_tab)
+        new_lines, err, nl, final_nl = self.load_file_detailed(filename)
+        if err:
+            self.set_status(err, timeout=4)
+            return False
+        mtime = None
+        try: mtime = os.path.getmtime(filename)
+        except OSError: pass
+        rules = self.detect_syntax(filename)
+        new_tab = EditorTab(Buffer(new_lines), filename, rules, mtime)
+        new_tab.newline = nl
+        new_tab.final_newline = final_nl
+        self._update_tab_git_status(new_tab)
+        current = self.current_tab
+        if (not current.filename and not current.modified
+                and current.buffer.lines == [""] and not current.read_only):
+            # 空の無名タブは差し替えて再利用する (状態残留を防ぐ)
+            self.tabs[self.active_tab_idx] = new_tab
+        else:
             self.tabs.append(new_tab)
             self.active_tab_idx = len(self.tabs) - 1
-            self.save_history(init=True)
-            add_recent_file(self._recent_path, filename)
-            self.set_status(f"Opened {filename}", timeout=3)
-        else:
-            self.set_status(err, timeout=4)
+        add_recent_file(self._recent_path, filename)
+        self.set_status(f"Opened {filename}", timeout=3)
+        return True
 
     def _command_save(self):
         """'save'コマンド: 現在のファイルを保存"""
@@ -4074,9 +4293,11 @@ class Editor(EditorDrawMixin):
         if not filename:
             self.set_status("Usage: saveas <filename>", timeout=3)
             return
-        # Set the new filename for the current tab and then save.
-        self.filename = filename
-        self.save_file()
+        if os.path.exists(filename) and os.path.abspath(filename) != os.path.abspath(self.filename or ""):
+            if not self._prompt_for_confirmation(f"Overwrite {filename}? (y/n)"):
+                self.set_status("Saveas cancelled.", timeout=2)
+                return
+        self.save_file(target_filename=filename)
 
     def _command_explorer_width(self, width=None):
         """'expw'コマンド: エクスプローラーの幅を設定"""
@@ -4135,9 +4356,7 @@ class Editor(EditorDrawMixin):
     def _command_close(self, *args):
         """'close'コマンド: 現在のタブを閉じる"""
         if self.close_current_tab():
-             # This special case should not be hit from command mode,
-             # as the loop would exit.
-             pass
+            self.should_exit = True
 
     def _command_find(self, query=None, *args):
         """'find'コマンド: 検索を開始"""
@@ -4164,9 +4383,11 @@ class Editor(EditorDrawMixin):
 
     def _command_delcomm(self, *args):
         """'delcomm' command: Delete all comments in the current buffer."""
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
         if not self.buffer.lines: return
 
-        self.save_history()
         rules = self.current_syntax_rules
         
         # We try to use the 'comments' regex if available
@@ -4211,8 +4432,17 @@ class Editor(EditorDrawMixin):
         if not new_lines:
             new_lines = [""]
             
+        if new_lines == self.buffer.lines:
+            self.set_status("No comments found.", timeout=2)
+            return
+        self.save_history()
         self.buffer.lines = new_lines
         self.modified = True
+        self.mark_pos = None
+        self.search_results = []
+        self.active_search_idx = -1
+        self.move_cursor(self.cursor_y, self.cursor_x, update_desired_x=True)
+        self.scroll_offset = max(0, min(self.scroll_offset, len(self.buffer) - 1))
         self.set_status(f"Deleted comments from {count} lines.", timeout=3)
 
     def _command_quit(self):
@@ -4268,10 +4498,15 @@ class Editor(EditorDrawMixin):
             return
         
         if key in self.config:
+            if isinstance(self.config[key], (list, dict)):
+                self.set_status(f"'{key}' cannot be set with :set. Use Settings.", timeout=4)
+                return
             current_type = type(self.config[key])
             try:
                 # 型を合わせて変換
                 if current_type == bool:
+                    if value.lower() not in ['true', '1', 'yes', 'false', '0', 'no']:
+                        raise ValueError(value)
                     new_value = value.lower() in ['true', '1', 'yes']
                 else:
                     new_value = current_type(value)
@@ -4392,7 +4627,7 @@ class Editor(EditorDrawMixin):
         restored = []
         for entry in session["tabs"]:
             filename = entry["filename"]
-            lines, err = self.load_file(filename)
+            lines, err, nl, final_nl = self.load_file_detailed(filename)
             if err:
                 continue
             try:
@@ -4400,18 +4635,19 @@ class Editor(EditorDrawMixin):
             except OSError:
                 mtime = None
             tab = EditorTab(Buffer(lines), filename, self.detect_syntax(filename), mtime)
+            tab.newline = nl
+            tab.final_newline = final_nl
             tab.cursor_y = max(0, min(entry.get("cursor_y", 0), len(lines) - 1))
             tab.cursor_x = max(0, min(entry.get("cursor_x", 0), len(lines[tab.cursor_y])))
-            tab.scroll_offset = max(0, entry.get("scroll_offset", 0))
+            tab.scroll_offset = max(0, min(entry.get("scroll_offset", 0), len(lines) - 1))
             tab.desired_x = tab.cursor_x
             self._update_tab_git_status(tab)
             restored.append(tab)
         if not restored:
             return
         self.tabs = restored
-        self.active_tab_idx = min(session["active_idx"], len(restored) - 1)
+        self.active_tab_idx = max(0, min(session["active_idx"], len(restored) - 1))
         self._session_restored = True
-        self.save_history(init=True)
 
     def _save_session_now(self):
         if not self.config.get("session_restore", True):
@@ -4433,6 +4669,8 @@ class Editor(EditorDrawMixin):
         if not self.config.get("autosave", False):
             return
         interval = self.config.get("autosave_interval", 30)
+        if not isinstance(interval, (int, float)) or interval <= 0:
+            interval = 30
         now = time.time()
         if now - self._last_autosave < interval:
             return
@@ -4440,9 +4678,17 @@ class Editor(EditorDrawMixin):
         current = self.active_tab_idx
         for idx, tab in enumerate(self.tabs):
             if tab.modified and tab.filename and not tab.read_only:
+                # 外部で変更されていたら無言で上書きしない
+                try:
+                    disk_mtime = os.path.getmtime(tab.filename)
+                except OSError:
+                    disk_mtime = None
+                if tab.file_mtime and disk_mtime and disk_mtime != tab.file_mtime:
+                    self.set_status(f"Autosave skipped (changed on disk): {tab.filename}", timeout=4)
+                    continue
                 self.active_tab_idx = idx
-                self.save_file()
-                self.set_status(f"Autosaved {tab.filename}", timeout=2)
+                if self.save_file(make_backup=False):
+                    self.set_status(f"Autosaved {tab.filename}", timeout=2)
         self.active_tab_idx = current
 
     # --- 行の複製 / 移動 ---
@@ -4588,9 +4834,11 @@ class Editor(EditorDrawMixin):
             if bx < self.col_offset:
                 continue
             screen_x = edit_x + linenum_width
-            for char in self.buffer.lines[by][self.col_offset:bx]:
-                screen_x += get_char_width(char)
-            if screen_x >= self.width:
+            _tw = self.config.get("tab_width", 4)
+            screen_x += display_width_between(
+                self.buffer.lines[by], self.col_offset, bx,
+                _tw if isinstance(_tw, int) and _tw >= 1 else 4)
+            if screen_x >= edit_x + edit_w:
                 continue
             try:
                 self.stdscr.addstr(screen_y, screen_x, self.buffer.lines[by][bx],
@@ -4611,7 +4859,6 @@ class Editor(EditorDrawMixin):
                     mtime = os.path.getmtime(self.filename)
                     if self.file_mtime and mtime != self.file_mtime:
                         self.set_status("File changed on disk.", timeout=5)
-                        self.file_mtime = mtime
                 except OSError:
                     pass
             
@@ -4637,9 +4884,11 @@ class Editor(EditorDrawMixin):
                     # col_offsetより左にある場合は画面外なので計算しない（ただしロジック上はmove_cursorでクランプされているはず）
                     # cursor_xがcol_offset以上のときのみ描画位置を計算
                     if self.cursor_x >= self.col_offset:
-                        visible_segment = self.buffer.lines[self.cursor_y][self.col_offset : self.cursor_x]
-                        for char in visible_segment:
-                            screen_x += get_char_width(char)
+                        tab_w = self.config.get("tab_width", 4)
+                        screen_x += display_width_between(
+                            self.buffer.lines[self.cursor_y],
+                            self.col_offset, self.cursor_x,
+                            tab_w if isinstance(tab_w, int) and tab_w >= 1 else 4)
                 
                 edit_height = self.get_edit_height()
                 if edit_y <= screen_y < edit_y + edit_height:
@@ -4714,11 +4963,6 @@ class Editor(EditorDrawMixin):
                     self.stdscr.nodelay(False)
                     if paste_detected or alt_handled:
                         continue
-                    elif len(consumed) == 1 and consumed[0] in (curses.KEY_UP, curses.KEY_DOWN):
-                        # ESC の直後に矢印キーが来る端末では Alt+矢印として扱う
-                        if self.active_pane == 'editor' and not self.search_mode:
-                            self.move_current_line(-1 if consumed[0] == curses.KEY_UP else 1)
-                        continue
                     else:
                         # 読みすぎた文字をキューに戻す
                         for ch in reversed(consumed):
@@ -4755,25 +4999,25 @@ class Editor(EditorDrawMixin):
                     self.duplicate_current_line(direction)
                 continue
 
-            if key_code == CTRL_F:
+            if key_code == CTRL_F and self.active_pane in ('editor', 'explorer', 'full_screen_explorer'):
                 self.toggle_explorer()
                 continue
-            elif key_code == CTRL_N:
+            elif key_code == CTRL_N and self.active_pane in ('editor', 'terminal'):
                 self.toggle_terminal()
                 continue
-            elif key_code == CTRL_T:
+            elif key_code == CTRL_T and self.active_pane == 'editor' and not self.search_mode:
                 self._select_and_insert_template()
                 continue
-            elif key_code == CTRL_B:
+            elif key_code == CTRL_B and self.active_pane == 'editor' and not self.search_mode:
                 self.run_build_command()
                 continue
-            elif key_code == CTRL_S:
+            elif key_code == CTRL_S and self.active_pane == 'editor' and not self.search_mode:
                 self.new_tab()
                 continue
-            elif key_code == CTRL_V:
+            elif key_code == CTRL_V and self.active_pane == 'editor' and not self.search_mode:
                 self.perform_paste()
                 continue
-            elif key_code == CTRL_L:
+            elif key_code == CTRL_L and self.active_pane == 'editor':
                 self.next_tab()
                 continue
 
@@ -5014,7 +5258,8 @@ class Editor(EditorDrawMixin):
                     self._apply_suggestion()
                     continue
                 self.save_history()
-                tab_spaces = " " * self.config.get("tab_width", 4)
+                _tw = self.config.get("tab_width", 4)
+                tab_spaces = " " * (_tw if isinstance(_tw, int) and _tw >= 1 else 4)
                 line = self.buffer.lines[self.cursor_y]
                 self.buffer.lines[self.cursor_y] = line[:self.cursor_x] + tab_spaces + line[self.cursor_x:]
                 self.move_cursor(self.cursor_y, self.cursor_x + len(tab_spaces), update_desired_x=True)
@@ -5031,8 +5276,9 @@ class Editor(EditorDrawMixin):
                 elif (self.config.get("auto_close_brackets", True)
                         and char_input in AUTO_CLOSE_PAIRS
                         and not (char_input in ('"', "'", '`')
-                                 and self.cursor_x > 0
-                                 and line[self.cursor_x - 1].isalnum())):
+                                 and (line[:self.cursor_x].count(char_input) % 2 == 1
+                                      or (self.cursor_x > 0
+                                          and line[self.cursor_x - 1].isalnum())))):
                     self.save_history()
                     closing = AUTO_CLOSE_PAIRS[char_input]
                     self.buffer.lines[self.cursor_y] = (

@@ -105,7 +105,11 @@ def count_selection_characters(lines, start, end):
     """
     if start is None or end is None:
         return 0
-    (sy, sx), (ey, ex) = sorted([start, end])
+    def clamp(pos):
+        y = max(0, min(pos[0], len(lines) - 1)) if lines else 0
+        x = max(0, min(pos[1], len(lines[y]))) if lines else 0
+        return (y, x)
+    (sy, sx), (ey, ex) = sorted([clamp(start), clamp(end)])
     if sy == ey:
         return max(0, ex - sx)
     total = len(lines[sy]) - sx
@@ -126,12 +130,11 @@ def fuzzy_score(query, candidate):
     if not query:
         return 0
     q = query.lower()
-    c = candidate.lower()
     score = 0
     pos = 0
     prev_matched = False
-    for i, ch in enumerate(c):
-        if pos < len(q) and ch == q[pos]:
+    for i, ch in enumerate(candidate):
+        if pos < len(q) and ch.lower()[:1] == q[pos]:
             bonus = 10
             if prev_matched:
                 bonus += 15
@@ -171,7 +174,12 @@ def list_files_for_fuzzy(root=".", limit=5000):
             if not d.startswith(".") and d not in skip_dirs
         ]
         for name in filenames:
-            path = os.path.join(dirpath, name)
+            if name == ".env" or name.startswith(".env."):
+                continue
+            full = os.path.join(dirpath, name)
+            if not os.path.isfile(full):
+                continue
+            path = full
             if root != ".":
                 path = os.path.relpath(path, root)
             else:
@@ -210,10 +218,16 @@ def save_session(path, tabs, active_idx):
     tabs は {"filename", "cursor_y", "cursor_x", "scroll_offset"} の
     dict のリスト。ファイル名のないタブは保存しない。
     """
-    data = {
-        "tabs": [t for t in tabs if t.get("filename")],
-        "active_idx": active_idx,
-    }
+    kept = []
+    new_active = 0
+    for i, t in enumerate(tabs):
+        fn = t.get("filename")
+        if not fn or "://" in fn:
+            continue
+        if i == active_idx:
+            new_active = len(kept)
+        kept.append(t)
+    data = {"tabs": kept, "active_idx": new_active}
     return _save_json(path, data)
 
 
@@ -225,14 +239,31 @@ def load_session(path):
     data = _load_json(path, None)
     if not isinstance(data, dict):
         return None
-    tabs = [
-        t for t in data.get("tabs", [])
-        if isinstance(t, dict) and t.get("filename") and os.path.exists(t["filename"])
-    ]
+    raw = data.get("tabs", [])
+    if not isinstance(raw, list):
+        return None
+    tabs = []
+    active = 0
+    orig_active = data.get("active_idx", 0)
+    for i, t in enumerate(raw):
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("filename")
+        if not isinstance(fn, str) or not fn or "://" in fn:
+            continue
+        if not os.path.isfile(fn):
+            continue
+        if i == orig_active:
+            active = len(tabs)
+        # カーソル位置などが型違いでも落ちないよう正規化する
+        entry = {"filename": fn}
+        for key in ("cursor_y", "cursor_x", "scroll_offset"):
+            v = t.get(key, 0)
+            entry[key] = v if isinstance(v, int) and not isinstance(v, bool) else 0
+        tabs.append(entry)
     if not tabs:
         return None
-    active = data.get("active_idx", 0)
-    if not isinstance(active, int) or not (0 <= active < len(tabs)):
+    if not (0 <= active < len(tabs)):
         active = 0
     return {"tabs": tabs, "active_idx": active}
 
@@ -255,3 +286,161 @@ def add_recent_file(path, filename, limit=20):
     recent = recent[:limit]
     _save_json(path, recent)
     return recent
+
+
+# --- Undo/Redo 履歴 ---
+
+class UndoHistory:
+    """編集前スナップショット方式の Undo/Redo。
+
+    record() は編集の直前に呼ぶ。undo(current) は現在の状態を
+    Redo 用に退避してから直前の状態を返す。スナップショットは
+    常にコピーして保持するので、後続の編集で書き換わらない。
+    """
+
+    def __init__(self, limit=50):
+        self.limit = max(1, limit) if isinstance(limit, int) else 50
+        self._undo = []
+        self._redo = []
+
+    @staticmethod
+    def _snap(lines, cursor_y, cursor_x):
+        return (list(lines), cursor_y, cursor_x)
+
+    def reset(self):
+        self._undo.clear()
+        self._redo.clear()
+
+    def record(self, lines, cursor_y, cursor_x):
+        snap = self._snap(lines, cursor_y, cursor_x)
+        if self._undo and self._undo[-1][0] == snap[0]:
+            # 同じ内容の連続記録はカーソル位置だけ更新する
+            self._undo[-1] = snap
+        else:
+            self._undo.append(snap)
+            if len(self._undo) > self.limit:
+                del self._undo[:len(self._undo) - self.limit]
+        self._redo.clear()
+
+    def undo(self, lines, cursor_y, cursor_x):
+        if not self._undo:
+            return None
+        self._redo.append(self._snap(lines, cursor_y, cursor_x))
+        lines_out, y, x = self._undo.pop()
+        return (list(lines_out), y, x)
+
+    def redo(self, lines, cursor_y, cursor_x):
+        if not self._redo:
+            return None
+        self._undo.append(self._snap(lines, cursor_y, cursor_x))
+        lines_out, y, x = self._redo.pop()
+        return (list(lines_out), y, x)
+
+    @property
+    def can_undo(self):
+        return bool(self._undo)
+
+    @property
+    def can_redo(self):
+        return bool(self._redo)
+
+
+# --- 設定の検証 ---
+
+def sanitize_config(user_config, defaults):
+    """ユーザー設定をデフォルトの型に合わせて検証し、安全な dict を返す。
+
+    型が合わない値はデフォルトに戻す。数値文字列 ("4") は数値へ変換する。
+    defaults にないキーはそのまま残す (プラグイン設定など)。
+    """
+    import copy as _copy
+    result = _copy.deepcopy(defaults)
+    if not isinstance(user_config, dict):
+        return result
+    for key, value in user_config.items():
+        if key not in defaults:
+            result[key] = value
+            continue
+        default = defaults[key]
+        if isinstance(default, bool):
+            if isinstance(value, bool):
+                result[key] = value
+            elif isinstance(value, str) and value.lower() in ("true", "false", "1", "0", "yes", "no"):
+                result[key] = value.lower() in ("true", "1", "yes")
+        elif isinstance(default, int):
+            if isinstance(value, bool):
+                pass
+            elif isinstance(value, int):
+                result[key] = value
+            elif isinstance(value, str):
+                try:
+                    result[key] = int(value)
+                except ValueError:
+                    pass
+        elif isinstance(default, float):
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                result[key] = float(value)
+            elif isinstance(value, str):
+                try:
+                    result[key] = float(value)
+                except ValueError:
+                    pass
+        elif isinstance(default, str):
+            if isinstance(value, str):
+                result[key] = value
+        elif isinstance(default, list):
+            if isinstance(value, list):
+                result[key] = [v for v in value if isinstance(v, str)]
+        elif isinstance(default, dict):
+            if isinstance(value, dict):
+                merged = _copy.deepcopy(default)
+                for k, v in value.items():
+                    if isinstance(v, str):
+                        merged[k] = v
+                result[key] = merged
+        else:
+            result[key] = value
+    return result
+
+
+# --- 改行の保持 ---
+
+def split_content(text):
+    """テキストを (行リスト, 改行コード, 末尾改行の有無) に分解する。"""
+    if "\r\n" in text:
+        newline = "\r\n"
+    elif "\r" in text:
+        newline = "\r"
+    else:
+        newline = "\n"
+    final_newline = text.endswith(("\n", "\r"))
+    lines = text.splitlines()
+    return (lines if lines else [""]), newline, final_newline
+
+
+def join_content(lines, newline="\n", final_newline=True):
+    """行リストを改行コードと末尾改行を保って結合する。"""
+    text = newline.join(lines)
+    if final_newline:
+        text += newline
+    return text
+
+
+# --- パス検証 (エクスプローラー) ---
+
+def is_safe_child_name(name):
+    """エクスプローラーで作成/リネームする名前として安全か。
+
+    パス区切りや .. を含む名前は、現在のディレクトリの外へ
+    出てしまうため拒否する。末尾の / はディレクトリ作成用に許可。
+    """
+    if not name or not name.strip():
+        return False
+    stripped = name.rstrip("/")
+    if not stripped or stripped in (".", ".."):
+        return False
+    if "/" in stripped or "\\" in stripped:
+        return False
+    if os.path.isabs(name):
+        return False
+    return True

@@ -144,3 +144,22 @@ def human_readable_size(size, decimal_places=1):
             break
         size /= 1024.0
     return f"{size:.{decimal_places}f}{unit}"
+
+def char_display_width(char, col=0, tab_width=4):
+    """タブストップを考慮した1文字の表示幅。col は行頭からの表示列。"""
+    if char == '\t':
+        if not isinstance(tab_width, int) or tab_width < 1:
+            tab_width = 4
+        return tab_width - (col % tab_width)
+    return get_char_width(char)
+
+def display_width_between(line, start, end, tab_width=4):
+    """line[start:end] の表示幅 (タブは行頭基準のタブストップで計算)。"""
+    col = 0
+    width = 0
+    for i, char in enumerate(line[:end]):
+        w = char_display_width(char, col, tab_width)
+        if i >= start:
+            width += w
+        col += w
+    return width
