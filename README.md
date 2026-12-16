@@ -168,7 +168,7 @@ For significantly faster startup, compile with Nuitka. See the [Nuitka Compilati
 | `Ctrl+B` | Build/Run current file |
 | `Ctrl+D` | Show Git diff for the current file |
 | `Ctrl+P` | Enter Command Mode (or Open Plugin Manager on Start Screen) |
-| `Esc` | Return to editor from panels |
+| `Esc` / `Shift+↑` | Return to editor from panels (file explorer / terminal) |
 
 ---
 

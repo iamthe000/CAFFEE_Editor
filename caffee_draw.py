@@ -72,118 +72,124 @@ class EditorDrawMixin:
         is_diff_view = self.current_syntax_rules and self.current_syntax_rules.get("language_name") == "diff"
         is_csv_preview = self.current_syntax_rules and self.current_syntax_rules.get("language_name") == "csv_preview"
 
+        # フレーム単位で一度だけ計算するもの (行・文字ごとの再計算を避ける)
+        syntax_patterns = []
+        if self.current_syntax_rules:
+            for key, attr in (("keywords", ATTR_KEYWORD), ("numbers", ATTR_NUMBER),
+                              ("strings", ATTR_STRING), ("comments", ATTR_COMMENT)):
+                pat = self.current_syntax_rules.get(key)
+                if pat:
+                    try:
+                        syntax_patterns.append((re.compile(pat), attr))
+                    except re.error:
+                        pass
+        sel_range = self.get_selection_range()
+        search_by_line = {}
+        for idx, (res_y, s0, e0) in enumerate(getattr(self, "search_results", []) or []):
+            search_by_line.setdefault(res_y, []).append(
+                (s0, e0, idx == self.active_search_idx))
+        tab_width = self.config.get("tab_width", 4)
+        if not isinstance(tab_width, int) or tab_width < 1:
+            tab_width = 4
+        show_relative = self.config.get("show_relative_linenum", False)
+        col_offset = self.col_offset
+        attr_search = curses.color_pair(20)
+        attr_search_active = curses.color_pair(21)
+        attr_linenum = curses.color_pair(3)
+
         for i in range(edit_h):
             file_line_idx = self.scroll_offset + i
             draw_y = edit_y + i
-            
+
             try:
                 self.stdscr.addstr(draw_y, edit_x, " " * edit_w)
             except curses.error: pass
-            
+
             if file_line_idx >= len(self.buffer):
-                self.safe_addstr(draw_y, edit_x, "~", curses.color_pair(3))
+                self.safe_addstr(draw_y, edit_x, "~", attr_linenum)
             else:
                 # --- 相対行数表示の処理 ---
-                show_relative = self.config.get("show_relative_linenum", False)
-                ln_str = ""
-                if show_relative:
-                    if file_line_idx == self.cursor_y:
-                        # カーソル行は絶対行数を表示
-                        ln_str = str(file_line_idx + 1).rjust(linenum_width - 1) + " "
-                    else:
-                        # それ以外は相対行数を表示
-                        relative_num = abs(file_line_idx - self.cursor_y)
-                        ln_str = str(relative_num).rjust(linenum_width - 1) + " "
+                if show_relative and file_line_idx != self.cursor_y:
+                    ln_str = str(abs(file_line_idx - self.cursor_y)).rjust(linenum_width - 1) + " "
                 else:
-                    # 通常の絶対行数表示
                     ln_str = str(file_line_idx + 1).rjust(linenum_width - 1) + " "
-                
-                self.safe_addstr(draw_y, edit_x, ln_str, curses.color_pair(3))
-                
+
+                self.safe_addstr(draw_y, edit_x, ln_str, attr_linenum)
+
                 line = self.buffer[file_line_idx]
-                
+
                 # --- 横スクロール対応: 表示領域に合わせて文字列をスライス ---
                 max_content_width = edit_w - linenum_width
-                
-                # col_offsetに基づいて表示部分を切り出し
-                display_line = line[self.col_offset : self.col_offset + max_content_width]
-                
+                display_line = line[col_offset : col_offset + max_content_width]
+
                 # --- シンタックスハイライト (全体に対して計算し、表示時にシフト) ---
                 line_attrs = [ATTR_NORMAL] * len(line)
-                
+
                 if is_diff_view:
                     if line.startswith('+'):
-                        for j in range(len(line_attrs)): line_attrs[j] = ATTR_DIFF_ADD
+                        line_attrs = [ATTR_DIFF_ADD] * len(line)
                     elif line.startswith('-'):
-                        for j in range(len(line_attrs)): line_attrs[j] = ATTR_DIFF_REMOVE
+                        line_attrs = [ATTR_DIFF_REMOVE] * len(line)
                 elif is_csv_preview:
                     if file_line_idx == 1: # Header row
-                        for j in range(len(line_attrs)): line_attrs[j] = ATTR_STRING
-                
-                if self.current_syntax_rules:
-                    if "keywords" in self.current_syntax_rules:
-                        for match in re.finditer(self.current_syntax_rules["keywords"], line):
-                            for j in range(match.start(), match.end()):
-                                if j < len(line_attrs): line_attrs[j] = ATTR_KEYWORD
-                    if "numbers" in self.current_syntax_rules:
-                        for match in re.finditer(self.current_syntax_rules["numbers"], line):
-                             for j in range(match.start(), match.end()):
-                                if j < len(line_attrs): line_attrs[j] = ATTR_NUMBER
-                    if "strings" in self.current_syntax_rules:
-                        for match in re.finditer(self.current_syntax_rules["strings"], line):
-                            for j in range(match.start(), match.end()):
-                                if j < len(line_attrs): line_attrs[j] = ATTR_STRING
-                    if "comments" in self.current_syntax_rules:
-                         for match in re.finditer(self.current_syntax_rules["comments"], line):
-                            for j in range(match.start(), match.end()):
-                                if j < len(line_attrs): line_attrs[j] = ATTR_COMMENT
+                        line_attrs = [ATTR_STRING] * len(line)
 
-                # --- 描画ループ ---
+                for pattern, pat_attr in syntax_patterns:
+                    for match in pattern.finditer(line):
+                        for j in range(match.start(), min(match.end(), len(line_attrs))):
+                            line_attrs[j] = pat_attr
+
+                # 検索ハイライト・選択範囲をこの行分だけ属性に反映
+                for s0, e0, is_active in search_by_line.get(file_line_idx, ()):
+                    hl = attr_search_active if is_active else attr_search
+                    for j in range(max(s0, 0), min(e0, len(line_attrs))):
+                        line_attrs[j] = hl
+                if sel_range:
+                    (sy, sx), (ey, ex) = sel_range
+                    if sy <= file_line_idx <= ey:
+                        lo = sx if file_line_idx == sy else 0
+                        hi = ex if file_line_idx == ey else len(line_attrs)
+                        for j in range(max(lo, 0), min(hi, len(line_attrs))):
+                            line_attrs[j] = ATTR_SELECT
+
+                # --- 描画ループ (同じ属性の連続文字はまとめてaddstr) ---
                 base_x = edit_x + linenum_width
                 current_screen_x = base_x
-
-                tab_width = self.config.get("tab_width", 4)
-                if not isinstance(tab_width, int) or tab_width < 1:
-                    tab_width = 4
-                # col_offset 時点の表示列 (タブストップ計算用)
                 line_col = 0
-                for _ch in line[:self.col_offset]:
+                for _ch in line[:col_offset]:
                     line_col += char_display_width(_ch, line_col, tab_width)
+                run_text = []
+                run_x = current_screen_x
+                run_attr = None
+
+                def flush_run():
+                    if run_text:
+                        self.safe_addstr(draw_y, run_x, "".join(run_text), run_attr)
+                        run_text.clear()
+
                 for cx, char in enumerate(display_line):
                     if current_screen_x >= edit_x + edit_w:
                         break
-
-                    # 実際のバッファ上のインデックス
-                    real_index = self.col_offset + cx
-                    
-                    attr = ATTR_NORMAL
-                    if real_index < len(line_attrs):
-                        attr = line_attrs[real_index]
-
-                    # Apply search highlighting, but allow selection to override it
-                    highlight_type = self._get_search_highlight_at(file_line_idx, real_index)
-                    if highlight_type == 'active':
-                        attr = curses.color_pair(21)
-                    elif highlight_type == 'normal':
-                        attr = curses.color_pair(20)
-                    
-                    if self.is_in_selection(file_line_idx, real_index):
-                        attr = ATTR_SELECT
-
+                    real_index = col_offset + cx
+                    attr = line_attrs[real_index] if real_index < len(line_attrs) else ATTR_NORMAL
                     char_width = char_display_width(char, line_col, tab_width)
-
                     if current_screen_x + char_width > edit_x + edit_w:
                         break
-
                     if char == '\t':
+                        flush_run()
                         self.safe_addstr(draw_y, current_screen_x, " " * char_width, attr)
                     elif char == '\u3000':
+                        flush_run()
                         self.safe_addstr(draw_y, current_screen_x, "　", ATTR_ZENKAKU)
                     else:
-                        self.safe_addstr(draw_y, current_screen_x, char, attr)
-
+                        if run_attr != attr:
+                            flush_run()
+                            run_x = current_screen_x
+                            run_attr = attr
+                        run_text.append(char)
                     current_screen_x += char_width
                     line_col += char_width
+                flush_run()
 
         # --- Explorer & Terminal Draw ---
         if self.show_explorer:

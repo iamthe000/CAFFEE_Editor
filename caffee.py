@@ -1381,12 +1381,17 @@ class FileExplorer:
 
             # self.filesの構造を詳細辞書に変更
             self.files = [{"name": "..", "is_dir": True, "mtime": 0, "size": 0}] + sorted_items
+            # ヘッダー表示用の件数は描画のたびに数え直さずここでキャッシュ
+            self._dirs_count = sum(1 for f in sorted_items if f["is_dir"])
+            self._files_count = len(sorted_items) - self._dirs_count
 
             if self.selected_index >= len(self.files):
                 self.selected_index = max(0, len(self.files) - 1)
 
         except OSError:
             self.files = [{"name": "..", "is_dir": True, "mtime": 0, "size": 0}]
+            self._dirs_count = 0
+            self._files_count = 0
 
     def navigate(self, delta):
         self.selected_index += delta
@@ -1501,8 +1506,8 @@ class FileExplorer:
         if len(path_str) > w - 4:
             path_str = "..." + path_str[-(w - 7):]
 
-        dirs_count = sum(1 for f in self.files if f["is_dir"] and f["name"] != "..")
-        files_count = len(self.files) - dirs_count - 1 # -1 for ".."
+        dirs_count = getattr(self, "_dirs_count", 0)
+        files_count = getattr(self, "_files_count", 0)
 
         sort_indicator = f"{self.sort_by.capitalize()}({self.sort_order})"
         header_l = f" {path_str} [{dirs_count}D/{files_count}F] "
@@ -1680,12 +1685,21 @@ class Terminal:
     def read_output(self):
         if not self.master_fd: return False
         try:
-            r, _, _ = select.select([self.master_fd], [], [], 0)
-            if self.master_fd in r:
-                data = os.read(self.master_fd, 1024)
-                if not data: return False
-                
-                text = data.decode('utf-8', errors='replace')
+            chunks = []
+            # 溜まっている分をまとめて読む (1KBずつだと大量出力時に
+            # フレームを何度も消費して切替や入力が遅れる)
+            for _ in range(64):
+                r, _, _ = select.select([self.master_fd], [], [], 0)
+                if self.master_fd not in r:
+                    break
+                data = os.read(self.master_fd, 65536)
+                if not data:
+                    break
+                chunks.append(data)
+                if len(data) < 65536:
+                    break
+            if chunks:
+                text = b"".join(chunks).decode('utf-8', errors='replace')
                 # iSH環境で発生するNULL文字(\x00)を除去
                 text = text.replace('\0', '')
                 text = strip_ansi(text)
@@ -4978,7 +4992,12 @@ class Editor(EditorDrawMixin):
             }
             for tab in self.tabs
         ]
-        save_session(self._session_path, tabs, self.active_tab_idx)
+        # 変化がなければファイル書き込みをスキップ (2秒ごとの無駄なI/O回避)
+        snapshot = (self.active_tab_idx,
+                    tuple(tuple(sorted(t.items())) for t in tabs))
+        if snapshot != getattr(self, "_last_session_snapshot", None):
+            save_session(self._session_path, tabs, self.active_tab_idx)
+            self._last_session_snapshot = snapshot
         self._last_session_save = time.time()
 
     def _maybe_autosave(self):
@@ -5131,12 +5150,24 @@ class Editor(EditorDrawMixin):
         """Alt+矢印のキーコードなら (操作, 方向) を返す。"""
         try:
             name = curses.keyname(key_code).decode()
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, curses.error):
             return None
         return {
             'kUP3': ('move', -1), 'kDN3': ('move', 1),
             'kUP4': ('dup', -1), 'kDN4': ('dup', 1),
         }.get(name)
+
+    def _is_shift_up(self, key_code):
+        """Shift+↑ のキーコードか (ncurses: KEY_SR / PDCurses: KEY_SUP)。"""
+        if key_code == getattr(curses, "KEY_SR", -999):
+            return True
+        sup = getattr(curses, "KEY_SUP", None)
+        if sup is not None and key_code == sup:
+            return True
+        try:
+            return curses.keyname(key_code).decode() in ("KEY_SR", "KEY_SUP")
+        except (ValueError, UnicodeDecodeError, curses.error):
+            return False
 
     # --- 括弧の対応ハイライト ---
     def _draw_bracket_highlight(self):
@@ -5334,32 +5365,49 @@ class Editor(EditorDrawMixin):
         self.active_tab_idx = len(self.tabs) - 1
 
     def main_loop(self):
+        # アイドル時は再描画しない (キー/ターミナル出力/状態変化があった時だけ)
+        needs_redraw = True
+        last_size = None
         while not self.should_exit:
+            status_before = self.status_message
             self._maybe_show_update_notice()
             self._maybe_show_upgrade_result()
             self._maybe_autosave()
             if time.time() - self._last_session_save > 2:
                 self._save_session_now()
-            self.stdscr.erase()
+            if self.status_message != status_before:
+                needs_redraw = True
+            # ステータス表示の期限切れも再描画対象
+            if (self.status_message and self.status_expire_time
+                    and datetime.datetime.now() > self.status_expire_time):
+                needs_redraw = True
             self.height, self.width = self.stdscr.getmaxyx()
-            
+            if (self.height, self.width) != last_size:
+                needs_redraw = True
+                last_size = (self.height, self.width)
+
             if self.filename and os.path.exists(self.filename):
                 try:
                     mtime = os.path.getmtime(self.filename)
                     if self.file_mtime and mtime != self.file_mtime:
-                        self.set_status("File changed on disk.", timeout=5)
+                        if self.status_message != "File changed on disk.":
+                            self.set_status("File changed on disk.", timeout=5)
+                            needs_redraw = True
                 except OSError:
                     pass
-            
+
             if self.show_terminal and self.terminal:
                 if self.terminal.read_output():
-                    pass
+                    needs_redraw = True
 
-            self.draw_ui()
-            self.draw_content()
-            self._draw_bracket_highlight()
-            self._draw_minimap()
-            self._draw_suggestions()
+            if needs_redraw:
+                self.stdscr.erase()
+                self.draw_ui()
+                self.draw_content()
+                self._draw_bracket_highlight()
+                self._draw_minimap()
+                self._draw_suggestions()
+                needs_redraw = False
             
             if self.active_pane == 'editor':
                 linenum_width = max(4, len(str(len(self.buffer)))) + 1
@@ -5443,15 +5491,25 @@ class Editor(EditorDrawMixin):
                                         self.duplicate_current_line(1)
                                 alt_handled = True
                                 break
+                            elif seq in ("[1;2A", "[1;2B"):
+                                # Shift+Up/Down (KEY_SRに変換されない端末向け)
+                                # Shift+Up はパネルからエディタへ戻る
+                                if seq == "[1;2A" and self.active_pane in (
+                                        'explorer', 'terminal', 'full_screen_explorer'):
+                                    self.active_pane = 'editor'
+                                alt_handled = True
+                                break
                             elif not ("[200~".startswith(seq) or "[1;3A".startswith(seq)
                                       or "[1;3B".startswith(seq) or "[1;4A".startswith(seq)
-                                      or "[1;4B".startswith(seq)):
+                                      or "[1;4B".startswith(seq) or "[1;2A".startswith(seq)
+                                      or "[1;2B".startswith(seq)):
                                 break
                     except curses.error:
                         pass
 
                     self.stdscr.nodelay(False)
                     if paste_detected or alt_handled:
+                        needs_redraw = True
                         continue
                     else:
                         # 読みすぎた文字をキューに戻す
@@ -5478,6 +5536,13 @@ class Editor(EditorDrawMixin):
                         char_input = key_in
             
             if key_code == -1 and char_input is None: continue
+            needs_redraw = True
+
+            # Shift+Up: ファイラー/ターミナルからエディタへ戻る (Escの判別待ち回避)
+            if key_code != -1 and self._is_shift_up(key_code) and self.active_pane in (
+                    'explorer', 'terminal', 'full_screen_explorer'):
+                self.active_pane = 'editor'
+                continue
 
             # Alt+Up/Down = 行移動, Alt+Shift+Up/Down = 行複製
             alt_action = self._alt_arrow_action(key_code) if key_code != -1 else None
@@ -5800,7 +5865,14 @@ class Editor(EditorDrawMixin):
                 self._update_suggestions()
 
 def main(stdscr, start_time):
-    os.environ.setdefault('ESCDELAY', '25')
+    # Esc単体の判別待ちを短くする。ESCDELAY環境変数は initscr 時点で
+    # 読まれるため、ここで setdefault しても効かない (既定1000msのまま)。
+    # set_escdelay があれば直接設定する (start_app 側でも環境変数を先に設定)。
+    if hasattr(curses, "set_escdelay"):
+        try:
+            curses.set_escdelay(25)
+        except curses.error:
+            pass
     curses.raw()
     # ブラケットペーストモードを有効化
     sys.stdout.write("\x1b[?200h")
@@ -5820,6 +5892,8 @@ def main(stdscr, start_time):
         sys.stdout.flush()
 
 def start_app():
+    # curses初期化 (initscr) より前に設定しないとESCDELAYは効かない
+    os.environ.setdefault('ESCDELAY', '25')
     start_time = time.time()
     term = os.environ.get("TERM", "")
     if "ish" in term:

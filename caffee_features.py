@@ -101,7 +101,7 @@ def move_line(lines, y, direction):
 
 def count_characters(lines):
     """バッファ全体の文字数 (改行を除く) を返す。"""
-    return sum(len(line) for line in lines)
+    return sum(map(len, lines))
 
 
 def count_selection_characters(lines, start, end):
