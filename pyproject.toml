@@ -36,9 +36,9 @@ Homepage = "https://github.com/iamthe000/CAFFEE_Editor"
 caffee = "caffee:start_app"
 
 [tool.hatch.version]
-path = "caffee.py"
+path = "caffee_constants.py"
 
 [tool.hatch.build.targets.wheel]
-include = ["/caffee.py", "/caffee_text.py"]
+include = ["/caffee.py", "/caffee_text.py", "/caffee_constants.py", "/caffee_draw.py"]
 
 
