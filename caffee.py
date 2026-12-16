@@ -55,11 +55,14 @@ from caffee_features import (
     move_item,
     parse_git_blame_porcelain,
     split_content,
+    build_upgrade_command,
     fetch_latest_stable_version,
     load_update_state,
+    parse_pip_upgrade_result,
     save_update_state,
     should_check_update,
     update_available,
+    update_notice_message,
 )
 
 # --- 定数定義 (Key Codes) ---
@@ -1764,6 +1767,8 @@ class Editor(EditorDrawMixin):
         self.status_message = ""
         self.status_expire_time = None
         self._pending_update_version = None # アップデート通知待ちの新バージョン
+        self._upgrade_running = False # :upgrade 実行中か
+        self._pending_upgrade_result = None # :upgrade 完了通知待ち (成功か, 文)
 
         # プラグインをロードして、カスタム設定とシンタックスを登録
         self.load_plugins()
@@ -1909,7 +1914,8 @@ class Editor(EditorDrawMixin):
             'moveleft': lambda: self._move_current_tab(self.active_tab_idx - 1),
             'moveright': lambda: self._move_current_tab(self.active_tab_idx + 1),
             'minimap': self._command_minimap,
-            'blame': self._command_blame
+            'blame': self._command_blame,
+            'upgrade': self._command_upgrade
         }
 
         self.init_colors()
@@ -4137,10 +4143,41 @@ class Editor(EditorDrawMixin):
                 and datetime.datetime.now() < self.status_expire_time:
             return
         self._pending_update_version = None
-        self.set_status(
-            f"caffee {version} がリリースされています。"
-            "pip install --upgrade caffee で更新できます",
-            timeout=10)
+        self.set_status(update_notice_message(version), timeout=10)
+
+    def _command_upgrade(self, *args):
+        """'upgrade'コマンド: pip で caffee を最新正式版へ更新する。
+
+        実行はバックグラウンドスレッドで行い、UIは固めない。
+        完了/失敗はメインループでステータス表示する。
+        """
+        if self._upgrade_running:
+            self.set_status("Upgrade already in progress...", timeout=3)
+            return
+        self._upgrade_running = True
+        self.set_status("Upgrading caffee via pip...", timeout=10)
+        thread = threading.Thread(target=self._upgrade_worker, daemon=True)
+        thread.start()
+
+    def _upgrade_worker(self):
+        try:
+            result = subprocess.run(
+                build_upgrade_command(),
+                capture_output=True, text=True, timeout=300)
+            self._pending_upgrade_result = parse_pip_upgrade_result(
+                result.returncode, result.stdout, result.stderr)
+        except Exception as e:
+            self._pending_upgrade_result = (False, f"Upgrade failed: {e}")
+        finally:
+            self._upgrade_running = False
+
+    def _maybe_show_upgrade_result(self):
+        """':upgrade' の結果が届いていれば、ステータスバーに表示する。"""
+        if self._pending_upgrade_result is None:
+            return
+        _ok, message = self._pending_upgrade_result
+        self._pending_upgrade_result = None
+        self.set_status(message, timeout=10)
 
     def set_status(self, msg, timeout=3):
         self.status_message = msg
@@ -5131,6 +5168,7 @@ class Editor(EditorDrawMixin):
     def main_loop(self):
         while not self.should_exit:
             self._maybe_show_update_notice()
+            self._maybe_show_upgrade_result()
             self._maybe_autosave()
             if time.time() - self._last_session_save > 2:
                 self._save_session_now()

@@ -8,6 +8,7 @@ import datetime
 import json
 import os
 import re
+import sys
 
 # --- 括弧 ---
 BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}"}
@@ -820,3 +821,36 @@ def fetch_latest_stable_version(url=PYPI_JSON_URL, timeout=3, opener=None):
         return latest_stable_from_pypi(json.loads(raw))
     except Exception:
         return None
+
+
+def update_notice_message(version):
+    """アップデート通知のステータス文 (UIに合わせて英語)。"""
+    return (f"caffee {version} is available. "
+            "Run :upgrade (Ctrl+P) to update.")
+
+
+def build_upgrade_command(executable=None):
+    """pip で caffee を最新正式版へ更新するコマンドを組み立てる。
+
+    プレリリースは含めない (beta 利用者が正式版へ移る想定)。
+    """
+    return [executable or sys.executable, "-m", "pip", "install",
+            "--upgrade", "caffee"]
+
+
+def parse_pip_upgrade_result(returncode, stdout, stderr):
+    """pip install の結果を (成功か, ステータス文) に変換する。"""
+    if returncode == 0:
+        match = re.search(r"Successfully installed caffee-(\S+)", stdout or "")
+        if match:
+            return True, (f"Updated to caffee {match.group(1)}. "
+                          "Please restart CAFFEE.")
+        if "already satisfied" in (stdout or ""):
+            return True, "caffee is already up to date."
+        return True, "Upgrade finished. Please restart CAFFEE."
+    lines = [line.strip() for line in (stderr or "").splitlines()
+             if line.strip()]
+    detail = lines[-1] if lines else f"pip exited with code {returncode}"
+    if len(detail) > 120:
+        detail = detail[:117] + "..."
+    return False, f"Upgrade failed: {detail}"
