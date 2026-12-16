@@ -9,6 +9,7 @@ import os
 import re
 
 from caffee_constants import DEFAULT_KEYBINDINGS, EDITOR_NAME, VERSION
+from caffee_features import count_characters, count_selection_characters
 from caffee_text import get_char_width, truncate_to_width
 
 
@@ -294,6 +295,14 @@ class EditorDrawMixin:
                 self.status_expire_time = None
         
         pos_info = f" {self.cursor_y + 1}:{self.cursor_x + 1} "
+        if self.config.get("show_char_count", True):
+            total_chars = count_characters(self.buffer.lines)
+            if self.mark_pos:
+                sel_chars = count_selection_characters(
+                    self.buffer.lines, self.mark_pos, (self.cursor_y, self.cursor_x))
+                pos_info = f" {sel_chars}/{total_chars} chars " + pos_info
+            else:
+                pos_info = f" {total_chars} chars " + pos_info
         
         vim_status_str = ""
         if self.vim_mode:

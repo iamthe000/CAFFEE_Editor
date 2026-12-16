@@ -78,6 +78,13 @@
 - **Plugin System** - Extend functionality with custom Python scripts.
 - **Atomic File Saving** - Safe file operations with automatic backup creation.
 - **Undo/Redo** - Comprehensive history management with configurable limits.
+- **Session Restore** - Reopens the tabs and cursor positions from your last session (`session_restore`).
+- **Recent Files** - Shown on the start screen (number keys to open), or via the `:recent` command.
+- **Line Duplicate/Move** - `Alt+Up/Down` moves a line, `Alt+Shift+Up/Down` duplicates it (`:dup` / `:moveup` / `:movedown` also work).
+- **Character Count** - Total and selected character counts in the status bar.
+- **Autosave** - Periodically saves modified tabs (`autosave` / `autosave_interval`, off by default).
+- **Bracket Support** - Auto-closing brackets/quotes and matching-bracket highlighting.
+- **Fuzzy File Open** - Open files by fuzzy name search with `:ff`.
 
 ---
 
