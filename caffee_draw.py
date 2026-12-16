@@ -10,7 +10,7 @@ import re
 
 from caffee_constants import DEFAULT_KEYBINDINGS, EDITOR_NAME, VERSION
 from caffee_features import count_characters, count_selection_characters
-from caffee_text import get_char_width, truncate_to_width
+from caffee_text import char_display_width, get_char_width, truncate_to_width
 
 
 class EditorDrawMixin:
@@ -137,6 +137,13 @@ class EditorDrawMixin:
                 base_x = edit_x + linenum_width
                 current_screen_x = base_x
 
+                tab_width = self.config.get("tab_width", 4)
+                if not isinstance(tab_width, int) or tab_width < 1:
+                    tab_width = 4
+                # col_offset 時点の表示列 (タブストップ計算用)
+                line_col = 0
+                for _ch in line[:self.col_offset]:
+                    line_col += char_display_width(_ch, line_col, tab_width)
                 for cx, char in enumerate(display_line):
                     if current_screen_x >= edit_x + edit_w:
                         break
@@ -158,17 +165,20 @@ class EditorDrawMixin:
                     if self.is_in_selection(file_line_idx, real_index):
                         attr = ATTR_SELECT
 
-                    char_width = get_char_width(char)
-                    
+                    char_width = char_display_width(char, line_col, tab_width)
+
                     if current_screen_x + char_width > edit_x + edit_w:
                         break
 
-                    if char == '\u3000':
+                    if char == '\t':
+                        self.safe_addstr(draw_y, current_screen_x, " " * char_width, attr)
+                    elif char == '\u3000':
                         self.safe_addstr(draw_y, current_screen_x, "　", ATTR_ZENKAKU)
                     else:
                         self.safe_addstr(draw_y, current_screen_x, char, attr)
 
                     current_screen_x += char_width
+                    line_col += char_width
 
         # --- Explorer & Terminal Draw ---
         if self.show_explorer:
@@ -199,9 +209,9 @@ class EditorDrawMixin:
         if not self.search_mode:
             return
 
-        # 検索UIはフッターメニューの上に2行表示
+        # 検索UIは画面最下部の2行 (編集領域側でこの分を予約済み)
         ui_h = 2
-        start_y = self.height - self.menu_height - self.status_height - ui_h
+        start_y = max(0, self.height - ui_h)
         
         search_label = "Search: "
         replace_label = "Replace: "
@@ -239,8 +249,7 @@ class EditorDrawMixin:
         menu_lines = []
 
         if self.search_mode:
-            self.draw_search_ui()
-            self.menu_height = 0 # 検索UIが表示されている間はキーバインドヒントを非表示
+            self.menu_height = 2 # 検索UIの2行分を予約 (キーバインドヒントの代わり)
         else:
             current_line_text = ""
             
@@ -322,6 +331,9 @@ class EditorDrawMixin:
         if vim_status_str:
             right_status_x -= len(vim_status_str)
             self.safe_addstr(status_y, right_status_x, vim_status_str, curses.color_pair(1))
+
+        if self.search_mode:
+            self.draw_search_ui()
 
     def draw_tab_bar(self):
         """Draws the tab bar at the top of the screen"""
