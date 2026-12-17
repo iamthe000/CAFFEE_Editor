@@ -95,6 +95,9 @@ from caffee_features import (
     TETRIS_WIDTH,
     TetrisGame,
     tetris_drop_interval,
+    complete_word,
+    format_completion_hint,
+    path_completion_candidates,
 )
 
 # --- 定数定義 (Key Codes) ---
@@ -3088,13 +3091,22 @@ class Editor(EditorDrawMixin):
             tab.search_origin = (self.cursor_y, self.cursor_x)
         self._find_all_matches(origin=tab.search_origin)
 
-    def _prompt_for_input(self, prompt_msg, default_text=""):
-        """Draws a prompt on the status bar and waits for user text input."""
+    def _prompt_for_input(self, prompt_msg, default_text="", completer=None):
+        """Draws a prompt on the status bar and waits for user text input.
+
+        completer(buffer, state, reverse) -> (buffer, hint, state) を渡すと
+        Tab (Shift+Tab で逆順) 補完が効く。hint は入力欄の右に表示される。
+        """
         buffer = default_text
         cursor_char = "_"
+        completion_state = None
+        completion_hint = ""
 
         while True:
-            self.set_status(f"{prompt_msg}{buffer}{cursor_char}", timeout=None)
+            display = f"{prompt_msg}{buffer}{cursor_char}"
+            if completion_hint:
+                display += f"  {completion_hint}"
+            self.set_status(display, timeout=None)
             self.draw_ui()
             self.stdscr.refresh()
 
@@ -3119,10 +3131,19 @@ class Editor(EditorDrawMixin):
             elif key_code == KEY_ESC or key_code == CTRL_C:
                 self.set_status("")
                 return None # Cancelled
+            elif completer is not None and key_code in (
+                    KEY_TAB, getattr(curses, "KEY_BTAB", -999)):
+                buffer, completion_hint, completion_state = completer(
+                    buffer, completion_state,
+                    reverse=(key_code != KEY_TAB))
             elif key_code in (curses.KEY_BACKSPACE, KEY_BACKSPACE, KEY_BACKSPACE2):
                 buffer = buffer[:-1]
+                completion_state = None
+                completion_hint = ""
             elif char_input:
                 buffer += char_input
+                completion_state = None
+                completion_hint = ""
 
     def _prompt_for_confirmation(self, prompt_msg):
         """Displays a confirmation prompt and waits for 'y' or 'n'."""
@@ -5349,11 +5370,67 @@ class Editor(EditorDrawMixin):
         self.active_pane = 'terminal'
         self.terminal.write_input(cmd + "\n")
 
+    # Tab補完の対象から外すコマンド (隠しコマンド)
+    _COMPLETION_HIDDEN_COMMANDS = frozenset({"tetris"})
+    # 引数をファイルパスとして補完するコマンド
+    _COMPLETION_FILE_COMMANDS = frozenset({"open", "o", "saveas", "macro"})
+
     def enter_command_mode(self):
         """コマンド入力モードを開始する"""
-        command_str = self._prompt_for_input(":")
+        command_str = self._prompt_for_input(
+            ":", completer=self._complete_command)
         if command_str is not None:
             self.execute_command(command_str)
+
+    def _complete_command(self, buffer, state, reverse=False):
+        """コマンドモードのTab補完。(buffer, hint, state) を返す。"""
+        if buffer != buffer.lstrip():
+            return buffer, "", None
+        if " " not in buffer:
+            names = [name for name in self.commands
+                     if name not in self._COMPLETION_HIDDEN_COMMANDS]
+            word, candidates, index, state = complete_word(
+                buffer, names, state, reverse=reverse)
+            if len(candidates) == 1:
+                return word + " ", "", None
+            hint = format_completion_hint(
+                candidates, index,
+                max_width=max(10, self.width - len(buffer) - 6))
+            return word, hint, state
+
+        cmd, _, rest = buffer.partition(" ")
+        arg = rest.lstrip()
+        head = buffer[:len(buffer) - len(arg)] if arg else buffer
+        if cmd in self._COMPLETION_FILE_COMMANDS:
+            if arg.startswith(("'", '"')):
+                return buffer, "", None
+            candidates = path_completion_candidates(arg)
+            word, candidates, index, state = complete_word(
+                arg, candidates, state, reverse=reverse)
+            if len(candidates) == 1 and not word.endswith("/"):
+                return head + word + " ", "", None
+            hint = format_completion_hint(
+                candidates, index,
+                max_width=max(10, self.width - len(buffer) - 6))
+            return head + word, hint, state
+        if " " in arg:
+            return buffer, "", None
+        if cmd == "snippet":
+            candidates = list(self._current_snippets())
+        elif cmd == "set":
+            candidates = list(DEFAULT_CONFIG)
+        elif cmd == "template":
+            candidates = list(self.config.get("templates", {}))
+        else:
+            return buffer, "", None
+        word, candidates, index, state = complete_word(
+            arg, candidates, state, reverse=reverse)
+        if len(candidates) == 1:
+            return head + word + " ", "", None
+        hint = format_completion_hint(
+            candidates, index,
+            max_width=max(10, self.width - len(buffer) - 6))
+        return head + word, hint, state
 
     def execute_command(self, command_str):
         """コマンド文字列を解釈して実行する"""

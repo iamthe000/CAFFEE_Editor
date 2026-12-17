@@ -101,7 +101,7 @@ The breadcrumb bar shows the file path and the function/class you're in. If you 
 
 ## Command mode
 
-`Ctrl+P`, type a command, Enter.
+`Ctrl+P`, type a command, Enter. Tab completes command names: with several candidates it fills in the common prefix and lists them in the status bar, and pressing Tab again cycles through them (Shift+Tab goes the other way). Arguments complete too where it makes sense — file paths for `open`/`saveas`/`macro`, snippet names, setting keys, template names.
 
 | Command | Alias | What it does |
 |---------|-------|--------------|

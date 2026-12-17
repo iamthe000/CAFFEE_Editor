@@ -2258,3 +2258,133 @@ class TetrisGame:
             self.board = ([[0] * TETRIS_WIDTH for _ in range(cleared)]
                           + kept)
         return cleared
+
+
+# --- コマンドモードのTab補完 ---
+
+def common_prefix(words):
+    """文字列リストの共通プレフィックスを返す。"""
+    words = list(words)
+    if not words:
+        return ""
+    prefix = words[0]
+    for word in words[1:]:
+        while not word.startswith(prefix):
+            prefix = prefix[:-1]
+            if not prefix:
+                return ""
+    return prefix
+
+
+def completion_candidates(word, candidates):
+    """word で始まる候補を重複なし・ソート済みで返す。"""
+    return sorted({c for c in candidates if c.startswith(word)})
+
+
+def complete_word(word, candidates, state=None, reverse=False):
+    """1語分の補完を進める。
+
+    state は前回の戻り値の state をそのまま渡す (Tab連打の巡回用)。
+    戻り値: (新しい語, 候補リスト, 選択中インデックス or None, 新しい state)
+
+    - 候補1つ: その候補に補完する
+    - 候補複数で共通プレフィックスが伸びる: そこまで補完して候補を返す
+    - それ以外 (Tab連打): 候補を順に巡回する
+    """
+    if state is not None and word == state.get("last_word"):
+        cands = state["candidates"]
+        if not cands:
+            return word, [], None, state
+        if len(cands) == 1:
+            return word, cands, 0, state
+        index = state.get("index")
+        if index is None:
+            index = len(cands) - 1 if reverse else 0
+        else:
+            index = (index - 1) % len(cands) if reverse \
+                else (index + 1) % len(cands)
+        new_word = cands[index]
+        return new_word, cands, index, {
+            "candidates": cands, "index": index, "last_word": new_word}
+
+    cands = completion_candidates(word, candidates)
+    if not cands:
+        return word, [], None, {
+            "candidates": [], "index": None, "last_word": word}
+    if len(cands) == 1:
+        return cands[0], cands, 0, {
+            "candidates": cands, "index": 0, "last_word": cands[0]}
+    prefix = common_prefix(cands)
+    new_word = prefix if len(prefix) > len(word) else word
+    return new_word, cands, None, {
+        "candidates": cands, "index": None, "last_word": new_word}
+
+
+def format_completion_hint(candidates, index=None, max_width=80):
+    """候補一覧をステータスバー表示用に整形する。
+
+    選択中の候補は [候補] と括る。max_width に収まらない場合は
+    選択中を中心に前後を切り取り、省略記号を付ける。
+    """
+    if not candidates:
+        return ""
+    parts = [
+        f"[{c}]" if i == index else c for i, c in enumerate(candidates)]
+    text = " ".join(parts)
+    if len(text) <= max_width:
+        return text
+    center = index if index is not None else 0
+    # 選択中を含む範囲を、幅に収まるまで広げる
+    lo = hi = center
+    width = len(parts[center])
+    while True:
+        grew = False
+        if hi + 1 < len(parts) and width + 1 + len(parts[hi + 1]) <= max_width - 4:
+            hi += 1
+            width += 1 + len(parts[hi])
+            grew = True
+        if lo - 1 >= 0 and width + 1 + len(parts[lo - 1]) <= max_width - 4:
+            lo -= 1
+            width += 1 + len(parts[lo])
+            grew = True
+        if not grew:
+            break
+    text = " ".join(parts[lo:hi + 1])
+    if lo > 0:
+        text = "... " + text
+    if hi < len(parts) - 1:
+        text = text + " ..."
+    return text
+
+
+def path_completion_candidates(partial, base_dir=None):
+    """パス断片に対する補完候補 (partial と同じ接頭辞を持つ完全なパス)。
+
+    ディレクトリには末尾に / を付ける。隠しファイルは断片が
+    ドットで始まる時だけ含める。
+    """
+    base_dir = base_dir or os.getcwd()
+    partial = os.path.expanduser(partial) if partial.startswith("~") else partial
+    dir_part, _, name_part = partial.rpartition("/")
+    if dir_part:
+        list_dir = dir_part if os.path.isabs(dir_part) \
+            else os.path.join(base_dir, dir_part)
+        prefix = dir_part + "/"
+    else:
+        list_dir = base_dir
+        prefix = ""
+    try:
+        entries = os.listdir(list_dir)
+    except OSError:
+        return []
+    results = []
+    for entry in entries:
+        if entry.startswith(".") and not name_part.startswith("."):
+            continue
+        if not entry.startswith(name_part):
+            continue
+        candidate = prefix + entry
+        if os.path.isdir(os.path.join(list_dir, entry)):
+            candidate += "/"
+        results.append(candidate)
+    return sorted(results)
