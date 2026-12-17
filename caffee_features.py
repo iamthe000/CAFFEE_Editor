@@ -218,6 +218,28 @@ def _save_json(path, data):
         return False
 
 
+def session_restore_mode(value):
+    """session_restore 設定値を "auto" / "manual" / "off" に正規化する。
+
+    True (デフォルト): セッションを保存し、スタート画面で選んだ時だけ復元。
+    "auto": 起動時に自動復元 (従来動作)。
+    False / "off": セッションを保存も復元もしない。
+    不明な値は "manual" に寄せる。
+    """
+    if value is True:
+        return "manual"
+    if value is False:
+        return "off"
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v == "auto":
+            return "auto"
+        if v in ("off", "false", "no", "0", "none"):
+            return "off"
+        return "manual"
+    return "manual"
+
+
 def save_session(path, tabs, active_idx):
     """開いているタブ (ファイル名とカーソル位置) を保存する。
 
@@ -266,6 +288,7 @@ def load_session(path):
         for key in ("cursor_y", "cursor_x", "scroll_offset"):
             v = t.get(key, 0)
             entry[key] = v if isinstance(v, int) and not isinstance(v, bool) else 0
+        entry["pinned"] = bool(t.get("pinned", False))
         tabs.append(entry)
     if not tabs:
         return None
@@ -808,7 +831,14 @@ def sanitize_config(user_config, defaults):
             result[key] = value
             continue
         default = defaults[key]
-        if isinstance(default, bool):
+        if key == "session_restore":
+            # bool に加えて "auto" 等の文字列も受ける
+            if isinstance(value, bool):
+                result[key] = value
+            elif isinstance(value, str) and value.strip().lower() in (
+                    "auto", "manual", "off", "true", "false"):
+                result[key] = value.strip().lower()
+        elif isinstance(default, bool):
             if isinstance(value, bool):
                 result[key] = value
             elif isinstance(value, str) and value.lower() in ("true", "false", "1", "0", "yes", "no"):

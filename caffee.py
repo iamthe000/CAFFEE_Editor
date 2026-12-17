@@ -47,6 +47,7 @@ from caffee_features import (
     move_line,
     sanitize_config,
     save_session,
+    session_restore_mode,
     SNIPPET_LANGUAGE_BY_EXT,
     add_search_history,
     compile_search_pattern,
@@ -140,7 +141,7 @@ DEFAULT_CONFIG = {
     "show_relative_linenum": False, # 相対行数を表示するか
     "show_breadcrumb": True, # ファイルパスやシンボルを表示するか
     "vim_mode": False, # vimモードを有効にするか
-    "session_restore": True, # 前回開いていたタブを復元するか
+    "session_restore": True, # True=スタート画面で選んで復元 / "auto"=起動時に自動復元 / False=保存も復元もしない
     "autosave": False, # 自動保存を有効にするか
     "autosave_interval": 30, # 自動保存の間隔(秒)
     "auto_close_brackets": True, # 括弧・クォートを自動で閉じるか
@@ -1852,7 +1853,8 @@ class Editor(EditorDrawMixin):
         self._session_restored = False
         if filename and not load_err:
             add_recent_file(self._recent_path, filename)
-        elif self.config.get("session_restore", True):
+        elif not filename and session_restore_mode(
+                self.config.get("session_restore", True)) == "auto":
             self._restore_session()
 
         # レイアウト管理
@@ -3647,6 +3649,11 @@ class Editor(EditorDrawMixin):
             elif ch == CTRL_F:
                 self.active_pane = 'full_screen_explorer'
                 break
+            elif ch == CTRL_R:
+                if self._restore_session():
+                    self.active_pane = 'editor'
+                    break
+                self.set_status("No session to restore", timeout=3)
             elif ord('1') <= ch <= ord('5'):
                 recent = load_recent_files(self._recent_path)[:5]
                 idx = ch - ord('1')
@@ -3733,8 +3740,15 @@ class Editor(EditorDrawMixin):
         # --- インタラクティブモードの場合の表示 ---
         if interactive:
             menu_y = my + len(logo) + 4
-            menu_text = "[^F] File Explorer [^S] Settings [^P] Plugins [Any Key] Empty Buffer"
+            menu_text = "[^F] File Explorer [^S] Settings [^P] Plugins"
+            if self._has_restorable_session():
+                menu_text += " [^R] Restore Session"
+            menu_text += " [Any Key] Empty Buffer"
             self.safe_addstr(menu_y, max(0, mx - len(menu_text)//2), menu_text, curses.color_pair(3))
+            if getattr(self, "status_message", ""):
+                msg = self.status_message
+                self.safe_addstr(menu_y + 1, max(0, mx - len(msg)//2), msg,
+                                 curses.color_pair(3) | curses.A_BOLD)
             recent = load_recent_files(self._recent_path)[:5]
             if recent:
                 self.safe_addstr(menu_y + 2, max(0, mx - 30), "Recent files:", curses.color_pair(3) | curses.A_BOLD)
@@ -4948,11 +4962,19 @@ class Editor(EditorDrawMixin):
     # -----------------------------
 
     # --- セッション復元 / 最近開いたファイル / 自動保存 ---
+    def _has_restorable_session(self):
+        """スタート画面に復元選択肢を出せるか。"""
+        if session_restore_mode(self.config.get("session_restore", True)) == "off":
+            return False
+        return load_session(self._session_path) is not None
+
     def _restore_session(self):
-        """前回終了時に開いていたタブを復元する。"""
+        """前回終了時に開いていたタブを復元する。復元できたら True。"""
+        if session_restore_mode(self.config.get("session_restore", True)) == "off":
+            return False
         session = load_session(self._session_path)
         if not session:
-            return
+            return False
         restored = []
         for entry in session["tabs"]:
             filename = entry["filename"]
@@ -4974,13 +4996,15 @@ class Editor(EditorDrawMixin):
             self._update_tab_git_status(tab)
             restored.append(tab)
         if not restored:
-            return
+            return False
         self.tabs = restored
         self.active_tab_idx = max(0, min(session["active_idx"], len(restored) - 1))
         self._session_restored = True
+        self.save_history(init=True)
+        return True
 
     def _save_session_now(self):
-        if not self.config.get("session_restore", True):
+        if session_restore_mode(self.config.get("session_restore", True)) == "off":
             return
         tabs = [
             {
