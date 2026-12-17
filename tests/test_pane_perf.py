@@ -8,7 +8,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import caffee
-from caffee_features import count_characters
+from caffee_draw import count_characters
 
 
 class TestShiftUp(unittest.TestCase):

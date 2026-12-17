@@ -5,7 +5,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from caffee_features import (
+from caffee_completion import (
     common_prefix,
     complete_word,
     completion_candidates,

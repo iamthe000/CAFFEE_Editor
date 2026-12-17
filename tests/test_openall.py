@@ -5,7 +5,10 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from caffee_features import collect_openall_files, parse_openall_command
+from caffee_files import (
+    collect_openall_files,
+    parse_openall_command,
+)
 
 
 def write(path, data, binary=False):

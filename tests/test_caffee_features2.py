@@ -5,15 +5,21 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from caffee_features import (
-    compile_search_pattern,
-    expand_replacement,
-    expand_snippet,
-    get_snippets,
+from caffee_draw import (
     minimap_rows,
     minimap_visible_range,
-    move_item,
+)
+from caffee_search import (
+    compile_search_pattern,
+    expand_replacement,
     parse_git_blame_porcelain,
+)
+from caffee_snippets import (
+    expand_snippet,
+    get_snippets,
+)
+from caffee import (
+    move_item,
 )
 
 

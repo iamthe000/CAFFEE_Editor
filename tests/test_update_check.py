@@ -7,7 +7,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from caffee_features import (
+from caffee_update import (
     fetch_latest_stable_version,
     is_prerelease,
     latest_stable_from_pypi,
@@ -135,7 +135,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
-from caffee_features import (
+from caffee_update import (
     build_upgrade_command,
     parse_pip_upgrade_result,
     update_notice_message,
