@@ -16,11 +16,9 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import caffee
-from caffee_features import (
-    layout_tab_bar,
-    parse_pip_upgrade_result,
-    path_completion_candidates,
-)
+from caffee_completion import path_completion_candidates
+from caffee_draw import layout_tab_bar
+from caffee_update import parse_pip_upgrade_result
 from caffee_text import (
     fit_status_message,
     get_string_display_width,

@@ -477,3 +477,106 @@ def display_column_to_index(line, column, tab_width=4):
         col += w
         pos += len(cluster)
     return len(line)
+
+
+# --- 改行分割/結合・単語境界 ---
+
+_NEWLINE_RE = re.compile(r"\r\n|\r|\n")
+
+
+def split_content_detailed(text):
+    """(行, 主改行, 末尾改行有無, 行ごとの改行リスト) に分解する。
+
+    分割するのは \r\n / \r / \n のみ。\f \v \u2028 \x85 等は
+    行内容として保持する (splitlines はこれらも改行にしてしまう)。
+    改行リストは各行の直後の改行 (最終行は末尾改行がなければ "")。
+    混在改行ファイルはこれを join_content に渡せば元のまま戻る。
+    """
+    parts = _NEWLINE_RE.split(text)
+    endings = _NEWLINE_RE.findall(text)
+    if endings:
+        # 最も多い改行を主改行にする (同数なら最初に現れたもの)
+        newline = max(dict.fromkeys(endings),
+                      key=lambda e: endings.count(e))
+    else:
+        newline = "\n"
+    final_newline = bool(endings) and parts[-1] == ""
+    if final_newline:
+        lines = parts[:-1]
+        line_endings = list(endings)
+    else:
+        lines = parts
+        line_endings = list(endings) + [""]
+    if not lines:
+        lines = [""]
+        line_endings = [""]
+    return lines, newline, final_newline, line_endings
+
+
+def split_content(text):
+    """テキストを (行リスト, 改行コード, 末尾改行の有無) に分解する。"""
+    lines, newline, final_newline, _ = split_content_detailed(text)
+    return lines, newline, final_newline
+
+
+def join_content(lines, newline="\n", final_newline=True,
+                 line_endings=None):
+    """行リストを改行コードと末尾改行を保って結合する。
+
+    line_endings (split_content_detailed の行ごと改行) があれば
+    混在改行をそのまま再現する。行数が変わって対応が崩れた分は
+    主改行で補う。
+    """
+    if not lines:
+        return newline if final_newline else ""
+    out = []
+    for i, line in enumerate(lines):
+        out.append(line)
+        if i < len(lines) - 1:
+            ending = None
+            if line_endings and i < len(line_endings):
+                ending = line_endings[i]
+            out.append(ending if ending in ("\n", "\r\n", "\r")
+                       else newline)
+    if final_newline:
+        ending = None
+        if line_endings and len(line_endings) >= len(lines):
+            ending = line_endings[len(lines) - 1]
+        out.append(ending if ending in ("\n", "\r\n", "\r")
+                   else newline)
+    return "".join(out)
+
+
+def _char_class(char):
+    if char.isspace():
+        return "space"
+    if char == "_" or char.isalnum():
+        return "word"
+    return "punct"
+
+
+def word_left_index(text, index):
+    """index から左の単語先頭位置を返す (行内)。"""
+    i = max(0, min(index, len(text)))
+    while i > 0 and _char_class(text[i - 1]) == "space":
+        i -= 1
+    if i == 0:
+        return 0
+    cls = _char_class(text[i - 1])
+    while i > 0 and _char_class(text[i - 1]) == cls:
+        i -= 1
+    return i
+
+
+def word_right_index(text, index):
+    """index から右の単語先頭 (なければ行末) 位置を返す (行内)。"""
+    i = max(0, min(index, len(text)))
+    if i < len(text) and _char_class(text[i]) != "space":
+        cls = _char_class(text[i])
+        while i < len(text) and _char_class(text[i]) == cls:
+            i += 1
+    while i < len(text) and _char_class(text[i]) == "space":
+        i += 1
+    return i
+
+

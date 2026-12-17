@@ -27,6 +27,8 @@ caffee file.py    # ファイルを直接開く
 
 更新は `pip install caffee --upgrade`。あと、CAFFEE自体が1日1回バックグラウンドでPyPIを確認して、新しい正式版があればステータスバーに知らせます。そのときは `:upgrade` でpip経由の更新ができます。確認に失敗したとき（オフライン等）はステータスバーに知らせて、1日待たず約1時間後に再確認します。PEP 668 でシステムPythonへの pip install が禁止されている環境では、`:upgrade` が pipx / venv での対処法を表示します。不要なら `check_updates` を `false` にしてください。
 
+pipを使わず手動で置く場合は、`caffee_*.py` を全部 `caffee.py` と同じディレクトリに置いてください。起動時に読み込むので、`caffee.py` だけでは動きません。
+
 Python製なので起動は少し遅いです。気になる人はNuitkaでコンパイルするとだいぶ速くなります。[Nuitka_Step.md](Nuitka_Step.md)をどうぞ。
 
 ## できること

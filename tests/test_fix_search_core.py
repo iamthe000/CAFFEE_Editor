@@ -1,10 +1,20 @@
 import os, sys, tempfile, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from caffee_features import (
-    compile_search_pattern, find_all_matches, parse_grep_command,
-    parse_rg_output, expand_replacement, add_search_history,
-    load_search_history, should_check_update, load_update_state,
-    build_upgrade_command, parse_pip_upgrade_result, grep_search,
+from caffee_search import (
+    compile_search_pattern,
+    find_all_matches,
+    parse_grep_command,
+    parse_rg_output,
+    expand_replacement,
+    add_search_history,
+    load_search_history,
+    grep_search,
+)
+from caffee_update import (
+    should_check_update,
+    load_update_state,
+    build_upgrade_command,
+    parse_pip_upgrade_result,
 )
 from caffee_text import (
     get_char_width, truncate_to_display_width, display_width_between,

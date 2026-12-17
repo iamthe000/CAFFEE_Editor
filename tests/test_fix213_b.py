@@ -16,22 +16,28 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import caffee
-from caffee_features import (
-    TetrisGame,
-    delete_comments,
+from caffee_comments import delete_comments
+from caffee_draw import (
     find_current_symbol,
-    join_content,
     layout_tab_bar,
-    load_session,
     minimap_rows,
     minimap_visible_range,
-    parse_git_blame_porcelain,
-    save_session,
+    syntax_display_name,
+)
+from caffee_files import (
     shorten_home_path,
+    unique_backup_name,
+)
+from caffee_search import parse_git_blame_porcelain
+from caffee_state import (
+    load_session,
+    save_session,
+)
+from caffee_tetris import TetrisGame
+from caffee_text import (
+    join_content,
     split_content,
     split_content_detailed,
-    syntax_display_name,
-    unique_backup_name,
 )
 from caffee_text import (
     get_string_display_width,

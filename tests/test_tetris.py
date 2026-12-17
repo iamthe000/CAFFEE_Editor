@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from caffee_features import (
+from caffee_tetris import (
     TETRIS_HEIGHT,
     TETRIS_PIECE_IDS,
     TETRIS_SHAPES,

@@ -27,6 +27,8 @@ caffee file.py    # or open a file directly
 
 To update: `pip install caffee --upgrade`. CAFFEE also checks PyPI once a day in the background and shows a notice in the status bar when a newer stable release is out; `:upgrade` then updates it via pip. If the check fails (e.g. you're offline) it says so in the status bar and retries in about an hour instead of waiting a full day. On PEP 668 systems where pip refuses to install into the system Python, `:upgrade` explains the pipx/venv alternatives. Set `check_updates` to `false` if you don't want this.
 
+If you copy the files by hand instead of using pip, put all the `caffee_*.py` modules next to `caffee.py` — it imports them at startup, so `caffee.py` alone won't run.
+
 Startup is a bit slow because it's Python. If that bothers you, compiling with Nuitka helps a lot — see [Nuitka_Step.md](Nuitka_Step.md).
 
 ## What's in it

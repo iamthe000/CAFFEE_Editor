@@ -17,18 +17,20 @@ from unittest.mock import patch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import caffee
-from caffee_features import (
-    add_recent_files,
+from caffee_files import (
     backup_stem,
     collect_openall_candidates,
     collect_openall_files,
-    join_content,
-    load_recent_files,
-    load_session,
     parse_openall_command,
-    save_session,
     unique_backup_name,
 )
+from caffee_state import (
+    add_recent_files,
+    load_recent_files,
+    load_session,
+    save_session,
+)
+from caffee_text import join_content
 
 
 class FakeStdscr:

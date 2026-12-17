@@ -9,15 +9,7 @@ import os
 import re
 
 from caffee_constants import DEFAULT_KEYBINDINGS, EDITOR_NAME, VERSION
-from caffee_features import (
-    count_characters,
-    count_selection_characters,
-    layout_tab_bar,
-    minimap_rows,
-    minimap_visible_range,
-    shorten_home_path,
-    syntax_display_name,
-)
+from caffee_files import shorten_home_path
 from caffee_text import (
     char_display_width,
     cluster_display_width,
@@ -31,6 +23,308 @@ from caffee_text import (
     visible_tail,
     visible_window,
 )
+
+
+# --- 表示まわりの純粋計算 ---
+# 文字数・ミニマップ・タブバー配置・スタート画面配置など、描画にだけ使うもの。
+
+def count_characters(lines):
+    """バッファ全体の文字数 (改行を除く) を返す。"""
+    return sum(map(len, lines))
+
+
+def count_selection_characters(lines, start, end):
+    """選択範囲 (start, end) の文字数 (改行を除く) を返す。
+
+    start/end は (y, x) で、順序はどちらでもよい。
+    """
+    if start is None or end is None:
+        return 0
+    def clamp(pos):
+        y = max(0, min(pos[0], len(lines) - 1)) if lines else 0
+        x = max(0, min(pos[1], len(lines[y]))) if lines else 0
+        return (y, x)
+    (sy, sx), (ey, ex) = sorted([clamp(start), clamp(end)])
+    if sy == ey:
+        return max(0, ex - sx)
+    total = len(lines[sy]) - sx
+    for y in range(sy + 1, ey):
+        total += len(lines[y])
+    total += ex
+    return total
+
+
+def start_screen_layout(height, width, recent_count=0, interactive=True,
+                        has_session=False, has_status=False,
+                        show_startup_time=False):
+    """スタート画面の行配置を返す (80x24 でも切れないように詰める)。
+
+    戻り値 dict: logo_y / logo_lines (描くロゴ行数、末尾側を優先) /
+    version_y / startup_y / menu_y / menu_lines / status_y /
+    recent_y / recent_visible / recent_width。-1 は描かない。
+    メニューは幅に収まるよう折り返し、最近ファイルは残り行数分だけ
+    出す (選べる番号と表示が食い違わないよう呼び出し側もこの件数で
+    切り取ること)。
+    """
+    height = max(1, int(height or 1))
+    width = max(1, int(width or 1))
+    if interactive:
+        items = ["[^F] File Explorer", "[^S] Settings", "[^P] Plugins"]
+        if has_session:
+            items.append("[^R] Restore Session")
+        items.append("[Any Key] Empty Buffer")
+        menu_lines = []
+        line = ""
+        for item in items:
+            cand = f"{line} {item}" if line else item
+            if len(cand) <= max(10, width - 2) or not line:
+                line = cand
+            else:
+                menu_lines.append(line)
+                line = item
+        if line:
+            menu_lines.append(line)
+    else:
+        menu_lines = []
+    recent_want = min(5, max(0, recent_count)) if interactive else 0
+
+    def _pack(logo_lines, recent_visible):
+        rows = 1  # タブバー
+        layout = {"logo_y": rows, "logo_lines": logo_lines}
+        rows += logo_lines
+        layout["version_y"] = rows + 1
+        rows = layout["version_y"] + 1
+        if show_startup_time:
+            layout["startup_y"] = rows
+            rows += 1
+        else:
+            layout["startup_y"] = -1
+        if menu_lines:
+            layout["menu_y"] = rows + 1
+            layout["menu_lines"] = menu_lines
+            rows = layout["menu_y"] + len(menu_lines)
+        else:
+            layout["menu_y"] = -1
+            layout["menu_lines"] = []
+            if not interactive:
+                layout["menu_y"] = rows + 1  # Press any key 行
+                rows = layout["menu_y"] + 1
+        if has_status and interactive:
+            layout["status_y"] = rows
+            rows += 1
+        else:
+            layout["status_y"] = -1
+        if recent_visible:
+            layout["recent_y"] = rows + 1
+            rows = layout["recent_y"] + 1 + recent_visible
+        else:
+            layout["recent_y"] = -1
+        layout["recent_visible"] = recent_visible
+        layout["recent_width"] = max(10, min(60, width - 2))
+        layout["total_rows"] = rows
+        return layout
+
+    for logo_lines in (9, 5, 0):
+        layout = _pack(logo_lines, recent_want)
+        if layout["total_rows"] <= height:
+            return layout
+    # それでも入らなければ最近ファイルを減らす (メニュー優先)
+    for recent_visible in range(recent_want - 1, -1, -1):
+        layout = _pack(0, recent_visible)
+        if layout["total_rows"] <= height:
+            return layout
+    return _pack(0, 0)
+
+
+def format_recent_label(index, path, width):
+    """最近ファイルの表示ラベル。長いパスは basename を残して省略する。"""
+    label = f"[{index + 1}] {path}"
+    if len(label) <= width:
+        return label
+    base = os.path.basename(str(path).rstrip("/")) or str(path)
+    short = f"[{index + 1}] .../{base}"
+    if len(short) <= width:
+        return short
+    return short[:max(0, width)]
+
+
+def minimap_rows(lines, height, width):
+    """バッファ全体を height 行 x width 列の縮小表示文字列にする。
+
+    各行は、対応する範囲の行のうち最も長いものの長さを
+    ブロック文字の密度で表す。空行は空白。
+    """
+    if height <= 0 or width <= 0:
+        return []
+    total = len(lines)
+    rows = []
+    for r in range(height):
+        if total <= height:
+            # 行数が表示高さ以下なら1行=1行で対応させ、残りは空白にする
+            # (1行ファイルで全行が同じ内容で埋まるのを防ぐ)
+            segment = lines[r:r + 1] if r < total else []
+        else:
+            start = r * total // height
+            end = max(start + 1, (r + 1) * total // height)
+            segment = lines[start:end]
+        if not segment or all(not line.strip() for line in segment):
+            rows.append("")
+            continue
+        # 全角は2セル分として数える (len だと全角行が半分の長さになる)
+        max_len = max(get_string_display_width(line) for line in segment)
+        # 80セルで全幅になるようにスケール
+        filled = max(1, min(width, round(max_len / 80 * width)))
+        rows.append("▮" * filled)
+    return rows
+
+
+def minimap_visible_range(total_lines, scroll_offset, edit_height, minimap_height):
+    """ミニマップ上で現在の表示範囲に対応する行範囲 (start, end) を返す。
+
+    minimap_rows と同じ対応付けにする: 行数がミニマップ高さ以下なら
+    1行=1行、それ以外は比例配分。スクロール位置は範囲内にクランプする。
+    """
+    if total_lines <= 0 or minimap_height <= 0:
+        return (0, 0)
+    scroll_offset = max(0, min(scroll_offset, total_lines - 1))
+    edit_height = max(1, edit_height)
+    if total_lines <= minimap_height:
+        start = scroll_offset
+        end = min(total_lines - 1, scroll_offset + edit_height - 1)
+        return (start, max(start, end))
+    start = scroll_offset * minimap_height // total_lines
+    # 表示最終行 (排他的終端-1) の行で決める。終端そのままだと
+    # 次のミニマップ行までハイライトして1行ずれる。
+    last_visible = min(total_lines - 1, scroll_offset + edit_height - 1)
+    end = last_visible * minimap_height // total_lines
+    return (max(0, start), min(minimap_height - 1, max(start, end)))
+
+
+def layout_tab_bar(labels, width, active_idx, offset=0):
+    """タブバーの (index, x, 表示文字列) リストと新しい offset を返す。
+
+    全角ファイル名は表示幅で数え (len だと重なる)、アクティブタブが
+    画面外なら offset をずらして必ず見えるようにする。
+    """
+    if width <= 0 or not labels:
+        return [], 0
+    # 画面幅より長いタブは中央を省略し、末尾の変更マーク (*) や
+    # ファイル名末尾が見えるようにする (先頭数文字だけにしない)
+    labels = [
+        slice_to_width(label, max(1, width // 2)) + "…"
+        + visible_tail(label, width - width // 2)[1:]
+        if get_string_display_width(label) > width and width >= 8
+        else label
+        for label in labels]
+    widths = [get_string_display_width(label) for label in labels]
+    total = sum(widths)
+    active_idx = max(0, min(active_idx, len(labels) - 1))
+    offset = max(0, min(offset, max(0, total - width)))
+    active_start = sum(widths[:active_idx])
+    active_end = active_start + widths[active_idx]
+    if active_start < offset:
+        offset = active_start
+    elif active_end > offset + width:
+        offset = active_end - width
+    offset = max(0, min(offset, max(0, total - width)))
+    # offset がタブの途中なら、そのタブの先頭まで戻す
+    pos = 0
+    for w in widths:
+        if pos <= offset < pos + w:
+            offset = pos
+            break
+        pos += w
+    items = []
+    pos = 0
+    for i, (label, w) in enumerate(zip(labels, widths)):
+        if pos + w > offset and pos < offset + width:
+            x = pos - offset
+            text = slice_to_width(label, width - x)
+            if text:
+                items.append((i, x, text))
+        pos += w
+    return items, offset
+
+
+def syntax_display_name(filename, rules):
+    """ヘッダーに出す言語名。JSON を JS、Makefile を MK と出さない。"""
+    if filename:
+        base = os.path.basename(filename)
+        if base in ("Makefile", "makefile", "GNUmakefile"):
+            return "Make"
+        ext = os.path.splitext(base)[1].lower()
+        special = {".json": "JSON", ".mk": "Make", ".md": "Markdown",
+                   ".markdown": "Markdown"}
+        if ext in special:
+            return special[ext]
+        if rules:
+            if rules.get("display_name"):
+                return rules["display_name"]
+            if ext and ext in rules.get("extensions", []):
+                return ext[1:].upper()
+    if rules:
+        if rules.get("display_name"):
+            return rules["display_name"]
+        ext_list = rules.get("extensions", [])
+        if ext_list:
+            return ext_list[0].upper().replace(".", "")
+        if rules.get("language_name"):
+            return rules["language_name"]
+    return "Text"
+
+
+_GENERIC_SYMBOL_PATTERNS = (
+    r"^\s*(?:async\s+def|def|class)\s+([A-Za-z_]\w*)",
+    r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)",
+    r"^\s*func\s+(?:\([^)]+\)\s+)?([A-Za-z_]\w*)",
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\*?\s+([A-Za-z_$][\w$]*)",
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>",
+    r"^\s*(?:export\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)",
+    r"^\s*([A-Za-z_][\w-]*)\s*\(\)\s*\{",          # shell 関数
+    r"^#{1,6}\s+(.+?)\s*$",                        # Markdown 見出し
+)
+
+
+def find_current_symbol(lines, cursor_y, pattern_str=None):
+    """カーソルが属する関数/クラス/見出し名を返す。
+
+    関数を抜けて字下げが戻った行では、その関数名を返さない。
+    ルールの symbol_pattern で見つからなければ汎用パターンも試す
+    (async def、矢印関数、shell 関数、見出し等)。
+    """
+    if not lines:
+        return None
+    cursor_y = max(0, min(cursor_y, len(lines) - 1))
+    patterns = []
+    if pattern_str:
+        try:
+            patterns.append(re.compile(pattern_str))
+        except re.error:
+            pass
+    patterns.extend(re.compile(p) for p in _GENERIC_SYMBOL_PATTERNS)
+    cursor_line = lines[cursor_y]
+    cursor_indent = len(cursor_line) - len(cursor_line.lstrip())
+    for i in range(cursor_y, -1, -1):
+        line = lines[i]
+        for pattern in patterns:
+            match = pattern.search(line)
+            if not match:
+                continue
+            groups = [g for g in match.groups() if g]
+            if not groups:
+                continue
+            if i == cursor_y:
+                return groups[-1]
+            indent = len(line) - len(line.lstrip())
+            # 見出しは字下げでスコープが切れない
+            if line.lstrip().startswith("#") and pattern_str is None:
+                return groups[-1]
+            if cursor_line.strip() and cursor_indent <= indent:
+                # 関数/クラスを抜けた位置。外側の候補を探し続ける。
+                break
+            return groups[-1]
+    return None
+
 
 
 class EditorDrawMixin:

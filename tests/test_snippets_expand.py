@@ -1,6 +1,6 @@
 import unittest
 
-from caffee_features import (
+from caffee_snippets import (
     DEFAULT_SNIPPETS,
     SNIPPET_LANGUAGE_BY_EXT,
     expand_snippet,

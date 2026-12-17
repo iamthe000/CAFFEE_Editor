@@ -7,9 +7,8 @@ pip install nuitka
 sudo apt install patchelf
 cd CAFFEE_Editor
 python -m nuitka --standalone caffee.py
-# Build from the full source tree: caffee.py imports caffee_text.py,
-# caffee_constants.py, caffee_draw.py and caffee_features.py, and
-# Nuitka picks those up from the same directory.
+# Build from the full source tree: caffee.py imports the caffee_*.py
+# modules, and Nuitka picks those up from the same directory.
 cd caffee.dist
 export LANG="C.UTF-8"
 ./caffee.bin

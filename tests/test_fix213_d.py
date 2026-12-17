@@ -13,7 +13,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import caffee
-from caffee_features import DEFAULT_SNIPPETS
+from caffee_snippets import DEFAULT_SNIPPETS
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 

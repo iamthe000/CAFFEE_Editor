@@ -9,20 +9,26 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import caffee
-from caffee_features import (
+from caffee_draw import (
+    minimap_rows,
+    minimap_visible_range,
+)
+from caffee_snippets import (
     DEFAULT_SNIPPETS,
-    UndoHistory,
     expand_snippet,
     expand_snippet_detailed,
     find_snippet_trigger,
     get_snippets,
+    snippet_language_for_filename,
+)
+from caffee_state import (
     load_session,
-    minimap_rows,
-    minimap_visible_range,
     normalize_session_restore_value,
     sanitize_config,
     save_session,
-    snippet_language_for_filename,
+)
+from caffee import (
+    UndoHistory,
 )
 
 

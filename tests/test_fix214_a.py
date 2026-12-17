@@ -11,16 +11,18 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import caffee
-import caffee_features
-from caffee_features import (
+import caffee_search
+from caffee_comments import delete_comments
+from caffee_search import (
     add_search_history_entry,
     compile_search_pattern,
-    delete_comments,
-    expand_snippet,
-    get_snippets,
     grep_search,
     load_search_history_entries,
     parse_git_blame_porcelain,
+)
+from caffee_snippets import (
+    expand_snippet,
+    get_snippets,
 )
 
 
@@ -297,7 +299,7 @@ class TestGrepLines(unittest.TestCase):
         # Windows のパイプ select 例外を模擬する
         if not shutil.which("rg"):
             self.skipTest("ripgrep not available")
-        with mock.patch.object(caffee_features.select, "select",
+        with mock.patch.object(caffee_search.select, "select",
                                side_effect=OSError("not a socket")):
             results, _t, error = grep_search(
                 self.tmp.name, "foo", use_rg=True)

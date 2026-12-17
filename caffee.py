@@ -37,21 +37,33 @@ from caffee_text import (
     strip_ansi,
     truncate_to_width,
     visible_window,
+    join_content,
+    split_content,
+    split_content_detailed,
+    word_left_index,
+    word_right_index,
 )
 from caffee_constants import DEFAULT_KEYBINDINGS, EDITOR_NAME, VERSION
-from caffee_draw import EditorDrawMixin
-from caffee_features import (
-    AUTO_CLOSE_PAIRS,
-    UndoHistory,
-    add_recent_file,
-    add_recent_files,
+from caffee_draw import (
+    EditorDrawMixin,
+    syntax_display_name,
+    layout_tab_bar,
+    find_current_symbol,
+    start_screen_layout,
+    format_recent_label,
+)
+from caffee_comments import delete_comments
+from caffee_completion import (
+    parse_command_args,
+    complete_word,
+    format_completion_hint,
+    path_completion_candidates,
+)
+from caffee_files import (
     backup_stem,
-    bracket_at_cursor,
     canonical_path,
-    duplicate_line,
     fuzzy_filter,
     is_safe_child_name,
-    join_content,
     list_files_for_fuzzy,
     OPENALL_CONFIRM_THRESHOLD,
     OPENALL_MAX_FILES,
@@ -61,16 +73,12 @@ from caffee_features import (
     is_openall_excluded_root,
     openall_file_ok,
     parse_openall_command,
-    load_recent_files,
-    clamp_config_value,
-    load_session,
-    move_line,
-    normalize_session_restore_value,
-    sanitize_config,
-    save_session,
-    session_restore_mode,
-    snippet_language_for_filename,
-    SNIPPET_LANGUAGE_BY_EXT,
+    unique_backup_name,
+    shorten_home_path,
+    explorer_name_matches,
+    sort_explorer_items,
+)
+from caffee_search import (
     REPLACE_ALL_MATCH_LIMIT,
     REPLACE_ALL_TIMEOUT_SEC,
     SEARCH_MATCH_LIMIT,
@@ -90,23 +98,38 @@ from caffee_features import (
     nearest_match_index,
     next_match_after_replace,
     next_match_index,
-    parse_command_args,
     parse_grep_command,
     search_time_limit,
+    parse_git_blame_porcelain,
+)
+from caffee_snippets import (
+    snippet_language_for_filename,
+    SNIPPET_LANGUAGE_BY_EXT,
     expand_snippet,
     expand_snippet_detailed,
     find_snippet_trigger,
     get_snippets,
-    move_item,
-    parse_git_blame_porcelain,
-    split_content,
-    unique_backup_name,
-    syntax_display_name,
-    split_content_detailed,
-    shorten_home_path,
-    layout_tab_bar,
-    find_current_symbol,
-    delete_comments,
+)
+from caffee_state import (
+    add_recent_file,
+    add_recent_files,
+    load_recent_files,
+    clamp_config_value,
+    load_session,
+    normalize_session_restore_value,
+    sanitize_config,
+    save_session,
+    session_restore_mode,
+)
+from caffee_tetris import (
+    TETRIS_HEIGHT,
+    TETRIS_PIECE_IDS,
+    TETRIS_SHAPES,
+    TETRIS_WIDTH,
+    TetrisGame,
+    tetris_drop_interval,
+)
+from caffee_update import (
     build_upgrade_command,
     is_frozen_executable,
     fetch_latest_stable_version,
@@ -117,22 +140,180 @@ from caffee_features import (
     update_available,
     update_notice_message,
     update_check_failed_message,
-    start_screen_layout,
-    format_recent_label,
-    explorer_name_matches,
-    sort_explorer_items,
-    TETRIS_HEIGHT,
-    TETRIS_PIECE_IDS,
-    TETRIS_SHAPES,
-    TETRIS_WIDTH,
-    TetrisGame,
-    tetris_drop_interval,
-    complete_word,
-    format_completion_hint,
-    path_completion_candidates,
-    word_left_index,
-    word_right_index,
 )
+
+# --- 括弧・行操作・タブ並び替え・Undo 履歴 ---
+# Editor の状態と密に絡むため本体に置く (旧 caffee_features から戻した)。
+
+BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}"}
+
+
+CLOSING_BRACKETS = {v: k for k, v in BRACKET_PAIRS.items()}
+
+
+QUOTE_PAIRS = {'"': '"', "'": "'", "`": "`"}
+
+
+AUTO_CLOSE_PAIRS = dict(BRACKET_PAIRS, **QUOTE_PAIRS)
+
+
+def find_matching_bracket(lines, y, x):
+    """(y, x) の括弧に対応する括弧の位置 (y, x) を返す。なければ None。
+
+    開き括弧なら前方へ、閉じ括弧なら後方へ、同じ種類の括弧だけを
+    数えながら探す (文字列リテラル内の括弧は区別しない)。
+    """
+    if y < 0 or y >= len(lines):
+        return None
+    line = lines[y]
+    if x < 0 or x >= len(line):
+        return None
+    ch = line[x]
+    if ch in BRACKET_PAIRS:
+        open_ch, close_ch = ch, BRACKET_PAIRS[ch]
+        depth = 0
+        for cy in range(y, len(lines)):
+            start = x if cy == y else 0
+            for cx in range(start, len(lines[cy])):
+                c = lines[cy][cx]
+                if c == open_ch:
+                    depth += 1
+                elif c == close_ch:
+                    depth -= 1
+                    if depth == 0:
+                        return (cy, cx)
+        return None
+    if ch in CLOSING_BRACKETS:
+        close_ch, open_ch = ch, CLOSING_BRACKETS[ch]
+        depth = 0
+        for cy in range(y, -1, -1):
+            end = x if cy == y else len(lines[cy]) - 1
+            for cx in range(end, -1, -1):
+                c = lines[cy][cx]
+                if c == close_ch:
+                    depth += 1
+                elif c == open_ch:
+                    depth -= 1
+                    if depth == 0:
+                        return (cy, cx)
+        return None
+    return None
+
+
+def bracket_at_cursor(lines, y, x):
+    """カーソル位置または直前の括弧とその対応位置のペアを返す。
+
+    戻り値は ((y1, x1), (y2, x2)) または None。
+    """
+    for cx in (x, x - 1):
+        if 0 <= y < len(lines) and 0 <= cx < len(lines[y]):
+            if lines[y][cx] in BRACKET_PAIRS or lines[y][cx] in CLOSING_BRACKETS:
+                match = find_matching_bracket(lines, y, cx)
+                if match is not None:
+                    return ((y, cx), match)
+    return None
+
+
+def duplicate_line(lines, y, direction=1):
+    """y 行目を複製する。direction=1 は下、-1 は上へ。複製先の行番号を返す。"""
+    if not lines or y < 0 or y >= len(lines):
+        return y
+    insert_at = y + 1 if direction >= 0 else y
+    lines.insert(insert_at, lines[y])
+    return insert_at
+
+
+def move_line(lines, y, direction):
+    """y 行目を direction (-1=上, 1=下) の行と入れ替える。移動後の行番号を返す。"""
+    target = y + direction
+    if not lines or y < 0 or y >= len(lines) or target < 0 or target >= len(lines):
+        return y
+    lines[y], lines[target] = lines[target], lines[y]
+    return target
+
+
+def move_item(items, index, new_index):
+    """items の index 番目を new_index へ移動した新しいリストを返す。
+
+    範囲外の new_index は端にクランプする。元のリストは変更しない。
+    """
+    result = list(items)
+    if not result or index < 0 or index >= len(result):
+        return result
+    new_index = max(0, min(new_index, len(result) - 1))
+    item = result.pop(index)
+    result.insert(new_index, item)
+    return result
+
+
+class UndoHistory:
+    """編集前スナップショット方式の Undo/Redo。
+
+    record() は編集の直前に呼ぶ。undo(current) は現在の状態を
+    Redo 用に退避してから直前の状態を返す。スナップショットは
+    常にコピーして保持するので、後続の編集で書き換わらない。
+    """
+
+    def __init__(self, limit=50):
+        self._limit = 50
+        self.limit = limit
+        self._undo = []
+        self._redo = []
+
+    @property
+    def limit(self):
+        return self._limit
+
+    @limit.setter
+    def limit(self, value):
+        # 0・負数・巨大値・bool でも履歴が壊れないようクランプする
+        if isinstance(value, int) and not isinstance(value, bool):
+            self._limit = max(1, min(value, 10000))
+        else:
+            self._limit = 50
+
+    @staticmethod
+    def _snap(lines, cursor_y, cursor_x):
+        return (list(lines), cursor_y, cursor_x)
+
+    def reset(self):
+        self._undo.clear()
+        self._redo.clear()
+
+    def record(self, lines, cursor_y, cursor_x):
+        snap = self._snap(lines, cursor_y, cursor_x)
+        if self._undo and self._undo[-1][0] == snap[0]:
+            # 同じ内容の連続記録はカーソル位置だけ更新する
+            self._undo[-1] = snap
+        else:
+            self._undo.append(snap)
+            if len(self._undo) > self.limit:
+                del self._undo[:len(self._undo) - self.limit]
+        self._redo.clear()
+
+    def undo(self, lines, cursor_y, cursor_x):
+        if not self._undo:
+            return None
+        self._redo.append(self._snap(lines, cursor_y, cursor_x))
+        lines_out, y, x = self._undo.pop()
+        return (list(lines_out), y, x)
+
+    def redo(self, lines, cursor_y, cursor_x):
+        if not self._redo:
+            return None
+        self._undo.append(self._snap(lines, cursor_y, cursor_x))
+        lines_out, y, x = self._redo.pop()
+        return (list(lines_out), y, x)
+
+    @property
+    def can_undo(self):
+        return bool(self._undo)
+
+    @property
+    def can_redo(self):
+        return bool(self._redo)
+
+
 
 # --- 定数定義 (Key Codes) ---
 CTRL_A = 1
@@ -7928,7 +8109,7 @@ class Editor(EditorDrawMixin):
         デフォルトはリテラル・大文字小文字を区別しない。
         -r 正規表現、-s 大文字小文字を区別、-w 単語単位。
         ripgrep があれば候補列挙に使い、なければ Python 走査。
-        どちらの経路でも対象・判定は同じ (caffee_features 参照)。
+        どちらの経路でも対象・判定は同じ (caffee_search 参照)。
         現在のタブの検索状態 (クエリ・結果・トグル) は変更しない。
         """
         options, error = parse_grep_command(rest or "")
