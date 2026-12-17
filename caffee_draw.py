@@ -9,8 +9,19 @@ import os
 import re
 
 from caffee_constants import DEFAULT_KEYBINDINGS, EDITOR_NAME, VERSION
-from caffee_features import count_characters, count_selection_characters
-from caffee_text import char_display_width, get_char_width, truncate_to_width
+from caffee_features import (
+    count_characters,
+    count_selection_characters,
+    minimap_rows,
+    minimap_visible_range,
+)
+from caffee_text import (
+    char_display_width,
+    get_char_width,
+    get_string_display_width,
+    truncate_to_width,
+    visible_tail,
+)
 
 
 class EditorDrawMixin:
@@ -67,75 +78,112 @@ class EditorDrawMixin:
         is_diff_view = self.current_syntax_rules and self.current_syntax_rules.get("language_name") == "diff"
         is_csv_preview = self.current_syntax_rules and self.current_syntax_rules.get("language_name") == "csv_preview"
 
+        # フレーム単位で一度だけ計算するもの (行・文字ごとの再計算を避ける)
+        syntax_patterns = []
+        if self.current_syntax_rules:
+            for key, attr in (("keywords", ATTR_KEYWORD), ("numbers", ATTR_NUMBER),
+                              ("strings", ATTR_STRING), ("comments", ATTR_COMMENT)):
+                pat = self.current_syntax_rules.get(key)
+                if pat:
+                    try:
+                        syntax_patterns.append((re.compile(pat), attr))
+                    except re.error:
+                        pass
+        sel_range = self.get_selection_range()
+        # 検索ハイライトは表示中の行分だけ集める (全件走査しない)。
+        # 古い結果は search_results プロパティ側で無効化済み。
+        search_by_line = {}
+        visible_start = self.scroll_offset
+        visible_end = self.scroll_offset + edit_h
+        for idx, (res_y, s0, e0) in enumerate(
+                getattr(self, "search_results", []) or []):
+            if res_y < visible_start:
+                continue
+            if res_y >= visible_end:
+                break
+            search_by_line.setdefault(res_y, []).append(
+                (s0, e0, idx == self.active_search_idx))
+        tab_width = self.config.get("tab_width", 4)
+        if not isinstance(tab_width, int) or tab_width < 1:
+            tab_width = 4
+        show_relative = self.config.get("show_relative_linenum", False)
+        col_offset = self.col_offset
+        attr_search = curses.color_pair(20)
+        attr_search_active = curses.color_pair(21)
+        attr_linenum = curses.color_pair(3)
+
         for i in range(edit_h):
             file_line_idx = self.scroll_offset + i
             draw_y = edit_y + i
-            
+
             try:
                 self.stdscr.addstr(draw_y, edit_x, " " * edit_w)
             except curses.error: pass
-            
+
             if file_line_idx >= len(self.buffer):
-                self.safe_addstr(draw_y, edit_x, "~", curses.color_pair(3))
+                self.safe_addstr(draw_y, edit_x, "~", attr_linenum)
             else:
                 # --- 相対行数表示の処理 ---
-                show_relative = self.config.get("show_relative_linenum", False)
-                ln_str = ""
-                if show_relative:
-                    if file_line_idx == self.cursor_y:
-                        # カーソル行は絶対行数を表示
-                        ln_str = str(file_line_idx + 1).rjust(linenum_width - 1) + " "
-                    else:
-                        # それ以外は相対行数を表示
-                        relative_num = abs(file_line_idx - self.cursor_y)
-                        ln_str = str(relative_num).rjust(linenum_width - 1) + " "
+                if show_relative and file_line_idx != self.cursor_y:
+                    ln_str = str(abs(file_line_idx - self.cursor_y)).rjust(linenum_width - 1) + " "
                 else:
-                    # 通常の絶対行数表示
                     ln_str = str(file_line_idx + 1).rjust(linenum_width - 1) + " "
-                
-                self.safe_addstr(draw_y, edit_x, ln_str, curses.color_pair(3))
-                
+
+                self.safe_addstr(draw_y, edit_x, ln_str, attr_linenum)
+
                 line = self.buffer[file_line_idx]
-                
+
                 # --- 横スクロール対応: 表示領域に合わせて文字列をスライス ---
                 max_content_width = edit_w - linenum_width
-                
-                # col_offsetに基づいて表示部分を切り出し
-                display_line = line[self.col_offset : self.col_offset + max_content_width]
-                
-                # --- シンタックスハイライト (全体に対して計算し、表示時にシフト) ---
-                line_attrs = [ATTR_NORMAL] * len(line)
-                
+                display_line = line[col_offset : col_offset + max_content_width]
+
+                # --- シンタックスハイライト (表示範囲分だけ属性を持つ) ---
+                attr_len = min(len(line),
+                               col_offset + max_content_width)
+                line_attrs = [ATTR_NORMAL] * attr_len
+
                 if is_diff_view:
                     if line.startswith('+'):
-                        for j in range(len(line_attrs)): line_attrs[j] = ATTR_DIFF_ADD
+                        line_attrs = [ATTR_DIFF_ADD] * attr_len
                     elif line.startswith('-'):
-                        for j in range(len(line_attrs)): line_attrs[j] = ATTR_DIFF_REMOVE
+                        line_attrs = [ATTR_DIFF_REMOVE] * attr_len
                 elif is_csv_preview:
                     if file_line_idx == 1: # Header row
-                        for j in range(len(line_attrs)): line_attrs[j] = ATTR_STRING
-                
-                if self.current_syntax_rules:
-                    if "keywords" in self.current_syntax_rules:
-                        for match in re.finditer(self.current_syntax_rules["keywords"], line):
-                            for j in range(match.start(), match.end()):
-                                if j < len(line_attrs): line_attrs[j] = ATTR_KEYWORD
-                    if "numbers" in self.current_syntax_rules:
-                        for match in re.finditer(self.current_syntax_rules["numbers"], line):
-                             for j in range(match.start(), match.end()):
-                                if j < len(line_attrs): line_attrs[j] = ATTR_NUMBER
-                    if "strings" in self.current_syntax_rules:
-                        for match in re.finditer(self.current_syntax_rules["strings"], line):
-                            for j in range(match.start(), match.end()):
-                                if j < len(line_attrs): line_attrs[j] = ATTR_STRING
-                    if "comments" in self.current_syntax_rules:
-                         for match in re.finditer(self.current_syntax_rules["comments"], line):
-                            for j in range(match.start(), match.end()):
-                                if j < len(line_attrs): line_attrs[j] = ATTR_COMMENT
+                        line_attrs = [ATTR_STRING] * attr_len
 
-                # --- 描画ループ ---
+                for pattern, pat_attr in syntax_patterns:
+                    for match in pattern.finditer(line):
+                        for j in range(match.start(), min(match.end(), len(line_attrs))):
+                            line_attrs[j] = pat_attr
+
+                # 検索ハイライト・選択範囲をこの行の表示列分だけ反映
+                for s0, e0, is_active in search_by_line.get(file_line_idx, ()):
+                    hl = attr_search_active if is_active else attr_search
+                    for j in range(max(s0, col_offset),
+                                   min(e0, len(line_attrs))):
+                        line_attrs[j] = hl
+                if sel_range:
+                    (sy, sx), (ey, ex) = sel_range
+                    if sy <= file_line_idx <= ey:
+                        lo = sx if file_line_idx == sy else 0
+                        hi = ex if file_line_idx == ey else len(line_attrs)
+                        for j in range(max(lo, 0), min(hi, len(line_attrs))):
+                            line_attrs[j] = ATTR_SELECT
+
+                # --- 描画ループ (同じ属性の連続文字はまとめてaddstr) ---
                 base_x = edit_x + linenum_width
                 current_screen_x = base_x
+                line_col = 0
+                for _ch in line[:col_offset]:
+                    line_col += char_display_width(_ch, line_col, tab_width)
+                run_text = []
+                run_x = current_screen_x
+                run_attr = None
+
+                def flush_run():
+                    if run_text:
+                        self.safe_addstr(draw_y, run_x, "".join(run_text), run_attr)
+                        run_text.clear()
 
                 tab_width = self.config.get("tab_width", 4)
                 if not isinstance(tab_width, int) or tab_width < 1:
@@ -147,38 +195,26 @@ class EditorDrawMixin:
                 for cx, char in enumerate(display_line):
                     if current_screen_x >= edit_x + edit_w:
                         break
-
-                    # 実際のバッファ上のインデックス
-                    real_index = self.col_offset + cx
-                    
-                    attr = ATTR_NORMAL
-                    if real_index < len(line_attrs):
-                        attr = line_attrs[real_index]
-
-                    # Apply search highlighting, but allow selection to override it
-                    highlight_type = self._get_search_highlight_at(file_line_idx, real_index)
-                    if highlight_type == 'active':
-                        attr = curses.color_pair(21)
-                    elif highlight_type == 'normal':
-                        attr = curses.color_pair(20)
-                    
-                    if self.is_in_selection(file_line_idx, real_index):
-                        attr = ATTR_SELECT
-
+                    real_index = col_offset + cx
+                    attr = line_attrs[real_index] if real_index < len(line_attrs) else ATTR_NORMAL
                     char_width = char_display_width(char, line_col, tab_width)
-
                     if current_screen_x + char_width > edit_x + edit_w:
                         break
-
                     if char == '\t':
+                        flush_run()
                         self.safe_addstr(draw_y, current_screen_x, " " * char_width, attr)
                     elif char == '\u3000':
+                        flush_run()
                         self.safe_addstr(draw_y, current_screen_x, "　", ATTR_ZENKAKU)
                     else:
-                        self.safe_addstr(draw_y, current_screen_x, char, attr)
-
+                        if run_attr != attr:
+                            flush_run()
+                            run_x = current_screen_x
+                            run_attr = attr
+                        run_text.append(char)
                     current_screen_x += char_width
                     line_col += char_width
+                flush_run()
 
         # --- Explorer & Terminal Draw ---
         if self.show_explorer:
@@ -212,23 +248,54 @@ class EditorDrawMixin:
         # 検索UIは画面最下部の2行 (編集領域側でこの分を予約済み)
         ui_h = 2
         start_y = max(0, self.height - ui_h)
-        
-        search_label = "Search: "
-        replace_label = "Replace: "
-        
-        # 検索ボックス
-        self.safe_addstr(start_y, 0, " " * self.width, curses.color_pair(19))
-        self.safe_addstr(start_y, 0, search_label, curses.color_pair(19))
-        self.safe_addstr(start_y, len(search_label), self.search_query, curses.color_pair(19))
-        if self.search_input_focused == "search":
-            self.safe_addstr(start_y, len(search_label) + len(self.search_query), "_", curses.color_pair(19) | curses.A_BLINK)
 
-        # 置換ボックス
-        self.safe_addstr(start_y + 1, 0, " " * self.width, curses.color_pair(19))
-        self.safe_addstr(start_y + 1, 0, replace_label, curses.color_pair(19))
-        self.safe_addstr(start_y + 1, len(replace_label), self.replace_query, curses.color_pair(19))
-        if self.search_input_focused == "replace":
-            self.safe_addstr(start_y + 1, len(replace_label) + len(self.replace_query), "_", curses.color_pair(19) | curses.A_BLINK)
+        # トグル状態: [regex] のように括弧付きがON。Ctrl+R/S/W で切替
+        def _toggle(label, on):
+            return f"[{label}]" if on else label
+        toggles = " ".join([
+            _toggle("regex", getattr(self, "search_regex", True)),
+            _toggle("case", getattr(self, "search_case_sensitive", False)),
+            _toggle("word", getattr(self, "search_whole_word", False)),
+        ])
+        total = len(getattr(self, "search_results", []) or [])
+        active = getattr(self, "active_search_idx", -1)
+        suffix = "+" if getattr(self, "search_truncated", False) else ""
+        count_label = f"({active + 1 if active >= 0 else 0}/{total}{suffix})"
+        search_label = f"Search {toggles} {count_label}: "
+        replace_label = "Replace: "
+
+        def _draw_field(y, label, text, focused):
+            """ラベル+入力欄を描く。全角幅と長文の横スクロール対応。
+
+            カーソルは入力末尾にあり、収まらない場合は末尾側を
+            見せるよう横スクロールする (先頭に … を付ける)。
+            """
+            attr = curses.color_pair(19)
+            self.safe_addstr(y, 0, " " * self.width, attr)
+            label_w = get_string_display_width(label)
+            self.safe_addstr(y, 0, label, attr)
+            # カーソル "_" の1セルを残して入力欄に使える幅
+            available = max(0, self.width - label_w - 1)
+            visible = visible_tail(text, available)
+            self.safe_addstr(y, label_w, visible, attr)
+            if focused:
+                cursor_x = label_w + get_string_display_width(visible)
+                self.safe_addstr(
+                    y, min(cursor_x, max(0, self.width - 1)), "_",
+                    attr | curses.A_BLINK)
+            return label_w + get_string_display_width(visible)
+
+        _draw_field(start_y, search_label, self.search_query,
+                    self.search_input_focused == "search")
+        replace_end = _draw_field(
+            start_y + 1, replace_label, self.replace_query,
+            self.search_input_focused == "replace")
+
+        # キー案内（右端、幅が足りる場合のみ）
+        hint = "Enter:next ^P:prev ^R:regex ^S:case ^W:word ^A:all"
+        if self.width > len(hint) + replace_end + 2:
+            self.safe_addstr(start_y + 1, self.width - len(hint), hint,
+                             curses.color_pair(19))
 
     def draw_ui(self):
         # Plugin Manager Mode doesn't use standard UI
@@ -347,7 +414,8 @@ class EditorDrawMixin:
             if tab.git_status == 'M': git_mod = "~"
             elif tab.git_status == 'A': git_mod = "+"
 
-            display = f" {i+1}:{name}{mod}{git_mod} "
+            pin = "[P]" if getattr(tab, "pinned", False) else ""
+            display = f" {i+1}:{pin}{name}{mod}{git_mod} "
             
             pair = curses.color_pair(14) if i == self.active_tab_idx else curses.color_pair(15)
             self.safe_addstr(0, current_x, display, pair)
@@ -381,3 +449,33 @@ class EditorDrawMixin:
         # 背景をクリアし、テキストを描画
         self.safe_addstr(breadcrumb_y, 0, " " * self.width, breadcrumb_attr)
         self.safe_addstr(breadcrumb_y, 0, f" {truncate_to_width(breadcrumb_text, self.width - 2)}", breadcrumb_attr)
+
+    def _draw_minimap(self):
+        """右端にバッファ全体の縮小表示を描く。
+
+        エクスプローラー/ターミナルにフォーカス中も描く (編集領域の
+        右に空白帯が残らないように)。全画面ペインでは
+        _minimap_width() が 0 を返すので描かない。
+        """
+        width = self._minimap_width()
+        if width < 2:
+            return
+        edit_y, edit_x, edit_h, edit_w = self.get_edit_rect()
+        map_x = max(0, self.width - width)
+        _mm_key = (id(self.buffer), len(self.buffer.lines),
+                   sum(map(len, self.buffer.lines)), edit_h, width)
+        if getattr(self, "_minimap_cache_key", None) == _mm_key:
+            rows = list(self._minimap_cache_rows)
+        else:
+            rows = minimap_rows(self.buffer.lines, edit_h, width - 1)
+            self._minimap_cache_key = _mm_key
+            self._minimap_cache_rows = list(rows)
+        if len(rows) < edit_h:
+            rows = rows + [""] * (edit_h - len(rows))
+        vis_start, vis_end = minimap_visible_range(
+            len(self.buffer.lines), self.scroll_offset, edit_h, edit_h)
+        for i in range(edit_h):
+            y = edit_y + i
+            in_view = vis_start <= i <= vis_end
+            attr = curses.color_pair(3) | (curses.A_REVERSE if in_view else curses.A_DIM)
+            self.safe_addstr(y, map_x, "|" + rows[i].ljust(width - 1), attr)

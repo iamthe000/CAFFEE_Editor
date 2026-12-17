@@ -25,7 +25,7 @@ def init(editor):
 ### 2.1 キーバインドの登録
 - **`bind_key(key_code, func)`**
     - 指定したキーコードに、エディタインスタンスを受け取る関数をバインドします。
-    - キーコードは `curses` の定数や、`ord('a')` などの文字コード、または `ctrl('s')` （CAFFEE内部関数）などを利用します。
+    - キーコードは `curses` の定数や、`ord('a')` などの文字コード、または Ctrl+S なら `19`（`ord('s') - 96`）のような制御コードを利用します。
 
 ### 2.2 シンタックスルールの登録
 - **`register_syntax_rule(lang_name, rule_dict)`**
