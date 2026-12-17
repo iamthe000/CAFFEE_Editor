@@ -53,7 +53,7 @@ from caffee_draw import (
     format_recent_label,
 )
 from caffee_comments import delete_comments
-from caffee_completion import (
+from caffee_command import (
     parse_command_args,
     complete_word,
     format_completion_hint,
@@ -129,7 +129,7 @@ from caffee_tetris import (
     TetrisGame,
     tetris_drop_interval,
 )
-from caffee_update import (
+from caffee_state import (
     build_upgrade_command,
     is_frozen_executable,
     fetch_latest_stable_version,

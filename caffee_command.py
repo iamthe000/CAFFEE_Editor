@@ -1,4 +1,4 @@
-"""コマンド引数のパースと Tab 補完。
+"""コマンド入力まわり（引数パースと Tab 補完）。
 
 parse_command_args_detailed は :grep / :openall 等のコマンド解釈でも使う。
 """

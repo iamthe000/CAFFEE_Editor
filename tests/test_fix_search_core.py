@@ -10,7 +10,7 @@ from caffee_search import (
     load_search_history,
     grep_search,
 )
-from caffee_update import (
+from caffee_state import (
     should_check_update,
     load_update_state,
     build_upgrade_command,

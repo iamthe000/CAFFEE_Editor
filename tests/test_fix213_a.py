@@ -16,7 +16,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import caffee
-from caffee_completion import (
+from caffee_command import (
     format_completion_hint,
     path_completion_candidates,
 )
