@@ -41,6 +41,7 @@ A few things worth knowing about:
 - **Snippets** — type a trigger word and press Tab (or use `:snippet`). `$1`/`$0` are tabstops, repeated tabstops are mirrored while you type, `$$` gives a literal `$`. There are 186 built-in triggers across 16 languages (listed below), and you can add your own in the `snippets` config. Comment snippets like `todo` adapt to each language's comment syntax.
 - **Git** — the branch name and file status (`~` modified, `+` new) show in the UI, `Ctrl+D` shows a diff of the current file, and `:blame` opens per-line blame in a read-only tab.
 - **Session restore** — the start screen offers `[^R] Restore Session` to reopen last time's tabs, cursor positions, and pinned tabs (`:restore` does the same from inside the editor). Restoring merges into your current tabs instead of replacing them, so unsaved work isn't thrown away. `session_restore` in the config: `true` (default, offer it on the start screen), `"auto"` (restore on startup when no file is given), `false` (don't save or restore).
+- **Open a whole directory** — `:openall` opens every file in the current directory as a tab (`:openall <dir>` for another directory, `-r` to recurse). Hidden files, `.env*`, binaries, symlinks, and files over 1MB are skipped, as are `node_modules` and similar when recursing. Files already open aren't duplicated, and it asks first when there are more than 50. In the file explorer, `A` opens everything in the selected directory.
 - **Tabs** — `:pin` pins a tab (it asks before closing), `:tabmove <position>`, `:moveleft`, and `:moveright` reorder them. Recent files are listed on the start screen and under `:recent`. `:ff` opens a file by fuzzy name search.
 - **Editing extras** — `Alt+↑/↓` moves a line, `Alt+Shift+↑/↓` duplicates it. Brackets and quotes auto-close, the matching bracket is highlighted, and the status bar shows the character count (total, and selected when there's a selection). Autosave exists but is off by default (`autosave`, `autosave_interval`).
 - **Minimap** — `:minimap` toggles an overview on the right edge. Off by default; the toggle is saved.
@@ -122,6 +123,7 @@ The breadcrumb bar shows the file path and the function/class you're in. If you 
 | `tabmove <position>` / `moveleft` / `moveright` | | Reorder tabs |
 | `minimap` | | Toggle the minimap |
 | `restore` | | Restore the previous session |
+| `openall [-r] [directory]` | | Open every file in a directory as tabs |
 | `recent` | | Pick from recent files |
 | `ff [query]` | `fuzzy` | Fuzzy file open |
 | `dup` / `moveup` / `movedown` | | Duplicate/move the current line |
