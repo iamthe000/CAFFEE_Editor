@@ -45,6 +45,9 @@ from caffee_features import (
     is_safe_child_name,
     join_content,
     list_files_for_fuzzy,
+    OPENALL_CONFIRM_THRESHOLD,
+    collect_openall_files,
+    parse_openall_command,
     load_recent_files,
     clamp_config_value,
     load_session,
@@ -2127,6 +2130,7 @@ class Editor(EditorDrawMixin):
             'grep': self._command_grep,
             'replaceall': self._command_replaceall,
             'restore': self._command_restore,
+            'openall': self._command_openall,
             'tetris': self._command_tetris
         }
 
@@ -3670,6 +3674,15 @@ class Editor(EditorDrawMixin):
         elif cmd_key == ord('i'):
             self.explorer.show_details = not self.explorer.show_details
             self.set_status(f"Show Details: {self.explorer.show_details}", timeout=2)
+        elif cmd_key == ord('A'):
+            # 選択中のディレクトリ内 (ファイル選択時は表示中) を全部タブで開く
+            target = self.explorer.current_path
+            if self.explorer.files:
+                item = self.explorer.files[self.explorer.selected_index]
+                if item["is_dir"] and item["name"] != "..":
+                    target = os.path.join(target, item["name"])
+            if self._open_all_in_directory(target):
+                self.active_pane = 'editor'
         elif cmd_key == KEY_ESC:
             self.active_pane = 'editor'
 
@@ -5371,7 +5384,7 @@ class Editor(EditorDrawMixin):
         self.terminal.write_input(cmd + "\n")
 
     # 引数をファイルパスとして補完するコマンド
-    _COMPLETION_FILE_COMMANDS = frozenset({"open", "o", "saveas", "macro"})
+    _COMPLETION_FILE_COMMANDS = frozenset({"open", "o", "saveas", "macro", "openall"})
 
     def enter_command_mode(self):
         """コマンド入力モードを開始する"""
@@ -5398,10 +5411,20 @@ class Editor(EditorDrawMixin):
         cmd, _, rest = buffer.partition(" ")
         arg = rest.lstrip()
         head = buffer[:len(buffer) - len(arg)] if arg else buffer
+        if cmd == "openall":
+            # -r/--recursive の後ろのディレクトリパスを補完する
+            m = re.match(r"(-r|--recursive)\s+(.*)$", rest.lstrip(),
+                         re.DOTALL)
+            if m:
+                arg = m.group(2)
+                head = buffer[:len(buffer) - len(arg)] if arg else buffer
         if cmd in self._COMPLETION_FILE_COMMANDS:
             if arg.startswith(("'", '"')):
                 return buffer, "", None
             candidates = path_completion_candidates(arg)
+            if cmd == "openall":
+                # ディレクトリだけを候補にする
+                candidates = [c for c in candidates if c.endswith("/")]
             word, candidates, index, state = complete_word(
                 arg, candidates, state, reverse=reverse)
             if len(candidates) == 1 and not word.endswith("/"):
@@ -5437,7 +5460,7 @@ class Editor(EditorDrawMixin):
         cmd = stripped.split(None, 1)[0]
         rest = stripped[len(cmd):].strip()
         # ファイル名を取るコマンドは、空白入りパスをそのまま1引数として渡す
-        if cmd in ('open', 'o', 'saveas', 'macro', 'grep',
+        if cmd in ('open', 'o', 'saveas', 'macro', 'grep', 'openall',
                    'find', 'replace', 'replaceall'):
             args = [rest] if rest else []
             # 検索系は引用符を引数解釈側で処理するのでここでは剥がさない
@@ -5500,6 +5523,48 @@ class Editor(EditorDrawMixin):
         add_recent_file(self._recent_path, filename)
         self.set_status(f"Opened {filename}", timeout=3)
         return True
+
+    def _open_all_in_directory(self, directory, recursive=False):
+        """directory 内のファイルを全部タブで開く。1件以上開いたら True。"""
+        if not os.path.isdir(directory):
+            self.set_status(f"Not a directory: {directory}", timeout=3)
+            return False
+        files, skipped = collect_openall_files(directory, recursive)
+        already = {
+            os.path.abspath(tab.filename)
+            for tab in self.tabs if tab.filename
+        }
+        to_open = [p for p in files if os.path.abspath(p) not in already]
+        skipped += len(files) - len(to_open)
+        if not to_open:
+            self.set_status(
+                f"No files to open in {directory} ({skipped} skipped)",
+                timeout=3)
+            return False
+        if len(to_open) > OPENALL_CONFIRM_THRESHOLD:
+            if not self._prompt_for_confirmation(
+                    f"Open {len(to_open)} files as tabs? (y/n)"):
+                self.set_status("Openall cancelled.", timeout=2)
+                return False
+        opened = 0
+        for path in to_open:
+            if self._command_open(path):
+                opened += 1
+            else:
+                skipped += 1
+        self.set_status(
+            f"Opened {opened} files ({skipped} skipped)", timeout=4)
+        return opened > 0
+
+    def _command_openall(self, rest=""):
+        """'openall'コマンド: ディレクトリ内のファイルを全部タブで開く。"""
+        options, error = parse_openall_command(rest)
+        if error:
+            self.set_status(error, timeout=3)
+            return False
+        return self._open_all_in_directory(
+            os.path.expanduser(options["directory"]),
+            recursive=options["recursive"])
 
     def _command_save(self):
         """'save'コマンド: 現在のファイルを保存"""
