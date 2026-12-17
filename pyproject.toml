@@ -32,7 +32,7 @@ Homepage = "https://github.com/iamthe000/CAFFEE_Editor"
 [project.scripts]
 # コマンドラインエントリーポイントの定義
 # ユーザーが 'caffee' コマンドを実行したときに、
-# caffee パッケージ内の main.py ファイルの main() 関数が実行される
+# caffee.py の start_app() 関数が実行される
 caffee = "caffee:start_app"
 
 [tool.hatch.version]

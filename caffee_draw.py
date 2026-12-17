@@ -20,8 +20,12 @@ from caffee_features import (
 )
 from caffee_text import (
     char_display_width,
+    cluster_display_width,
+    display_width_between,
+    fit_status_message,
     get_char_width,
     get_string_display_width,
+    grapheme_clusters,
     slice_to_width,
     truncate_to_width,
     visible_tail,
@@ -67,8 +71,10 @@ class EditorDrawMixin:
             self.explorer.draw(self.stdscr, 1, 0, self.height - 2, self.width, colors)
             return
 
-        linenum_width = max(4, len(str(len(self.buffer)))) + 1
         edit_y, edit_x, edit_h, edit_w = self.get_edit_rect()
+        linenum_width = max(4, len(str(len(self.buffer)))) + 1
+        # 狭い端末では行番号が編集領域を食い潰さないようにする
+        linenum_width = min(linenum_width, max(1, edit_w - 1))
         
         ATTR_NORMAL = 0
         ATTR_KEYWORD = curses.color_pair(5)
@@ -176,11 +182,16 @@ class EditorDrawMixin:
                             line_attrs[j] = ATTR_SELECT
 
                 # --- 描画ループ (同じ属性の連続文字はまとめてaddstr) ---
+                # ZWJ絵文字・国旗はクラスタ単位で幅2として描く
+                # (1文字ずつ数えると本文とカーソルがずれる)
                 base_x = edit_x + linenum_width
                 current_screen_x = base_x
-                line_col = 0
-                for _ch in line[:col_offset]:
-                    line_col += char_display_width(_ch, line_col, tab_width)
+                tab_width = self.config.get("tab_width", 4)
+                if not isinstance(tab_width, int) or tab_width < 1:
+                    tab_width = 4
+                # col_offset 時点の表示列 (タブストップ計算用)
+                line_col = display_width_between(
+                    line, 0, col_offset, tab_width)
                 run_text = []
                 run_x = current_screen_x
                 run_attr = None
@@ -190,25 +201,23 @@ class EditorDrawMixin:
                         self.safe_addstr(draw_y, run_x, "".join(run_text), run_attr)
                         run_text.clear()
 
-                tab_width = self.config.get("tab_width", 4)
-                if not isinstance(tab_width, int) or tab_width < 1:
-                    tab_width = 4
-                # col_offset 時点の表示列 (タブストップ計算用)
-                line_col = 0
-                for _ch in line[:self.col_offset]:
-                    line_col += char_display_width(_ch, line_col, tab_width)
-                for cx, char in enumerate(display_line):
+                real_index = col_offset
+                for cluster in grapheme_clusters(display_line):
                     if current_screen_x >= edit_x + edit_w:
                         break
-                    real_index = col_offset + cx
-                    attr = line_attrs[real_index] if real_index < len(line_attrs) else ATTR_NORMAL
-                    char_width = char_display_width(char, line_col, tab_width)
+                    attr = line_attrs[real_index] \
+                        if real_index < len(line_attrs) else ATTR_NORMAL
+                    if cluster == "\t":
+                        char_width = char_display_width(
+                            cluster, line_col, tab_width)
+                    else:
+                        char_width = cluster_display_width(cluster)
                     if current_screen_x + char_width > edit_x + edit_w:
                         break
-                    if char == '\t':
+                    if cluster == '\t':
                         flush_run()
                         self.safe_addstr(draw_y, current_screen_x, " " * char_width, attr)
-                    elif char == '\u3000':
+                    elif cluster == '\u3000':
                         flush_run()
                         self.safe_addstr(draw_y, current_screen_x, "　", ATTR_ZENKAKU)
                     else:
@@ -216,13 +225,14 @@ class EditorDrawMixin:
                             flush_run()
                             run_x = current_screen_x
                             run_attr = attr
-                        run_text.append(char)
+                        run_text.append(cluster)
                     current_screen_x += char_width
                     line_col += char_width
+                    real_index += len(cluster)
                 flush_run()
 
         # --- Explorer & Terminal Draw ---
-        if self.show_explorer:
+        if self.show_explorer and self.get_explorer_rect()[3] > 0:
             ey, ex, eh, ew = self.get_explorer_rect()
             colors = {
                 "ui_border": curses.color_pair(10),
@@ -277,6 +287,9 @@ class EditorDrawMixin:
             """
             attr = curses.color_pair(19)
             self.safe_addstr(y, 0, " " * self.width, attr)
+            # 狭い端末ではラベルが入力欄を食い潰さないよう短縮
+            if get_string_display_width(label) > max(4, self.width // 2):
+                label = slice_to_width(label, max(4, self.width // 2))
             label_w = get_string_display_width(label)
             self.safe_addstr(y, 0, label, attr)
             # カーソル "_" の1セルを残して入力欄に使える幅
@@ -342,7 +355,7 @@ class EditorDrawMixin:
         self.safe_addstr(y, 0, " " * self.width, curses.color_pair(2))
         if msg:
             self.safe_addstr(
-                y, 0, truncate_to_width(msg, self.width),
+                y, 0, fit_status_message(msg, self.width),
                 curses.color_pair(2))
 
     def draw_ui(self):
@@ -359,11 +372,16 @@ class EditorDrawMixin:
             self._draw_pane_status_line()
             return
 
+        tab_h, header_h, breadcrumb_h = self._chrome_heights()
+        self.tab_bar_height = tab_h
+        self.header_height = header_h
         # --- Tab Bar Drawing ---
-        self.draw_tab_bar()
-        
+        if tab_h:
+            self.draw_tab_bar()
+
         # --- Breadcrumb ---
-        self.draw_breadcrumb()
+        if breadcrumb_h:
+            self.draw_breadcrumb()
 
         mark_status = "[MARK]" if self.mark_pos else ""
         menu_lines = []
@@ -421,10 +439,9 @@ class EditorDrawMixin:
         header = slice_to_width(header, self.width)
         header += " " * max(
             0, self.width - get_string_display_width(header))
-        if self.height > 1:
-            self.safe_addstr(1, 0, header,
+        if header_h:
+            self.safe_addstr(tab_h, 0, header,
                              curses.color_pair(1) | curses.A_BOLD)
-        self.header_height = 1
         self.status_height = 1
 
         status_y = self.height - self.menu_height - 1
@@ -447,6 +464,15 @@ class EditorDrawMixin:
 
         status_y = max(0, min(status_y, self.height - 1)) \
             if self.height > 0 else 0
+        # 長い確認/案内は位置情報より優先し、末尾 (y/n) 等を残す
+        if get_string_display_width(display_msg) > max(
+                0, self.width - get_string_display_width(pos_info)
+                - get_string_display_width(vim_status_str) - 1):
+            pos_info = f" {self.cursor_y + 1}:{self.cursor_x + 1} "
+        if get_string_display_width(display_msg) > max(
+                0, self.width - get_string_display_width(pos_info)
+                - get_string_display_width(vim_status_str) - 1):
+            pos_info = ""
         pos_info = slice_to_width(pos_info, max(0, self.width))
         vim_status_str = slice_to_width(
             vim_status_str,
@@ -454,20 +480,24 @@ class EditorDrawMixin:
         max_msg_w = max(0, self.width
                         - get_string_display_width(pos_info)
                         - get_string_display_width(vim_status_str) - 1)
-        display_msg = slice_to_width(display_msg, max_msg_w)
+        display_msg = fit_status_message(display_msg, max_msg_w)
 
-        self.safe_addstr(status_y, 0, " " * self.width, curses.color_pair(2))
-        self.safe_addstr(status_y, 0, display_msg, curses.color_pair(2))
-
-        right_status_x = self.width - get_string_display_width(pos_info)
-        if right_status_x >= 0:
-            self.safe_addstr(status_y, right_status_x, pos_info,
-                             curses.color_pair(1))
-        if vim_status_str:
-            vim_x = right_status_x - get_string_display_width(vim_status_str)
-            if vim_x >= 0:
-                self.safe_addstr(status_y, vim_x, vim_status_str,
+        if not (self.search_mode and self.height <= 4):
+            self.safe_addstr(status_y, 0, " " * self.width,
+                             curses.color_pair(2))
+            self.safe_addstr(status_y, 0, display_msg,
+                             curses.color_pair(2))
+            right_status_x = self.width \
+                - get_string_display_width(pos_info)
+            if pos_info and right_status_x >= 0:
+                self.safe_addstr(status_y, right_status_x, pos_info,
                                  curses.color_pair(1))
+            if vim_status_str:
+                vim_x = right_status_x \
+                    - get_string_display_width(vim_status_str)
+                if vim_x >= 0:
+                    self.safe_addstr(status_y, vim_x, vim_status_str,
+                                     curses.color_pair(1))
 
         if self.search_mode:
             self.draw_search_ui()
@@ -483,7 +513,15 @@ class EditorDrawMixin:
         self.safe_addstr(0, 0, " " * self.width, curses.color_pair(10))
         labels = []
         for i, tab in enumerate(self.tabs):
-            name = os.path.basename(tab.filename) if tab.filename else "untitled"
+            if tab.filename and "://" in tab.filename:
+                # blame://<path> 等の仮想タブは接頭辞を残して表示する
+                # (basename だけだと元ファイルのタブと見分けがつかない)
+                scheme, _, rest = tab.filename.partition("://")
+                name = f"{scheme}:{os.path.basename(rest) or rest}"
+            elif tab.filename:
+                name = os.path.basename(tab.filename)
+            else:
+                name = "untitled"
             mod = "*" if tab.modified else ""
             git_mod = ""
             if tab.git_status == 'M':
@@ -506,7 +544,10 @@ class EditorDrawMixin:
         if not self.config.get("show_breadcrumb", True):
             return
 
-        breadcrumb_y = self.tab_bar_height + self.header_height
+        tab_h, header_h, breadcrumb_h = self._chrome_heights()
+        if not breadcrumb_h:
+            return
+        breadcrumb_y = tab_h + header_h
 
         path_str = self.filename or "untitled"
         if self.filename and "://" not in self.filename:
@@ -541,13 +582,16 @@ class EditorDrawMixin:
         map_x = max(0, self.width - width)
         # 同じ長さの編集 (1文字置換等) でも古くならないよう
         # 行リストの version をキーにする
-        _mm_key = (id(self.buffer.lines),
-                   getattr(self.buffer.lines, "version", 0),
+        _mm_key = (getattr(self.buffer.lines, "version", 0),
                    len(self.buffer.lines), edit_h, width)
-        if getattr(self, "_minimap_cache_key", None) == _mm_key:
+        # id() は解放後に再利用され得るため、行リスト自体への
+        # 参照を保持して同一性で判定する (前のバッファが残らない)
+        if getattr(self, "_minimap_cache_lines", None) is self.buffer.lines \
+                and getattr(self, "_minimap_cache_key", None) == _mm_key:
             rows = list(self._minimap_cache_rows)
         else:
             rows = minimap_rows(self.buffer.lines, edit_h, width - 1)
+            self._minimap_cache_lines = self.buffer.lines
             self._minimap_cache_key = _mm_key
             self._minimap_cache_rows = list(rows)
         if len(rows) < edit_h:

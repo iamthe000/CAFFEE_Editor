@@ -13,8 +13,79 @@ ANSI_ESCAPE = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
 _ANSI_PARTIAL = re.compile(r'\x1B(?:\[[0-?]*[ -/]*)?$')
 
 
+def _ansi_sequence_end(text, i):
+    """text[i] の ESC から始まるシーケンスの終端 (排他) を返す。
+
+    文字列末尾で途切れている場合は None。CSI だけでなく OSC
+    (ESC ] ... BEL/ST)、DCS/SOS/PM/APC (ESC P/X/^/_ ... ST)、
+    文字セット指定などの nF シーケンス (ESC ( B 等) も扱う。
+    これらを落とさないとタイトル文字列等が本文に漏れる。
+    """
+    if i + 1 >= len(text):
+        return None
+    nxt = text[i + 1]
+    if nxt == "[":  # CSI: パラメータ/中間文字の後に終端 @-~
+        j = i + 2
+        while j < len(text) and " " <= text[j] <= "?":
+            j += 1
+        if j >= len(text):
+            return None
+        return j + 1 if "@" <= text[j] <= "~" else j
+    if nxt in "]PX^_":  # 文字列系: OSC は BEL でも終わる
+        j = i + 2
+        while j < len(text):
+            if nxt == "]" and text[j] == "\x07":
+                return j + 1
+            if text[j] == "\x1b":
+                if j + 1 >= len(text):
+                    return None
+                if text[j + 1] == "\\":
+                    return j + 2
+            j += 1
+        return None
+    if " " <= nxt <= "/":  # nF: 中間文字の後に終端 0-~
+        j = i + 1
+        while j < len(text) and " " <= text[j] <= "/":
+            j += 1
+        if j >= len(text):
+            return None
+        return j + 1 if "0" <= text[j] <= "~" else j
+    # Fe/Fs: ESC + 1文字
+    return i + 2
+
+
 def strip_ansi(text):
-    return _ANSI_PARTIAL.sub('', ANSI_ESCAPE.sub('', text))
+    """ANSI エスケープシーケンスを取り除く (末尾の未完分も落とす)。"""
+    out = []
+    i = 0
+    while i < len(text):
+        if text[i] == "\x1b":
+            end = _ansi_sequence_end(text, i)
+            if end is None:
+                break
+            i = end
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def split_incomplete_ansi(text):
+    """末尾で途切れたエスケープシーケンスを分離する。
+
+    戻り値: (確定部分, 保留部分)。チャンク境界で OSC/CSI が
+    分割されても、保留分を次のチャンクと繋げば漏れない。
+    """
+    i = 0
+    while i < len(text):
+        if text[i] == "\x1b":
+            end = _ansi_sequence_end(text, i)
+            if end is None:
+                return text[:i], text[i:]
+            i = end
+        else:
+            i += 1
+    return text, ""
 
 
 def truncate_to_display_width(s, max_width, tab_width=4):
@@ -308,6 +379,7 @@ def visible_window(s, cursor, max_width):
     表示文字列の表示幅は max_width 以内、カーソル列も
     max_width 以内 (末尾カーソル用の1セルを含む想定で
     呼び出し側が幅を確保する)。切れた側には「…」を付ける。
+    ZWJ絵文字・国旗などのクラスタは分断せず幅2として数える。
     """
     cursor = max(0, min(cursor, len(s)))
     if max_width <= 0:
@@ -316,45 +388,70 @@ def visible_window(s, cursor, max_width):
         return s, get_string_display_width(s[:cursor])
     if max_width == 1:
         return "…", 0
-    # カーソルより前を最大で窓の 2/3 まで見せ、残りを後ろに回す。
-    # 後ろが短ければ前をさらに広げる。
+    # クラスタ境界 (文字index, そのクラスタの表示幅) の列
+    units = []
+    pos = 0
+    for cluster in grapheme_clusters(s):
+        units.append((pos, pos + len(cluster),
+                      cluster_display_width(cluster)))
+        pos += len(cluster)
+    # カーソル直前までのユニット数 (カーソルがクラスタ内部なら
+    # そのクラスタは右側として扱う)
+    ci = 0
+    while ci < len(units) and units[ci][1] <= cursor:
+        ci += 1
     budget = max_width
-    start = cursor
-    width = 0
     front_budget = max(1, budget * 2 // 3)
-    while start > 0:
-        w = get_char_width(s[start - 1])
-        if width + w > front_budget:
-            break
-        width += w
-        start -= 1
-    end = cursor
-    while end < len(s):
-        w = get_char_width(s[end])
-        if width + w > budget:
-            break
-        width += w
-        end += 1
-    while start > 0:
-        w = get_char_width(s[start - 1])
-        if width + w > budget:
-            break
-        width += w
-        start -= 1
+    lo = hi = ci
+    width = 0
+    while lo > 0 and width + units[lo - 1][2] <= front_budget:
+        width += units[lo - 1][2]
+        lo -= 1
+    while hi < len(units) and width + units[hi][2] <= budget:
+        width += units[hi][2]
+        hi += 1
+    while lo > 0 and width + units[lo - 1][2] <= budget:
+        width += units[lo - 1][2]
+        lo -= 1
+    start = units[lo][0] if lo < len(units) else len(s)
+    end = units[hi - 1][1] if hi > 0 else start
     visible = s[start:end]
     cursor_offset = get_string_display_width(s[start:cursor])
     if start > 0:
-        # 先頭1セルを省略記号に置き換える (幅は増やさない)
-        visible = "…" + visible[1:] if visible else "…"
+        # 先頭1クラスタを省略記号に置き換える (幅は増やさない)
+        first = grapheme_clusters(visible)[0] if visible else ""
+        visible = "…" + visible[len(first):] if visible else "…"
         if cursor > start:
-            cursor_offset -= get_char_width(s[start]) - 1
-        cursor_offset = max(1, cursor_offset) if cursor > start else 1
+            cursor_offset -= cluster_display_width(first) - 1
+            cursor_offset = max(1, cursor_offset)
+        else:
+            cursor_offset = 1
     if end < len(s):
         if get_string_display_width(visible) >= budget:
             visible = slice_to_width(visible, budget - 1) + "…"
         else:
             visible = visible + "…"
     return visible, min(cursor_offset, max_width)
+
+
+def fit_status_message(msg, max_width):
+    """ステータス行に収まるようメッセージを短縮する。
+
+    先頭だけ残すと確認プロンプトの (y/n) や対処コマンドなど
+    末尾の重要部分が見えなくなるため、中央を省略して
+    先頭と末尾の両方を残す。
+    """
+    if max_width <= 0:
+        return ""
+    if get_string_display_width(msg) <= max_width:
+        return msg
+    if max_width == 1:
+        return "…"
+    head_w = max(1, (max_width - 1) // 3)
+    tail_w = max_width - 1 - head_w
+    return slice_to_width(msg, head_w) + "…" + visible_tail(
+        msg, tail_w + 1)[1:]
+
 
 def display_column_to_index(line, column, tab_width=4):
     """表示列 column に最も近い文字インデックスを返す。

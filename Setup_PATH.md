@@ -1,6 +1,6 @@
 # 🚀 Setup and PATH Configuration
 
-This section explains how to add the directory containing the `caffee.py` script to your system's `PATH`. This allows you to run the script using just its filename (`caffee.py`) from any directory, without needing the full path or prefixing it with `python3`. Keep `caffee_text.py` in the same directory as `caffee.py`; the editor imports it at startup.
+This section explains how to add the directory containing the `caffee.py` script to your system's `PATH`. This allows you to run the script using just its filename (`caffee.py`) from any directory, without needing the full path or prefixing it with `python3`. Keep `caffee_text.py`, `caffee_constants.py`, `caffee_draw.py`, and `caffee_features.py` in the same directory as `caffee.py`; the editor imports all of them at startup, so copying `caffee.py` alone will not run.
 
 ## 1\. Prerequisites (Checklist)
 
@@ -8,11 +8,11 @@ Since `caffee.py` is a Python script, we assume the following is already set up:
 
   * The script contains the **Shebang line** (`#!/usr/bin/env python3`) as the very first line.
   * The script has **execute permissions** enabled (`chmod +x /path/to/caffee.py`).
-  * `caffee_text.py` is in the **same directory** as `caffee.py`.
+  * `caffee_text.py`, `caffee_constants.py`, `caffee_draw.py`, and `caffee_features.py` are in the **same directory** as `caffee.py`.
 
 ## 2\. Adding the Script Directory to PATH
 
-You must add the directory containing both `caffee.py` and `caffee_text.py` (e.g., `~/CAFFEE_Editor`) to your shell's configuration file.
+You must add the directory containing `caffee.py` and the `caffee_*.py` modules it imports (e.g., `~/CAFFEE_Editor`) to your shell's configuration file.
 
 ### 🐧 Linux (Bash/Zsh) & macOS (Zsh/Bash)
 
@@ -58,13 +58,13 @@ The method for updating the path depends on where the new version is installed.
 
 ## 1\. Case A: New Version Installed in the **Same** Directory
 
-If you download the new versions of both `caffee.py` and `caffee_text.py` and overwrite the old files in the **same directory** that is already configured in your `PATH` (e.g., `~/CAFFEE_Editor`), **no PATH change is required**.
+If you download the new versions of `caffee.py` and all the `caffee_*.py` modules and overwrite the old files in the **same directory** that is already configured in your `PATH` (e.g., `~/CAFFEE_Editor`), **no PATH change is required**.
 
-Updating only `caffee.py` is not enough: without the matching `caffee_text.py` beside it, the editor will fail to start with a module import error. The system will automatically execute the newly updated files because the path to their directory is still valid.
+Updating only `caffee.py` is not enough: without the matching `caffee_text.py`, `caffee_constants.py`, `caffee_draw.py`, and `caffee_features.py` beside it, the editor will fail to start with a module import error. The system will automatically execute the newly updated files because the path to their directory is still valid.
 
 ## 2\. Case B: New Version Installed in a **Different** Directory
 
-If the new version is installed in a completely different location (e.g., `~/CAFFEE_Editor_v2`), make sure both `caffee.py` and `caffee_text.py` are in that directory, then update your configuration file to point to the new directory.
+If the new version is installed in a completely different location (e.g., `~/CAFFEE_Editor_v2`), make sure `caffee.py` and all the `caffee_*.py` modules are in that directory, then update your configuration file to point to the new directory.
 
 ### 🐧 Linux & macOS
 

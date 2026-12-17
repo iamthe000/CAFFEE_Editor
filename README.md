@@ -35,20 +35,20 @@ The basics are covered: tabs, syntax highlighting (Python, JS/TS, C/C++, Go, Rus
 
 A few things worth knowing about:
 
-- **File explorer and terminal** — `Ctrl+F` and `Ctrl+N` toggle them. `Esc` or `Shift+↑` takes you back to the editor. The explorer has sorting (directories stay first even in descending order), glob wildcard search (`*.py`; no wildcard means substring), `PgUp`/`PgDn`/`Home`/`End`, `Backspace`/`←`/`-` for the parent directory, automatic refresh when the directory changes, and a full-screen mode. Broken symlinks are shown and can be deleted with `d`.
+- **File explorer and terminal** — `Ctrl+F` and `Ctrl+N` toggle the side explorer and the terminal. From either, `Esc` or `Shift+↑` takes you back to the editor. The full-screen explorer is separate: press `Ctrl+F` on the start screen (shown at launch with no file, or after `Ctrl+S` opens a new tab, as long as `show_splash`/`start_screen_mode` are on — both are by default). In the editor `Ctrl+F` only toggles the side explorer. From full-screen, `Esc`/`Shift+↑` returns to the editor, `Enter` opens the selected file, and `Ctrl+F` switches to the side explorer. Explorer keys: `s` sort field (name/mtime/size), `o` sort order (directories stay first even in descending order), `h` hidden files, `/` glob wildcard search (`*.py`; no wildcard means substring), `a` create (a trailing `/` makes a directory), `d` delete, `r` rename, `i` details, `A` open-all (below), `PgUp`/`PgDn`/`Home`/`End`, and `Backspace`/`←`/`-` for the parent directory. It also refreshes automatically when the directory changes. Broken symlinks are shown and can be deleted with `d`.
 - **Search** — `Ctrl+W` opens the search UI. All matches are highlighted with a `(current/total)` count; `Enter`/`Ctrl+N` and `Ctrl+P` move between matches, `↑`/`↓` recalls history including the regex/case/whole-word toggles it was recorded with (kept across sessions). Toggles inside the UI: `Ctrl+R` regex/literal, `Ctrl+S` case-sensitive, `Ctrl+W` whole-word. Whole-word also works for Japanese text and things like `C++` or `-foo`. Replacement supports `\1` backreferences; in regex mode `\n` in the replacement splits the line, in literal mode it stays as two characters. `Ctrl+A` replaces all after a confirmation that shows the count, the mode, and `'old' -> 'new'`. Search works in read-only tabs and Vim normal mode too (replacing doesn't, in read-only tabs). Patterns that would hang the editor, like `(a+)+$`, are cut off by a time limit instead of freezing everything. Matches are capped at 10,000 in the UI.
-- **Project grep** — `:grep [-r] [-s] [-w] <query>` searches the current directory tree and jumps to the match you pick. Literal and case-insensitive by default. It uses ripgrep to find candidate lines when available and falls back to a Python scan; either way the final matching and file filtering are done with the Python pattern in path order, so both paths agree (regex dialects that could differ are scanned in Python from the start). Quote a flag-like query to search it literally: `:grep '-r'`. `.env*` files, binaries, hidden files, symlinks, `node_modules`, and files over 1MB are skipped. `.gitignore` is not respected. Results cap at 500 matches.
-- **Snippets** — type a trigger word and press Tab (or use `:snippet`). `$1`/`$0` are tabstops, repeated tabstops are mirrored while you type, `$$` and `\$` give a literal `$`, and `${1|a,b|}` choices expand to the first option. There are 186 built-in triggers across 16 languages (listed below), and you can add your own in the `snippets` config. Comment snippets like `todo` adapt to each language's comment syntax.
-- **Git** — the branch name and file status (`~` modified, `+` new) show in the UI, `Ctrl+D` shows a diff of the current file, and `:blame` opens per-line blame in a read-only tab.
+- **Project grep** — `:grep [-r] [-s] [-w] <query>` searches the current directory tree and jumps to the match you pick. Literal and case-insensitive by default. It uses ripgrep to find candidate lines when available and falls back to a Python scan; either way the final matching and file filtering are done with the Python pattern in path order, so both paths agree (regex dialects that could differ are scanned in Python from the start). Long forms `--regex`/`--case-sensitive`/`--whole-word` work too, and short flags combine (`-rsw`). Quote a flag-like query to search it literally: `:grep '-r'`. `.env*` files, binaries, hidden files, symlinks, `node_modules`, and files over 1MB are skipped. `.gitignore` is not respected. Results cap at 500 matches.
+- **Snippets** — type a trigger word and press Tab (or use `:snippet`). `$1`/`$0` are tabstops, repeated tabstops are mirrored while you type, `$$` and `\$` give a literal `$`, and `${1|a,b|}` choices expand to the first option. There are 186 built-in triggers in total: 15 languages plus a `common` set (listed below), and you can add your own in the `snippets` config. Set `snippet_tab_expand` to `false` if Tab should not expand them. Comment snippets like `todo` adapt to each language's comment syntax.
+- **Git** — the branch name and file status (`~` modified, `+` new) show in the UI, `Ctrl+D` shows a diff of the current file, and `:blame` opens per-line blame in a read-only tab (shown as `blame:<file>` in the tab bar, so it doesn't look like the file itself; diff/CSV/AI tabs get `diff:`/`csv:`/`ai:` prefixes the same way).
 - **Session restore** — the start screen offers `[^R] Restore Session` to reopen last time's tabs, cursor positions, and pinned tabs (`:restore` does the same from inside the editor). Restoring merges into your current tabs instead of replacing them, so unsaved work isn't thrown away. `session_restore` in the config: `true` (default, offer it on the start screen), `"auto"` (restore on startup when no file is given), `false` (don't save or restore).
-- **Open a whole directory** — `:openall` opens every file in the current directory as a tab (`:openall <dir>` for another directory, `-r` to recurse). Hidden files, `.env*`, binaries, symlinks, and files over 1MB are skipped, as are `node_modules` and similar when recursing. Files already open aren't duplicated, and it asks first when there are more than 50. In the file explorer, `A` opens everything in the selected directory.
+- **Open a whole directory** — `:openall` opens every file in the current directory as a tab (`:openall <dir>` for another directory, `-r` to recurse). Hidden files, `.env*`, binaries, symlinks, and files over 1MB are skipped, as are `node_modules` and similar when recursing. Files already open aren't duplicated, and it asks first when there are more than 50 (hard limit 500 files / 32MB total, refused beyond that). `--recursive` is the long form of `-r`. In the file explorer (side or full-screen), `A` is the non-recursive version: with a directory selected it opens that directory, and with a file selected it opens the files currently shown (only the filtered ones while a search filter is active). `..`, hidden/excluded directories such as `.git`, and symlinked directories are refused. If anything opened, focus moves to the editor; if nothing did or you cancel, you stay in the explorer.
 - **Tabs** — `:pin` pins a tab (it asks before closing), `:tabmove <position>`, `:moveleft`, and `:moveright` reorder them. Recent files are listed on the start screen and under `:recent`. `:ff` opens a file by fuzzy name search.
 - **Editing extras** — `Alt+↑/↓` moves a line, `Alt+Shift+↑/↓` duplicates it. Brackets and quotes auto-close, the matching bracket is highlighted, and the status bar shows the character count (total, and selected when there's a selection). Autosave exists but is off by default (`autosave`, `autosave_interval`).
-- **Minimap** — `:minimap` toggles an overview on the right edge. Off by default; the toggle is saved.
+- **Minimap** — `:minimap` toggles an overview on the right edge. Off by default; the toggle is saved. `minimap_width` defaults to 12 (config range 2–50), but the effective width is capped at a quarter of the terminal width, and on a terminal too narrow for 2 columns it isn't drawn at all.
 - **Vim mode** — optional modal editing (`vim_mode` in the config, or `:set vim_mode true`). Relative line numbers toggle with `Ctrl+U`.
-- **Build & run** — `Ctrl+B` runs the current file using per-language templates (20+ languages).
+- **Build & run** — `Ctrl+B` saves the current file if it's modified, then runs it in the integrated terminal using a per-extension build command. There are built-in commands for 17 languages (22 extensions; C++ `.cpp`/`.cc`, TypeScript `.ts`/`.tsx`, shell `.sh`/`.bash`, Kotlin `.kt`/`.kts`, and Elixir `.ex`/`.exs` share one each). Plugins can add more.
 - **Macros and plugins** — CAFFEINE, a small macro language (below), and Python plugins from `~/.caffee_setting/plugins/`.
-- **AI commands** — `:gemini`, `:openai`, `:claude` send the buffer (or the selection) as context. Needs API keys, see Configuration.
+- **AI commands** — `:gemini`, `:openai`, `:claude` ask an AI. Only the current selection is sent as context, and only if you have one; with no selection, just your prompt is sent — the buffer is not sent. Needs API keys, see Configuration.
 
 The breadcrumb bar shows the file path and the function/class you're in. If you use a Nerd Font you get proper icons; there's a helper that offers to install one.
 
@@ -93,7 +93,8 @@ The breadcrumb bar shows the file path and the function/class you're in. If you 
 | `Ctrl+6` | Set/unset mark |
 | `Ctrl+F` | File explorer |
 | `Ctrl+N` | Integrated terminal |
-| `Esc` / `Shift+↑` | Back to the editor from a panel |
+| `Esc` | Back to the editor from the explorer, terminal, settings, or plugin manager (in the keybinding-display settings it goes back to settings; while editing a settings value it cancels the edit first) |
+| `Shift+↑` | Back to the editor from the explorer, terminal, or full-screen explorer only — it does not work in the settings or plugin screens (use `Esc` there). In the editor it extends/shrinks the selection |
 | `Ctrl+U` | Relative line numbers |
 | `Ctrl+T` | Insert template |
 | `Ctrl+B` | Build/run current file |
@@ -106,45 +107,45 @@ The breadcrumb bar shows the file path and the function/class you're in. If you 
 
 | Command | Alias | What it does |
 |---------|-------|--------------|
-| `open <file>` | `o` | Open a file in a new tab |
+| `open <file>` | `o` | Open a file (switches to its tab if it's already open) |
 | `save` | `w` | Save |
 | `saveas <file>` | | Save under a new name |
 | `copy` / `paste` | | System clipboard |
 | `close` | `q` | Close the tab |
 | `quit` | `qa` | Exit (asks about unsaved files) |
 | `new` | | New empty tab |
-| `set <key> <val>` | | Change a setting, e.g. `set tab_width 2` or `set colors.header_bg RED`. `set <key>` shows the current value |
+| `set <key> [val]` | | Change a setting, e.g. `set tab_width 2` or `set colors.header_bg RED`. `set <key>` shows the current value. List/dict settings can't be set as a whole (colors go one at a time via `colors.<name>`) |
 | `reload` | | Reload setting.json |
 | `find [query]` | | Search. Backslashes are kept (`find \d+`); quote queries with spaces |
 | `replace [old [new]]` | | Open the replace UI. Omitting `<new>` clears the old replacement; `replace <old> ""` deletes |
 | `replaceall <old> <new>` | | Replace all, with a confirmation. `<new>` is required (`""` deletes). No arguments = use the search UI state |
-| `grep [-r] [-s] [-w] <query>` | | Search the directory tree, jump to a match |
+| `grep [-r] [-s] [-w] <query>` | | Search the directory tree, jump to a match (long forms `--regex`/`--case-sensitive`/`--whole-word`) |
 | `snippet [name]` | | Expand a snippet (no name = list) |
 | `pin` | | Pin/unpin the tab |
 | `tabmove <position>` / `moveleft` / `moveright` | | Reorder tabs |
 | `minimap` | | Toggle the minimap |
 | `restore` | | Restore the previous session |
-| `openall [-r] [directory]` | | Open every file in a directory as tabs |
+| `openall [-r\|--recursive] [directory]` | | Open every file in a directory as tabs |
 | `recent` | | Pick from recent files |
 | `ff [query]` | `fuzzy` | Fuzzy file open |
 | `dup` / `moveup` / `movedown` | | Duplicate/move the current line |
-| `blame` | | Git blame in a read-only tab |
+| `blame` | | Git blame in a read-only tab (`blame:<file>` in the tab bar) |
 | `diff` | | Git diff in a new tab |
 | `upgrade` | | Update CAFFEE via pip |
 | `undo` / `redo` | | |
-| `goto <line>` | | Jump to a line |
+| `goto [line]` | | Jump to a line (no argument = prompt for one) |
 | `next` / `prev` | `tabn` / `tabp` | Switch tabs |
-| `expw <width>` | `explorer_width` | Explorer width |
-| `termh <height>` | `terminal_height` | Terminal height |
-| `delcomm` | | Remove all comments from the buffer |
-| `template <lang>` | | Insert a language template |
+| `expw [width]` | `explorer_width` | Explorer width (no argument = show the current value) |
+| `termh [height]` | `terminal_height` | Terminal height (no argument = show the current value) |
+| `delcomm` | `deletecomments` | Remove all comments from the buffer (does nothing for languages with no comment syntax, e.g. Markdown/JSON) |
+| `template [lang]` | | Insert a language template (no argument = pick from a list) |
 | `macro <file>` | | Run a CAFFEINE macro |
 | `csv` | | Table preview of a CSV buffer |
-| `gemini` / `openai` / `claude <prompt>` | | Ask an AI, with the buffer as context |
+| `gemini` / `openai` / `claude [prompt]` | | Ask an AI; the selection, if any, is sent as context (the buffer is not). No prompt = asked for one |
 
 ## Configuration
 
-Settings live in `~/.caffee_setting/setting.json`. Edit it directly, or use the settings manager on the start screen (`Ctrl+S`, then `[2] Choice setting`). Most things can also be changed on the fly with `:set`.
+Settings live in `~/.caffee_setting/setting.json`. Edit it directly, or use the settings manager: on the start screen press `Ctrl+S`, then `2` (`[2] Choice setting`). From the editor, `Ctrl+S` first opens a new tab/start screen, so it's `Ctrl+S` there and then `Ctrl+S` again. Most things can also be changed on the fly with `:set`. In the settings manager, Space toggles booleans, Enter edits numbers/strings, `^O` saves, and `Esc` goes back (`Shift+↑` doesn't work there). `colors`, `snippets`, and `templates` have no settings-manager entry; `displayed_keybindings` is edited via its `Keybindings...` entry.
 
 ```json
 {
@@ -183,7 +184,7 @@ Settings live in `~/.caffee_setting/setting.json`. Edit it directly, or use the 
 Options you'll most likely touch:
 
 - `session_restore` — `true` (offer on the start screen), `"auto"`, or `false`; in the settings manager, Space cycles manual/auto/off
-- `show_minimap` / `minimap_width` — minimap on/off and width (minimum 2)
+- `show_minimap` / `minimap_width` — minimap on/off and width (default 12, config range 2–50, but capped at a quarter of the terminal width; not drawn if that cap is under 2)
 - `snippets` — `{"common": {trigger: body}, "<language>": {...}}`; language entries win over common ones
 - `vim_mode` — modal editing; `:set vim_mode true` applies immediately
 - `autosave` / `autosave_interval` — off by default, interval in seconds
@@ -191,8 +192,9 @@ Options you'll most likely touch:
 - `check_updates` — the PyPI check (daily on success; failures are reported and retried after about an hour)
 - `keep_search_highlight` — leave match highlights up after closing search
 - `explorer_show_details` — file size and date in the explorer
-- `displayed_keybindings` — which keys show in the footer bar
-- `colors` — UI colors; change one with `:set colors.header_bg RED` (the settings manager has no colors entry), then save with Settings `^O` or edit setting.json
+- `displayed_keybindings` — which keys show in the footer bar (edit via Settings → `Keybindings...`, or the list in setting.json)
+- `colors` — UI colors; change one with `:set colors.header_bg RED` (the settings manager has no colors entry), then save with Settings `^O` or edit setting.json. The example above is only a subset — there are also `error_*`, `linenum_*`, `selection_*`, `zenkaku_bg`, `ui_border`, `explorer_dir`/`explorer_file`, `terminal_bg`, `tab_active_*`/`tab_inactive_*`, `breadcrumb_*`, and `search_*`/`active_search_highlight_bg` keys, and entries you write are merged over the defaults, so you only list what you change. `templates` merges the same way (19 built-in templates; the example shows two)
+- Other keys: `backup_subdir` (`"backup"`, under `~/.caffee_setting/`), `show_splash` / `start_screen_mode` (both `true`; turning either off also removes the start screen, and with it the full-screen explorer and plugin/settings entry points), `splash_duration` (500 ms, for the non-interactive splash when a file is given), `show_startup_time` (`false`), `explorer_width` (50) / `terminal_height` (7), `explorer_icon_theme` (`"nerd_font"` or `"emoji"`), `show_explorer_default` / `show_terminal_default` (both `true`), `show_relative_linenum` (`false`), `show_breadcrumb` (`true`), `show_char_count` (`true`), `snippet_tab_expand` (`true`)
 
 Numeric values are clamped to sane ranges, so a typo won't break startup.
 
@@ -206,17 +208,17 @@ For the AI commands, put your keys in `~/.caffee_setting/ai_api.json`:
 }
 ```
 
-`:openai Explain this code` works, and so does running it with no argument and typing the prompt when asked. A selection, if you have one, is sent as context. Default models are `gemini-3.5-flash-lite`, `gpt-4o-mini`, and `claude-haiku-4-5-20251001`; override them with `gemini_model`, `openai_model`, `claude_model` in the same file.
+`:openai Explain this code` works, and so does running it with no argument and typing the prompt when asked. A selection, if you have one, is sent as context; with no selection nothing from the buffer is sent, so select the code first if you want the AI to see it. Default models are `gemini-3.5-flash-lite`, `gpt-4o-mini`, and `claude-haiku-4-5-20251001`; override them with `gemini_model`, `openai_model`, `claude_model` in the same file.
 
 ## CAFFEINE macros
 
-CAFFEINE is a small macro language for scripting editor actions. Macros are `.caffeine` files, run with `:macro <file>` (looked up in the current directory, then `~/.caffee_setting/macros/`).
+CAFFEINE is a small macro language for scripting editor actions. Macros are `.caffeine` files, run with `:macro <file>` (looked up in the current directory, then `~/.caffee_setting/macros/`; the `.caffeine` extension can be omitted).
 
 | Syntax | Meaning |
 |--------|---------|
 | `# comment` | Ignored |
 | `:command` | Run an editor command |
-| `MOVE <y> <x>` | Move the cursor |
+| `MOVE <y> <x>` | Move the cursor (0-based, so `MOVE 0 0` is the top-left) |
 | `INSERT "text"` | Insert text at the cursor |
 | `TYPE "text"` | Type it character by character |
 | `WAIT <ms>` | Pause |
@@ -244,7 +246,7 @@ ENDIF
 
 ## Plugins
 
-Drop Python scripts in `~/.caffee_setting/plugins/` and toggle them from the plugin manager (start screen, `Ctrl+P`). A plugin defines `init(editor)` and can bind keys, add syntax highlighting rules and build commands, manipulate buffers, and post status messages. Details in [PLUGINS_ja.md](PLUGINS_ja.md) (Japanese).
+Drop Python scripts in `~/.caffee_setting/plugins/` (files starting with `_` are skipped) and toggle them from the plugin manager (start screen, `Ctrl+P`; `Esc` goes back, `Shift+↑` doesn't work there). Toggling moves the file to or from `plugins/disabled/` and takes effect on the next start, not immediately. A plugin defines `init(editor)` and can bind keys, add syntax highlighting rules and build commands, manipulate buffers, and post status messages. Details in [PLUGINS_ja.md](PLUGINS_ja.md) (Japanese).
 
 More docs, also in Japanese: [TECHNICAL_ja.md](TECHNICAL_ja.md) for architecture and the macro engine, [Nuitka_Step.md](Nuitka_Step.md) for compiling a standalone binary, [Setup_PATH.md](Setup_PATH.md) for PATH setup.
 
