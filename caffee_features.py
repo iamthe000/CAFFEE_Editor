@@ -203,6 +203,112 @@ def list_files_for_fuzzy(root=".", limit=5000):
     return sorted(results)
 
 
+# --- ディレクトリ一括オープン (:openall) ---
+# 除外方針は :grep / ファジーオープンに合わせる:
+# 隠しファイル/隠しディレクトリ・.env系・バイナリ (UTF-8で読めない
+# もの含む)・1MB超・シンボリックリンクは開かない。
+# __pycache__/node_modules/.venv/venv も再帰時に除外する。
+
+OPENALL_MAX_FILE_SIZE = 1024 * 1024
+OPENALL_CONFIRM_THRESHOLD = 50
+_OPENALL_SKIP_DIRS = {"__pycache__", "node_modules", ".venv", "venv"}
+
+
+def parse_openall_command(rest):
+    """`:openall` の引数を解釈する。
+
+    戻り値: (options dict, error)。options は directory / recursive。
+    -r/--recursive で再帰。ディレクトリ省略時はカレント。
+    空白を含むパスは引用符で囲むか、そのまま続けて書ける
+    (:openall -r my dir は "my dir" として扱う)。
+    """
+    options = {"directory": ".", "recursive": False}
+    parts, error = parse_command_args(rest)
+    if error:
+        return options, error
+    dir_parts = []
+    i = 0
+    while i < len(parts):
+        part = parts[i]
+        if part == "--" and not dir_parts:
+            dir_parts.extend(parts[i + 1:])
+            break
+        if part in ("-r", "--recursive") and not dir_parts:
+            options["recursive"] = True
+        elif part.startswith("-") and part != "-" and not dir_parts:
+            return options, f"Unknown option: {part} (Usage: openall [-r] [directory])"
+        else:
+            dir_parts.append(part)
+        i += 1
+    if dir_parts:
+        options["directory"] = " ".join(dir_parts)
+    return options, None
+
+
+def _openall_file_ok(path, max_size=OPENALL_MAX_FILE_SIZE):
+    """path が :openall で開いてよい通常のテキストファイルか。"""
+    name = os.path.basename(path)
+    if name.startswith(".") or _is_secret_filename(name):
+        return False
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+        if os.path.getsize(path) > max_size:
+            return False
+        with open(path, "rb") as fh:
+            data = fh.read(max_size + 1)
+    except OSError:
+        return False
+    if b"\0" in data[:8192]:
+        return False
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def collect_openall_files(root=".", recursive=False,
+                          max_size=OPENALL_MAX_FILE_SIZE):
+    """root 内の開く対象ファイル一覧とスキップ件数を返す。
+
+    戻り値: (files, skipped)。files はソート済みパス一覧
+    (root を前置した形)。skipped は除外条件に当たったファイル数
+    (ディレクトリ自体は数えない)。root が存在しない/ディレクトリで
+    ない場合は ([], 0) を返す (呼び出し側で存在確認すること)。
+    """
+    files = []
+    skipped = 0
+    if not os.path.isdir(root):
+        return files, skipped
+    if not recursive:
+        try:
+            names = sorted(os.listdir(root))
+        except OSError:
+            return files, skipped
+        for name in names:
+            path = os.path.join(root, name)
+            if os.path.isdir(path) and not os.path.islink(path):
+                continue
+            if _openall_file_ok(path, max_size):
+                files.append(path)
+            else:
+                skipped += 1
+        return files, skipped
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not d.startswith(".") and d not in _OPENALL_SKIP_DIRS
+            and not os.path.islink(os.path.join(dirpath, d)))
+        for name in sorted(filenames):
+            path = os.path.join(dirpath, name)
+            if _openall_file_ok(path, max_size):
+                files.append(path)
+            else:
+                skipped += 1
+    return sorted(files), skipped
+
+
 # --- 永続化 (セッション / 最近開いたファイル) ---
 
 def _load_json(path, default):
