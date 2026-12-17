@@ -5370,8 +5370,6 @@ class Editor(EditorDrawMixin):
         self.active_pane = 'terminal'
         self.terminal.write_input(cmd + "\n")
 
-    # Tab補完の対象から外すコマンド (隠しコマンド)
-    _COMPLETION_HIDDEN_COMMANDS = frozenset({"tetris"})
     # 引数をファイルパスとして補完するコマンド
     _COMPLETION_FILE_COMMANDS = frozenset({"open", "o", "saveas", "macro"})
 
@@ -5387,8 +5385,7 @@ class Editor(EditorDrawMixin):
         if buffer != buffer.lstrip():
             return buffer, "", None
         if " " not in buffer:
-            names = [name for name in self.commands
-                     if name not in self._COMPLETION_HIDDEN_COMMANDS]
+            names = list(self.commands)
             word, candidates, index, state = complete_word(
                 buffer, names, state, reverse=reverse)
             if len(candidates) == 1:
