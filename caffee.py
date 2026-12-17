@@ -89,6 +89,12 @@ from caffee_features import (
     should_check_update,
     update_available,
     update_notice_message,
+    TETRIS_HEIGHT,
+    TETRIS_PIECE_IDS,
+    TETRIS_SHAPES,
+    TETRIS_WIDTH,
+    TetrisGame,
+    tetris_drop_interval,
 )
 
 # --- 定数定義 (Key Codes) ---
@@ -2117,7 +2123,8 @@ class Editor(EditorDrawMixin):
             'upgrade': self._command_upgrade,
             'grep': self._command_grep,
             'replaceall': self._command_replaceall,
-            'restore': self._command_restore
+            'restore': self._command_restore,
+            'tetris': self._command_tetris
         }
 
         self.init_colors()
@@ -2556,6 +2563,13 @@ class Editor(EditorDrawMixin):
                 curses.init_pair(19, self._get_color(c.get("search_text", "BLACK")), self._get_color(c.get("search_bg", "WHITE")))
                 curses.init_pair(20, COLOR_MAP.get("BLACK"), self._get_color(c.get("search_highlight_bg", "YELLOW")))
                 curses.init_pair(21, COLOR_MAP.get("BLACK"), self._get_color(c.get("active_search_highlight_bg", "MAGENTA")))
+
+                # Tetris piece colors (hidden :tetris mini game)
+                for i, name in enumerate(
+                        ("CYAN", "YELLOW", "MAGENTA", "GREEN",
+                         "RED", "BLUE", "WHITE")):
+                    curses.init_pair(22 + i, COLOR_MAP.get("BLACK"),
+                                     COLOR_MAP.get(name))
 
             except curses.error:
                 pass
@@ -6684,6 +6698,145 @@ class Editor(EditorDrawMixin):
         new_tab.read_only = True
         self.tabs.append(new_tab)
         self._activate_tab(len(self.tabs) - 1)
+
+    # --- Tetris (hidden mini game) ---
+    def _command_tetris(self):
+        """隠しコマンド :tetris。モーダルで遊んで Esc でエディタに戻る。
+
+        エディタのタブ・バッファには一切触れない。終了後はメインループが
+        通常通り再描画するので元の画面に戻る。
+        """
+        self.height, self.width = self.stdscr.getmaxyx()
+        if self.height < TETRIS_HEIGHT + 2 or self.width < 38:
+            self.set_status("Tetris: terminal too small.", timeout=3)
+            return
+        game = TetrisGame()
+        paused = False
+        last_tick = time.monotonic()
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        try:
+            self.stdscr.timeout(30)
+            while True:
+                self.height, self.width = self.stdscr.getmaxyx()
+                self._draw_tetris(game, paused)
+                self.stdscr.refresh()
+                try:
+                    ch = self.stdscr.getch()
+                except (curses.error, KeyboardInterrupt):
+                    ch = -1
+                now = time.monotonic()
+                if ch in (KEY_ESC, CTRL_C, ord('q')):
+                    break
+                elif ch == ord('p'):
+                    paused = not paused
+                    last_tick = now
+                elif ch == ord('r'):
+                    game.reset()
+                    paused = False
+                    last_tick = now
+                elif not paused and not game.game_over:
+                    if ch in (curses.KEY_LEFT, ord('h')):
+                        game.move(-1)
+                    elif ch in (curses.KEY_RIGHT, ord('l')):
+                        game.move(1)
+                    elif ch in (curses.KEY_UP, ord('k')):
+                        game.rotate()
+                    elif ch in (curses.KEY_DOWN, ord('j')):
+                        game.soft_drop()
+                        last_tick = now
+                    elif ch == ord(' '):
+                        game.hard_drop()
+                        last_tick = now
+                if (not paused and not game.game_over
+                        and now - last_tick >= tetris_drop_interval(game.level)):
+                    game.tick()
+                    last_tick = now
+        finally:
+            self.stdscr.timeout(-1)
+            try:
+                curses.curs_set(1)
+            except curses.error:
+                pass
+            self.stdscr.erase()
+
+    def _draw_tetris(self, game, paused):
+        self.stdscr.erase()
+        board_w = TETRIS_WIDTH * 2
+        origin_y = max(0, (self.height - (TETRIS_HEIGHT + 2)) // 2)
+        origin_x = max(1, (self.width - (board_w + 20)) // 2)
+        border_attr = curses.color_pair(10)
+        title = " TETRIS "
+        self.safe_addstr(origin_y, origin_x + 1,
+                         "┌" + "─" * board_w + "┐", border_attr)
+        self.safe_addstr(origin_y, origin_x + 2, title,
+                         curses.color_pair(1) | curses.A_BOLD)
+        self.safe_addstr(origin_y + TETRIS_HEIGHT + 1, origin_x + 1,
+                         "└" + "─" * board_w + "┘", border_attr)
+        ghost = set(game.ghost_cells())
+        current = set(game.current_cells())
+        current_id = TETRIS_PIECE_IDS[game.piece]
+        for y in range(TETRIS_HEIGHT):
+            row_y = origin_y + 1 + y
+            self.safe_addstr(row_y, origin_x + 1, "│", border_attr)
+            self.safe_addstr(row_y, origin_x + 2 + board_w, "│", border_attr)
+            for x in range(TETRIS_WIDTH):
+                cell_x = origin_x + 2 + x * 2
+                if (x, y) in current:
+                    self.safe_addstr(
+                        row_y, cell_x, "  ",
+                        curses.color_pair(21 + current_id))
+                elif game.board[y][x]:
+                    self.safe_addstr(
+                        row_y, cell_x, "  ",
+                        curses.color_pair(21 + game.board[y][x]))
+                elif (x, y) in ghost:
+                    self.safe_addstr(row_y, cell_x, "..", curses.A_DIM)
+                else:
+                    self.safe_addstr(row_y, cell_x, " .", curses.A_DIM)
+        # サイドパネル: スコア / 次のピース / 操作方法
+        panel_x = origin_x + board_w + 5
+        panel = [
+            ("SCORE", str(game.score)),
+            ("LINES", str(game.lines)),
+            ("LEVEL", str(game.level)),
+        ]
+        for i, (label, value) in enumerate(panel):
+            self.safe_addstr(origin_y + 1 + i * 2, panel_x, label,
+                             curses.color_pair(3))
+            self.safe_addstr(origin_y + 2 + i * 2, panel_x, value,
+                             curses.A_BOLD)
+        next_y = origin_y + 8
+        self.safe_addstr(next_y, panel_x, "NEXT", curses.color_pair(3))
+        next_id = TETRIS_PIECE_IDS[game.next_piece]
+        for dx, dy in TETRIS_SHAPES[game.next_piece]:
+            self.safe_addstr(next_y + 2 + dy, panel_x + 2 + dx * 2, "  ",
+                             curses.color_pair(21 + next_id))
+        help_lines = [
+            "←→/hl  move",
+            "↓/j    soft drop",
+            "↑/k    rotate",
+            "Space  hard drop",
+            "p      pause",
+            "r      restart",
+            "Esc    quit",
+        ]
+        help_y = origin_y + 13
+        for i, line in enumerate(help_lines):
+            if help_y + i < self.height:
+                self.safe_addstr(help_y + i, panel_x, line, curses.A_DIM)
+        if paused or game.game_over:
+            message = " PAUSED " if paused else " GAME OVER "
+            sub = "p: resume" if paused else "r: restart / Esc: quit"
+            msg_y = origin_y + TETRIS_HEIGHT // 2
+            msg_x = origin_x + 2 + (board_w - len(message)) // 2
+            self.safe_addstr(msg_y, msg_x, message,
+                             curses.color_pair(2) | curses.A_BOLD)
+            self.safe_addstr(msg_y + 1,
+                             origin_x + 2 + (board_w - len(sub)) // 2,
+                             sub, curses.color_pair(2))
 
     def _global_shortcut_action(self, key_code):
         """ペイン横断ショートカットのアクション名を返す (なければ None)。
