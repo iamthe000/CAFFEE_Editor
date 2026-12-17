@@ -14,18 +14,29 @@ _ANSI_PARTIAL = re.compile(r'\x1B(?:\[[0-?]*[ -/]*)?$')
 
 
 def strip_ansi(text):
-    # 末尾で分断された未完のエスケープシーケンスも落とす
     return _ANSI_PARTIAL.sub('', ANSI_ESCAPE.sub('', text))
 
+
+def truncate_to_display_width(s, max_width, tab_width=4):
+    if max_width <= 0:
+        return ""
+    col = 0
+    out = []
+    for char in s:
+        w = char_display_width(char, col, tab_width)
+        if col + w > max_width:
+            break
+        out.append(char)
+        col += w
+    return "".join(out)
+
 def get_char_width(char):
-    """文字の表示幅を返す（半角=1, 全角=2, 結合・制御=0）"""
-    if not char:
-        return 0
+    """文字の表示幅を返す（半角=1, 全角=2）"""
+    # 'A' (Ambiguous) characters like box drawings are often 1 in modern terminals.
+    # Treating them as 2 can cause broken frames with gaps.
     if unicodedata.combining(char) or unicodedata.category(char) in (
             "Mn", "Me", "Cf", "Cc"):
         return 0
-    # 'A' (Ambiguous) characters like box drawings are often 1 in modern terminals.
-    # Treating them as 2 can cause broken frames with gaps.
     return 2 if unicodedata.east_asian_width(char) in ('F', 'W') else 1
 
 def get_string_display_width(s):
@@ -50,6 +61,46 @@ def truncate_to_width(s, max_width):
         current_width += char_w
         end_pos += 1
     return s[:end_pos] + "…"
+
+def slice_to_width(s, max_width):
+    """文字列を表示幅 max_width 以内に切り詰める (省略記号なし)。"""
+    if max_width <= 0:
+        return ""
+    current_width = 0
+    end_pos = 0
+    for char in s:
+        char_w = get_char_width(char)
+        if current_width + char_w > max_width:
+            break
+        current_width += char_w
+        end_pos += 1
+    return s[:end_pos]
+
+
+def visible_tail(s, max_width):
+    """末尾が見えるよう横スクロールした表示文字列を返す。
+
+    表示幅 max_width に収まらない場合は先頭側を切り捨て、
+    切れたことを示す「…」を頭に付ける。検索UIのように
+    カーソルが末尾にある入力欄向け。
+    """
+    if max_width <= 0:
+        return ""
+    if get_string_display_width(s) <= max_width:
+        return s
+    if max_width == 1:
+        return "…"
+    budget = max_width - 1  # 「…」の分
+    current_width = 0
+    start_pos = len(s)
+    for i in range(len(s) - 1, -1, -1):
+        char_w = get_char_width(s[i])
+        if current_width + char_w > budget:
+            break
+        current_width += char_w
+        start_pos = i
+    return "…" + s[start_pos:]
+
 
 def format_csv_to_table(content):
     """CSVテキストを表形式のテーブルに変換する"""
@@ -163,11 +214,7 @@ def char_display_width(char, col=0, tab_width=4):
     return get_char_width(char)
 
 def display_width_between(line, start, end, tab_width=4, max_width=None):
-    """line[start:end] の表示幅 (タブは行頭基準のタブストップで計算)。
-
-    max_width を指定すると、それを超えた時点で打ち切る
-    (長い行でも画面幅分しか計算しない)。
-    """
+    """line[start:end] の表示幅 (タブは行頭基準のタブストップで計算)。"""
     col = 0
     width = 0
     for i, char in enumerate(line[:end]):
@@ -178,18 +225,3 @@ def display_width_between(line, start, end, tab_width=4, max_width=None):
                 return width
         col += w
     return width
-
-
-def truncate_to_display_width(s, max_width, tab_width=4):
-    """表示幅 max_width 以内に切り詰める (省略記号なし)。"""
-    if max_width <= 0:
-        return ""
-    col = 0
-    out = []
-    for char in s:
-        w = char_display_width(char, col, tab_width)
-        if col + w > max_width:
-            break
-        out.append(char)
-        col += w
-    return "".join(out)

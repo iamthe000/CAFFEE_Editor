@@ -104,12 +104,12 @@
   - **makefile**: `all`, `target`, `phony`, `var`, `clean`, `test`
 - **Minimap** - Overview of the whole buffer on the right edge (`show_minimap`, toggle with `:minimap`; the toggle is saved to `setting.json`).
 - **Tab Pinning/Reordering** - `:pin` to pin a tab (asks before closing), `:tabmove <position>` / `:moveleft` / `:moveright` to reorder.
-- **Regex Search** - Toggle regex/literal in the search UI with `Ctrl+R`; replacements support `\1` backreferences.
-- **Search Highlight & Count** - All matches are highlighted (current match in a different color) with a `(current/total)` count in the search UI. `Enter`/`Ctrl+N` jumps to the next match, `Ctrl+P` to the previous (wraps around). `↑`/`↓` recalls search history (kept across sessions). Closing search clears the highlight unless `keep_search_highlight` is set.
-- **Search Toggles** - In the search UI: `Ctrl+R` regex/literal, `Ctrl+S` case-sensitive, `Ctrl+W` whole-word. Replacing one by one is `Enter` in the replace field; `Ctrl+A` replaces all after a confirmation showing the match count (`:replaceall <old> <new>` also works).
-- **Project Grep** - `:grep [-r] [-s] [-w] <query>` searches the current directory tree and jumps to the chosen match. Literal and case-insensitive by default; `-r` regex, `-s` case-sensitive, `-w` whole-word. Uses ripgrep when available, otherwise a Python scan (same policy: hidden files included, `.gitignore` not respected). `.env*` files, `.git/`, binaries, and files over 1MB are excluded; results are capped at 500.
+- **Regex Search** - Toggle regex/literal in the search UI with `Ctrl+R`; replacements support `\1` backreferences. In regex mode, `\n` in the replacement inserts a line break (splitting the line) and `\t` a tab; in literal mode `\n` stays as two literal characters. Whole-word search (`Ctrl+W` in the UI) also works for Japanese text (e.g. `猫` in `私は猫が好き`) and symbol-edged words (e.g. `C++`, `-foo`). Catastrophic patterns such as `(a+)+$` are cut off by a time limit and reported as partial results instead of freezing the editor; matches are capped at 10,000 in the UI.
+- **Search Highlight & Count** - All matches are highlighted (current match in a different color) with a `(current/total)` count in the search UI. While the search UI is open, `Enter`/`Ctrl+N` jumps to the next match and `Ctrl+P` to the previous (wraps around); global shortcuts such as `Ctrl+F`/`Ctrl+L` do not leak through. Live search is anchored at the cursor position where search was opened, and reopening search re-runs it against the current buffer. Editing the buffer invalidates stale highlights. `↑`/`↓` recalls search history (kept across sessions; leading/trailing spaces are preserved, invalid regexes are not recorded). Closing search clears the highlight unless `keep_search_highlight` is set. Search also opens in read-only tabs and Vim normal mode (replacement stays disabled in read-only tabs).
+- **Search Toggles** - In the search UI: `Ctrl+R` regex/literal, `Ctrl+S` case-sensitive, `Ctrl+W` whole-word. Replacing one by one is `Enter` in the replace field and advances past the replacement (so `foo` -> `foofoo` does not loop on the same spot); `Ctrl+A` replaces all after a confirmation showing the match count (`:replaceall <old> <new>` also works). Replacement re-searches immediately beforehand and verifies the match span, so stale results cannot corrupt the buffer; an invalid backreference changes nothing and does not mark the buffer modified.
+- **Project Grep** - `:grep [-r] [-s] [-w] <query>` searches the current directory tree and jumps to the chosen match. Literal and case-insensitive by default; `-r` regex, `-s` case-sensitive, `-w` whole-word. Uses ripgrep for candidate lines when available, otherwise a Python scan; both paths apply the same rules and Python-pattern verification, so results (counted per match, columns in characters) agree. Python-specific regex features (lookahead, backreferences) automatically use the Python scan. `.env*` files, binaries, hidden files/directories, symlinks, `node_modules` and similar, and files over 1MB are excluded; `.gitignore` is not respected by either path. Results are capped at 500 matches. Grep does not disturb the current tab's search state.
 - **Git Blame** - `:blame` shows per-line last change (hash, author, date) in a read-only tab.
-- **Update Check** - On startup, checks PyPI in the background (at most once a day) and shows a status-bar notice when a newer stable release is available; run `:upgrade` (Ctrl+P) to update via pip (not available in the standalone binary). In replace text, `\n` inserts a line break and `\t` a tab. Silent when offline; disable with the `check_updates` config.
+- **Update Check** - On startup, checks PyPI in the background (at most once a day) and shows a status-bar notice when a newer stable release is available; run `:upgrade` (Ctrl+P) to update via pip. Silent when offline; disable with the `check_updates` config.
 
 ---
 
@@ -167,7 +167,7 @@ For significantly faster startup, compile with Nuitka. See the [Nuitka Compilati
 ### Navigation & Search
 | Key | Action |
 |-----|--------|
-| `Ctrl+W` | Search (with regex support) |
+| `Ctrl+W` | Search (with regex support; also in read-only tabs / Vim normal mode. In the search UI, `Ctrl+W` toggles whole-word, `Ctrl+N`/`Ctrl+P` jump to next/previous match) |
 | `Ctrl+G` | Go to line number |
 | `Ctrl+Q` | Move to beginning of line |
 | `Ctrl+E` | Move to end of line |
@@ -210,10 +210,10 @@ Press `Ctrl+P` to enter Command Mode, then type a command and press Enter.
 | `goto <line>` | | Jump to the specified line number. |
 | `next` | `tabn` | Switch to the next tab. |
 | `prev` | `tabp` | Switch to the previous tab. |
-| `find <query>` | | Search for the specified query. |
-| `replace <old> <new>` | | Replace occurrences of `<old>` with `<new>`. |
-| `grep [-r] [-s] [-w] <query>` | | Search the directory tree and jump to a match (literal/case-insensitive by default). |
-| `replaceall <old> <new>` | | Replace all matches after a confirmation. |
+| `find [query]` | | Search for the specified query. Backslashes are preserved (`find \d+`); quote queries with spaces (`find "foo bar"`). Extra arguments are an error. |
+| `replace [old [new]]` | | Open the replace UI for `<old>` / `<new>`. Omitting `<new>` clears the previous replacement text; use `replace <old> ""` to delete. |
+| `grep [-r] [-s] [-w] <query>` | | Search the directory tree and jump to a match (literal/case-insensitive by default; backslashes preserved, e.g. `grep -r \d+`). |
+| `replaceall <old> <new>` | | Replace all matches after a confirmation. `<new>` is required (`replaceall <old> ""` deletes); with no arguments, uses the current search UI state. |
 | `expw <width>` | `explorer_width` | Set the file explorer width. |
 | `termh <height>` | `terminal_height` | Set the integrated terminal height. |
 | `diff` | | Show a Git diff of the current file in a new tab. |

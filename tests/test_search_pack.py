@@ -73,9 +73,12 @@ class TestSearchHistory(unittest.TestCase):
             # 重複は先頭へ繰り上げ
             add_search_history(path, "foo")
             self.assertEqual(load_search_history(path), ["foo", "bar"])
-            # 空は追加しない
-            add_search_history(path, "  ")
+            # 空は追加しない。前後の空白は検索語の一部として保持する
+            add_search_history(path, "")
             self.assertEqual(load_search_history(path), ["foo", "bar"])
+            add_search_history(path, " foo ")
+            self.assertEqual(load_search_history(path),
+                             [" foo ", "foo", "bar"])
 
     def test_broken_history_file(self):
         with tempfile.TemporaryDirectory() as d:

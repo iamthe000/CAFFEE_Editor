@@ -4,14 +4,20 @@
 括弧の対応検索・ファジーマッチなど、curses に依存しない部分を集める。
 Editor 本体 (caffee.py) から呼ばれるほか、tests/ から直接テストできる。
 """
+import contextlib
 import datetime
 import json
 import os
 import re
+import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
+import unicodedata
 
 # --- 括弧 ---
 BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}"}
@@ -202,7 +208,7 @@ def _load_json(path, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, ValueError):  # JSON破損・不正UTF-8含む
+    except (OSError, ValueError):
         return default
 
 
@@ -937,23 +943,152 @@ def move_item(items, index, new_index):
 
 # --- 正規表現検索 ---
 
+# ライブ検索の安全上限。件数・行長・時間のどれかを超えたら打ち切り、
+# 「部分結果」であることを呼び出し側へ伝える (フリーズ防止)。
+SEARCH_MATCH_LIMIT = 10000
+REPLACE_ALL_MATCH_LIMIT = 100000
+SEARCH_TIMEOUT_SEC = 0.5
+REPLACE_ALL_TIMEOUT_SEC = 5.0
+SEARCH_MAX_LINE_LENGTH = 200000
+SEARCH_MAX_QUERY_LENGTH = 1000
+
+
+class SearchTimeout(Exception):
+    """検索の時間上限を超えたときに送出する内部例外。"""
+
+
+@contextlib.contextmanager
+def search_time_limit(seconds):
+    """seconds 秒で SearchTimeout を送出する (Unix・メインスレッドのみ)。
+
+    Python の re はタイムアウトを持たないため SIGALRM で割り込む。
+    (a+)+$ のような破滅的バックトラッキングでも UI が固まり続けない。
+    シグナルが使えない環境では何もしない (件数・行長上限のみで守る)。
+    """
+    if (not seconds or seconds <= 0
+            or not hasattr(signal, "setitimer")
+            or threading.current_thread() is not threading.main_thread()):
+        yield
+        return
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    try:
+        previous_timer = signal.getitimer(signal.ITIMER_REAL)
+    except (ValueError, OSError):
+        previous_timer = (0.0, 0.0)
+
+    def _handler(signum, frame):
+        raise SearchTimeout()
+
+    signal.signal(signal.SIGALRM, _handler)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        # 元々タイマーが張られていた場合は概ね復元する
+        if previous_timer and previous_timer[0] > 0:
+            signal.setitimer(signal.ITIMER_REAL,
+                             previous_timer[0], previous_timer[1])
+
+
+def _is_cjk_char(char):
+    """日本語・中国語・韓国語の文字か (単語境界の扱いを変えるため)。"""
+    if not char:
+        return False
+    code = ord(char)
+    return (0x3040 <= code <= 0x30FF      # ひらがな・カタカナ
+            or 0x3400 <= code <= 0x4DBF   # CJK拡張A
+            or 0x4E00 <= code <= 0x9FFF   # CJK統合漢字
+            or 0xF900 <= code <= 0xFAFF   # CJK互換漢字
+            or 0xAC00 <= code <= 0xD7AF   # ハングル
+            or 0xFF66 <= code <= 0xFF9D)  # 半角カタカナ
+
+
+def _whole_word_edge_char(query, regex_mode, at_start):
+    """クエリの端の文字を推定する。不明なら None (境界条件なし)。
+
+    正規表現では \\d 等は単語文字として、\\+ 等は記号として扱う。
+    量化子やグループで終わる場合は無理に推定しない。
+    """
+    if not query:
+        return None
+    if not regex_mode:
+        return query[0] if at_start else query[-1]
+    text = query
+    if at_start:
+        while text.startswith("^"):
+            text = text[1:]
+        for prefix in ("(?:", "(?=", "(?!", "(?<=", "(?<!", "("):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+                break
+        if not text:
+            return None
+        if text[0] == "\\" and len(text) > 1:
+            esc = text[1]
+            return "a" if esc in "dwsDWSbB" else esc
+        if text[0] in ".[({|":
+            return None
+        return text[0]
+    while text.endswith("$") and not text.endswith("\\$"):
+        text = text[:-1]
+    # 末尾の量化子・グループ閉じは端の文字ではないので剥がす
+    # (\\+ のようなエスケープは除く)
+    while text and ((text[-1] in "+*?"
+                      and not text.endswith("\\" + text[-1]))
+                     or text[-1] == ")"):
+        text = text[:-1]
+    if text.endswith("}") and "{" in text:
+        text = text[:text.rindex("{")]
+    if not text:
+        return None
+    if len(text) >= 2 and text[-2] == "\\":
+        esc = text[-1]
+        return "a" if esc in "dwsDWSbB" else esc
+    if text[-1] in ".]}|":
+        return None
+    return text[-1]
+
+
+def _whole_word_assertion(edge_char, at_start):
+    """単語単位検索の境界アサーションを返す。
+
+    - CJK の端: 日本語には空白区切りがないため境界条件を付けない
+      (「私は猫が好き」の 猫 が単語単位でも見つかる)。
+    - 英数字・_ の端: 前後が単語文字なら不可 (通常の \\b 相当)。
+    - 記号の端 (C++ の +、-foo の - など): 前後が単語文字か同じ記号
+      なら不可。括弧や空白に隣接する場合は可。
+    """
+    if not edge_char or edge_char.isspace() or _is_cjk_char(edge_char):
+        return ""
+    if edge_char == "_" or edge_char.isalnum():
+        return r"(?<!\w)" if at_start else r"(?!\w)"
+    escaped = re.escape(edge_char)
+    if at_start:
+        return r"(?<![\w" + escaped + r"])"
+    return r"(?![\w" + escaped + r"])"
+
+
 def compile_search_pattern(query, regex_mode, case_sensitive=False,
                            whole_word=False):
     """検索パターンをコンパイルする。(pattern, error) を返す。
 
     regex_mode が False ならクエリをリテラルとして扱う。
     case_sensitive が False なら大文字小文字を区別しない（従来動作）。
-    whole_word が True なら単語境界で囲む。
+    whole_word が True なら単語境界で囲む (日本語・記号対応)。
     """
-    if regex_mode and re.search(r"\([^)]*[+*][^)]*\)[+*]", query):
-        # (a+)+ のような入れ子量指定子は壊滅的バックトラッキングを
-        # 起こし得るので受け付けない
-        return None, "Pattern too complex (nested quantifier)"
+    if query is None:
+        query = ""
+    if len(query) > SEARCH_MAX_QUERY_LENGTH:
+        return None, f"query too long (max {SEARCH_MAX_QUERY_LENGTH} chars)"
     source = query if regex_mode else re.escape(query)
-    if whole_word:
-        # \b は日本語・記号終わり (猫 / C++ / -foo) で効かないため
-        # 前後が単語文字でないことを直接要求する
-        source = r"(?<!\w)(?:" + source + r")(?!\w)"
+    if whole_word and query:
+        source = (_whole_word_assertion(
+                      _whole_word_edge_char(query, regex_mode, True), True)
+                  + r"(?:" + source + r")"
+                  + _whole_word_assertion(
+                      _whole_word_edge_char(query, regex_mode, False), False))
     flags = 0 if case_sensitive else re.IGNORECASE
     try:
         return re.compile(source, flags), None
@@ -961,24 +1096,40 @@ def compile_search_pattern(query, regex_mode, case_sensitive=False,
         return None, str(e)
 
 
-SEARCH_RESULT_LIMIT = 10000
-SEARCH_MAX_LINE_LENGTH = 20000
+def find_all_matches_limited(lines, pattern, limit=SEARCH_MATCH_LIMIT,
+                             timeout=SEARCH_TIMEOUT_SEC,
+                             max_line_length=SEARCH_MAX_LINE_LENGTH):
+    """全マッチを探す。(results, truncated, timed_out, skipped) を返す。
 
-
-def find_all_matches(lines, pattern, limit=SEARCH_RESULT_LIMIT):
-    """lines 中の全マッチを (y, start, end) のリストで返す。
-
-    件数は limit で打ち切り、極端に長い行は先頭
-    SEARCH_MAX_LINE_LENGTH 文字までを対象にする (フリーズ防止)。
+    results は (y, start, end) のリストで最大 limit 件。limit を超える
+    マッチがある・時間上限を超えた・長すぎる行を飛ばした場合は
+    truncated / timed_out / skipped でその旨を伝える。置換系は
+    truncated な結果を「全部」として扱ってはいけない。
     """
     results = []
-    for y, line in enumerate(lines):
-        target = line[:SEARCH_MAX_LINE_LENGTH]
-        for match in pattern.finditer(target):
-            results.append((y, match.start(), match.end()))
-            if len(results) >= limit:
-                return results
-    return results
+    skipped = 0
+    if limit is None or limit < 0:
+        limit = SEARCH_MATCH_LIMIT
+    try:
+        with search_time_limit(timeout):
+            for y, line in enumerate(lines):
+                if max_line_length and len(line) > max_line_length:
+                    skipped += 1
+                    continue
+                for match in pattern.finditer(line):
+                    if len(results) >= limit:
+                        return results, True, False, skipped
+                    results.append((y, match.start(), match.end()))
+    except SearchTimeout:
+        return results, True, True, skipped
+    return results, False, False, skipped
+
+
+def find_all_matches(lines, pattern, limit=SEARCH_MATCH_LIMIT,
+                     timeout=SEARCH_TIMEOUT_SEC):
+    """lines 中の全マッチを (y, start, end) のリストで返す (上限付き)。"""
+    return find_all_matches_limited(
+        lines, pattern, limit=limit, timeout=timeout)[0]
 
 
 def next_match_index(current, total, direction=1):
@@ -988,6 +1139,102 @@ def next_match_index(current, total, direction=1):
     if current < 0:
         return 0 if direction >= 0 else total - 1
     return (current + direction) % total
+
+
+def nearest_match_index(results, y, x, direction=1, strict=False):
+    """(y, x) 以降 (direction<0 なら以前) の最初のマッチ番号を返す。
+
+    なければ反対端へ回り込む。results が空なら -1。
+    strict=True なら (y, x) ちょうどのマッチは含めない。
+    """
+    if not results:
+        return -1
+    if direction >= 0:
+        for i, (my, start, _end) in enumerate(results):
+            if (my, start) > (y, x) or (not strict and (my, start) == (y, x)):
+                return i
+        return 0
+    for i in range(len(results) - 1, -1, -1):
+        my, start, _end = results[i]
+        if (my, start) < (y, x) or (not strict and (my, start) == (y, x)):
+            return i
+    return len(results) - 1
+
+
+def next_match_after_replace(results, threshold_y, threshold_x,
+                             replaced_span=None, strict=False):
+    """1件置換後に次に選択すべきマッチ番号を返す。なければ -1。
+
+    threshold は置換後のテキスト末尾位置。それより前 (置換結果の
+    内側を含む) のマッチは飛ばすので foo->foofoo でも同じ場所を
+    繰り返し置換しない。末尾までなければ回り込まず -1 を返す
+    (置換で生まれたマッチを際限なく置換し続けないため。
+    先頭へ戻りたい場合は Ctrl+N で回り込める)。
+    strict=True なら threshold ちょうどのマッチも飛ばす
+    (ゼロ幅マッチへの挿入直後、その位置は同じ文字の直前なので)。
+    """
+    if not results:
+        return -1
+    for i, (my, start, end) in enumerate(results):
+        pos = (my, start)
+        threshold = (threshold_y, threshold_x)
+        if pos > threshold or (pos == threshold and not strict):
+            if replaced_span is not None and (my, start, end) == replaced_span:
+                continue
+            return i
+    return -1
+
+
+def parse_command_args(rest):
+    """検索系コマンドの引数を解釈する。(args, error) を返す。
+
+    shlex と違いバックスラッシュを保持するので :find \\d+ が
+    そのまま正規表現として渡る。空白を含む引数は '...' か "..."
+    で囲む。二重引用符の中では \\" と \\\\ だけをエスケープとして
+    扱い、\\d や \\n はそのまま残す。空の引数は "" で表せる。
+    """
+    args = []
+    current = []
+    started = False
+    in_single = False
+    in_double = False
+    text = rest or ""
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if in_single:
+            if char == "'":
+                in_single = False
+            else:
+                current.append(char)
+        elif in_double:
+            if char == '"':
+                in_double = False
+            elif char == "\\" and i + 1 < len(text) and text[i + 1] in '"\\':
+                current.append(text[i + 1])
+                i += 1
+            else:
+                current.append(char)
+        elif char in " \t":
+            if started:
+                args.append("".join(current))
+                current = []
+                started = False
+        elif char == "'":
+            in_single = True
+            started = True
+        elif char == '"':
+            in_double = True
+            started = True
+        else:
+            current.append(char)
+            started = True
+        i += 1
+    if in_single or in_double:
+        return [], "Unterminated quote in command arguments."
+    if started:
+        args.append("".join(current))
+    return args, None
 
 
 # --- 検索履歴 ---
@@ -1007,11 +1254,12 @@ def add_search_history(path, query, limit=SEARCH_HISTORY_LIMIT):
     """検索語を履歴の先頭に追加して保存し、新しい履歴を返す。
 
     空文字は追加しない。同じ語が既にあれば先頭へ繰り上げる。
+    前後の空白は検索語の一部なので strip せずそのまま保持する
+    (「 foo 」を呼び戻したときに別の検索にならないように)。
     """
     history = load_search_history(path)
-    if not query or not query.strip():
+    if not query:
         return history
-    # 前後の空白も検索語の一部として保持する
     history = [q for q in history if q != query]
     history.insert(0, query)
     history = history[:limit]
@@ -1020,14 +1268,38 @@ def add_search_history(path, query, limit=SEARCH_HISTORY_LIMIT):
 
 
 # --- ファイル横断検索 (:grep) ---
+#
+# rg 経路と Python 経路で結果が食い違わないよう、方針を統一する:
+# - 結果は「マッチ1件」単位 (同じ行に複数あれば複数件)。列は文字単位。
+# - 隠しファイル/隠しディレクトリ・.env系・バイナリ・1MB超・
+#   シンボリックリンク・UTF-8で読めないファイルは除外。
+#   __pycache__/node_modules/.venv/venv も除外。
+# - .gitignore はどちらの経路でも尊重しない (rg には --no-ignore)。
+# - rg は候補行の列挙だけに使い、最終的なマッチ判定・列計算は
+#   Python のパターンで行う。単語単位や大文字小文字の判定も
+#   Python 側に寄せるので、方言差で結果が変わらない。
+#   Python 固有の正規表現 (先読み・後方参照等) は最初から Python 走査。
 
 GREP_RESULT_LIMIT = 500
 GREP_MAX_FILE_SIZE = 1024 * 1024
+GREP_TIMEOUT_SEC = 5.0
 _GREP_SKIP_DIRS = {"__pycache__", "node_modules", ".venv", "venv"}
 
 
 def _is_secret_filename(name):
     return name == ".env" or name.startswith(".env.")
+
+
+def _grep_rel_path_skipped(rel):
+    """相対パスが grep 対象外か (隠し・除外ディレクトリ・.env系)。"""
+    parts = rel.replace(os.sep, "/").split("/")
+    for part in parts[:-1]:
+        if part.startswith(".") and part not in (".", ".."):
+            return True
+        if part in _GREP_SKIP_DIRS:
+            return True
+    name = parts[-1] if parts else ""
+    return name.startswith(".") or _is_secret_filename(name)
 
 
 def parse_grep_command(rest):
@@ -1036,26 +1308,23 @@ def parse_grep_command(rest):
     戻り値: (options dict, error)。options は query / regex /
     case_sensitive / whole_word。デフォルトはリテラル・大文字小文字を
     区別しない。-r/--regex、-s/--case-sensitive、-w/--whole-word、
-    `--` 以降はそのまま検索語（空白入り可）。
+    `--` 以降はそのまま検索語。バックスラッシュは保持する
+    (parse_command_args 参照) ので :grep -r \\d+ がそのまま使える。
+    空白を含む検索語は引用符で囲むか、そのまま続けて書く
+    (単語間の空白は1つに正規化される)。
     """
     options = {"query": "", "regex": False,
                "case_sensitive": False, "whole_word": False}
-    rest = (rest or "").strip()
-    if not rest:
+    if not (rest or "").strip():
         return options, "Usage: grep [-r] [-s] [-w] <query>"
-    try:
-        # posix=False で \d 等のバックスラッシュを保持し、
-        # 囲み引用符だけ後で外す
-        parts = [p[1:-1] if len(p) >= 2 and p[0] == p[-1]
-                 and p[0] in ("'", '"') else p
-                 for p in shlex.split(rest, posix=False)]
-    except ValueError:
-        parts = rest.split()
+    parts, error = parse_command_args(rest)
+    if error:
+        return options, error
     query_parts = []
     i = 0
     while i < len(parts):
         part = parts[i]
-        if part == "--":
+        if part == "--" and not query_parts:
             query_parts.extend(parts[i + 1:])
             break
         if query_parts:
@@ -1078,52 +1347,82 @@ def parse_grep_command(rest):
         else:
             query_parts.append(part)
         i += 1
-    options["query"] = " ".join(query_parts).strip()
+    # 前後の空白を含む検索語は引用符で囲んだ場合に保持されるよう、
+    # ここでは strip しない (引用符なしの語に前後の空白は付かない)。
+    options["query"] = " ".join(query_parts)
     if not options["query"]:
         return options, "Usage: grep [-r] [-s] [-w] <query>"
     return options, None
 
 
-def _grep_python(root, pattern, limit):
-    """Python走査で grep する。(results, truncated) を返す。
+def _read_grep_lines(root, rel):
+    """grep 対象ファイルの行リストを返す。対象外・読めない場合は None。"""
+    if _grep_rel_path_skipped(rel):
+        return None
+    full = os.path.join(root, rel)
+    try:
+        if os.path.islink(full) or not os.path.isfile(full):
+            return None
+        if os.path.getsize(full) > GREP_MAX_FILE_SIZE:
+            return None
+        with open(full, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return None
+    if b"\x00" in raw[:8192]:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    return text.splitlines()
 
-    results は (相対パス, 行番号1始まり, 列0始まり, 行テキスト)。
-    隠しディレクトリ・.env系・バイナリ・1MB超は除外する。
+
+def _grep_line_matches(rel, lineno, line, pattern, results, limit):
+    """1行分のマッチを results に足す。上限超過なら True を返す。"""
+    if len(line) > SEARCH_MAX_LINE_LENGTH:
+        return False
+    for match in pattern.finditer(line):
+        if len(results) >= limit:
+            return True
+        results.append((rel, lineno, match.start(), line))
+    return False
+
+
+def _grep_python(root, pattern, limit):
+    """Python走査で grep する。(results, truncated, timed_out) を返す。
+
+    results はマッチ1件ごとに (相対パス, 行番号1始まり,
+    列0始まり・文字単位, 行テキスト)。
     """
     results = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(
-            d for d in dirnames
-            if not d.startswith(".") and d not in _GREP_SKIP_DIRS)
-        for name in sorted(filenames):
-            if _is_secret_filename(name):
-                continue
-            full = os.path.join(dirpath, name)
-            try:
-                if not os.path.isfile(full) or os.path.getsize(full) > GREP_MAX_FILE_SIZE:
-                    continue
-                with open(full, "rb") as f:
-                    raw = f.read()
-            except OSError:
-                continue
-            if b"\x00" in raw[:8192]:
-                continue
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                continue
-            rel = os.path.relpath(full, root)
-            for lineno, line in enumerate(text.splitlines(), 1):
-                match = pattern.search(line)
-                if match:
-                    results.append((rel, lineno, match.start(), line))
-                    if len(results) > limit:
-                        return results[:limit], True
-    return results, False
+    try:
+        with search_time_limit(GREP_TIMEOUT_SEC):
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if not d.startswith(".") and d not in _GREP_SKIP_DIRS
+                    and not os.path.islink(os.path.join(dirpath, d)))
+                for name in sorted(filenames):
+                    rel = os.path.relpath(os.path.join(dirpath, name), root)
+                    lines = _read_grep_lines(root, rel)
+                    if lines is None:
+                        continue
+                    for lineno, line in enumerate(lines, 1):
+                        if _grep_line_matches(rel, lineno, line, pattern,
+                                              results, limit):
+                            return results, True, False
+    except SearchTimeout:
+        return results, True, True
+    return results, False, False
 
 
 def parse_rg_output(output):
-    """`rg --null --line-number --column` の出力を結果リストにする。"""
+    """`rg --null --line-number --column` の出力を結果リストにする。
+
+    rg の列はバイト単位なので、行テキストを使って文字単位に直す。
+    隠しファイル・.env系は除外する。
+    """
     results = []
     for record in output.split("\n"):
         if not record or "\x00" not in record:
@@ -1134,75 +1433,145 @@ def parse_rg_output(output):
             continue
         try:
             lineno = int(parts[0])
-            col = max(0, int(parts[1]) - 1)
+            byte_col = max(0, int(parts[1]) - 1)
         except ValueError:
-            continue
-        if _is_secret_filename(os.path.basename(path)):
             continue
         if path.startswith("./"):
             path = path[2:]
-        # rg の列はバイト位置。文字位置へ変換する (日本語行のずれ防止)
+        if _grep_rel_path_skipped(path):
+            continue
         text = parts[2]
-        col = len(text.encode("utf-8", "replace")[:col]
-                  .decode("utf-8", "ignore"))
-        results.append((path, lineno, col, text))
+        char_col = len(text.encode("utf-8", errors="replace")
+                       [:byte_col].decode("utf-8", errors="ignore"))
+        results.append((path, lineno, char_col, text))
     return results
 
 
-def _grep_rg(root, options, limit):
-    """ripgrep で grep する。失敗時は None（フォールバック用）。"""
-    # Python走査と方針を揃える: 隠しファイルも対象、.gitignore は
-    # 尊重しない、.git 配下と .env 系は除外
+def _rg_compatible(query, regex):
+    """rg (Rust regex) で候補列挙しても Python と結果がずれにくいか。
+
+    先読み・後読み・後方参照・所有量化子など Python 固有の構文は
+    rg が解釈できない/意味が違うので Python 走査に回す。
+    """
+    if not regex:
+        return True
+    for token in ("(?=", "(?!", "(?<=", "(?<!", "(?P=", "(?#", "(?>",
+                  r"\Z", r"\A"):
+        if token in query:
+            return False
+    if re.search(r"\\[1-9]", query):
+        return False
+    if re.search(r"(?<!\\)(?:\+\+|\*\+|\?\+)", query):
+        return False
+    return True
+
+
+def _grep_rg(root, options, pattern, limit):
+    """ripgrep で候補行を列挙し、Python パターンで検証する。
+
+    (results, truncated, timed_out) を返す。rg が使えない/失敗した
+    場合は None (Python 走査へのフォールバック用)。
+    """
     cmd = ["rg", "--no-heading", "--line-number", "--column", "--null",
-           "--color=never", "--max-filesize", "1M",
-           "--hidden", "--no-ignore",
-           "--glob", "!.env", "--glob", "!.env.*",
-           "--glob", "!.git/**", "--glob", "!__pycache__/**",
-           "--glob", "!node_modules/**", "--glob", "!.venv/**",
-           "--glob", "!venv/**"]
+           "--color=never", "--no-ignore", "--sort", "path",
+           "--max-filesize", str(GREP_MAX_FILE_SIZE),
+           "--glob", "!.env", "--glob", "!.env.*"]
+    for skip in sorted(_GREP_SKIP_DIRS):
+        cmd += ["--glob", f"!{skip}/**"]
     if not options["regex"]:
         cmd.append("--fixed-strings")
     if not options["case_sensitive"]:
         cmd.append("--ignore-case")
-    if options["whole_word"]:
-        cmd.append("--word-regexp")
+    # 単語単位は rg の -w を使わず Python 側で判定する (日本語・記号対応)
     cmd += ["--", options["query"], "."]
     try:
         proc = subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, text=True,
-                                errors="replace")
+                                stderr=subprocess.DEVNULL)
     except OSError:
         return None
-    lines = []
+    results = []
     truncated = False
+    timed_out = False
+    saw_candidate = False
+    lines_cache = {}
+    deadline = time.monotonic() + GREP_TIMEOUT_SEC + 5.0
+    buffer = b""
     try:
-        for line in proc.stdout:
-            lines.append(line.rstrip("\n"))
-            if len(lines) > limit:
-                truncated = True
-                proc.kill()
-                break
-        proc.wait(timeout=10)
-    except (OSError, subprocess.TimeoutExpired):
+        with search_time_limit(GREP_TIMEOUT_SEC):
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    truncated = True
+                    timed_out = True
+                    break
+                ready, _, _ = select.select(
+                    [proc.stdout], [], [], min(remaining, 0.5))
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                buffer += chunk
+                while b"\n" in buffer:
+                    raw_line, buffer = buffer.split(b"\n", 1)
+                    record = raw_line.decode("utf-8", errors="replace")
+                    if "\x00" not in record:
+                        continue
+                    path, _, rest = record.partition("\x00")
+                    fields = rest.split(":", 2)
+                    if len(fields) != 3:
+                        continue
+                    try:
+                        lineno = int(fields[0])
+                    except ValueError:
+                        continue
+                    if path.startswith("./"):
+                        path = path[2:]
+                    saw_candidate = True
+                    if path not in lines_cache:
+                        lines_cache[path] = _read_grep_lines(root, path)
+                    file_lines = lines_cache[path]
+                    if file_lines is None or not (1 <= lineno <= len(file_lines)):
+                        continue
+                    if _grep_line_matches(path, lineno,
+                                          file_lines[lineno - 1],
+                                          pattern, results, limit):
+                        truncated = True
+                        buffer = b""
+                        break
+                if truncated:
+                    break
+    except SearchTimeout:
+        truncated = True
+        timed_out = True
+    finally:
         try:
-            proc.kill()
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            proc.stdout.close()
         except OSError:
             pass
+    if proc.returncode not in (0, 1, -9) and not saw_candidate and not results:
         return None
-    if proc.returncode not in (0, 1, -9) and not lines:
-        return None
-    results = parse_rg_output("\n".join(lines))
-    if len(results) > limit:
-        return results[:limit], True
-    return results, truncated
+    results.sort(key=lambda r: (r[0], r[1], r[2]))
+    return results, truncated, timed_out
 
 
 def grep_search(root, query, regex=False, case_sensitive=False,
                 whole_word=False, limit=GREP_RESULT_LIMIT, use_rg=True):
     """root 以下を横断検索する。(results, truncated, error) を返す。
 
-    results は (相対パス, 行番号1始まり, 列0始まり, 行テキスト)。
-    ripgrep があれば使い（.gitignore 尊重）、なければ Python 走査。
+    results はマッチ1件ごとに (相対パス, 行番号1始まり,
+    列0始まり・文字単位, 行テキスト)。limit はマッチ件数の上限。
+    ripgrep があれば候補列挙に使い、なければ Python 走査するが、
+    どちらの経路でも対象ファイル方針とマッチ判定は同じ。
+    時間上限を超えた場合は部分結果と error メッセージを返す。
     """
     pattern, error = compile_search_pattern(
         query, regex, case_sensitive=case_sensitive, whole_word=whole_word)
@@ -1210,28 +1579,34 @@ def grep_search(root, query, regex=False, case_sensitive=False,
         return [], False, f"Regex Error: {error}"
     options = {"query": query, "regex": regex,
                "case_sensitive": case_sensitive, "whole_word": whole_word}
-    if use_rg and shutil.which("rg"):
-        got = _grep_rg(root, options, limit)
-        if got is not None:
-            results, truncated = got
-            return results, truncated, None
-    results, truncated = _grep_python(root, pattern, limit)
+    got = None
+    if use_rg and shutil.which("rg") and _rg_compatible(query, regex):
+        got = _grep_rg(root, options, pattern, limit)
+    if got is None:
+        got = _grep_python(root, pattern, limit)
+    results, truncated, timed_out = got
+    if timed_out:
+        return results, truncated, "Search timed out; showing partial results."
     return results, truncated, None
 
 
 def expand_replacement(match, template, regex_mode):
     """置換文字列を展開する。regex_mode なら \\1 等の後方参照を解決する。
 
+    正規表現モードでは \\n は改行、\\t はタブとして展開される
+    (呼び出し側は改行を含む結果を行分割してバッファへ入れること)。
+    リテラルモードではテンプレートをそのまま使う (\\n は2文字のまま)。
     不正な後方参照の場合は (None, エラー文字列) を返す。
     """
     if not regex_mode:
-        return template.replace("\\n", "\n").replace("\\t", "\t"), None
-    try:
-        # \n / \t は改行・タブとして解釈する (呼び出し側で複数行化)
-        expanded = match.expand(template)
-        return expanded.replace("\\n", "\n").replace("\\t", "\t"), None
-    except Exception as e:  # re.error / IndexError 等
-        return None, str(e)
+        text = template
+    else:
+        try:
+            text = match.expand(template)
+        except Exception as e:  # re.error / IndexError 等
+            return None, str(e)
+    # 行内に生の CR を埋め込まないよう改行へ正規化する
+    return text.replace("\r\n", "\n").replace("\r", "\n"), None
 
 
 # --- Git blame ---
@@ -1640,7 +2015,7 @@ def should_check_update(last_checked, now, interval=UPDATE_CHECK_INTERVAL):
     if not isinstance(last_checked, (int, float)) or isinstance(last_checked, bool):
         return True
     if last_checked != last_checked or last_checked > now:
-        return True  # NaN・未来時刻のキャッシュは無効扱い
+        return True
     return now - last_checked >= interval
 
 
@@ -1698,11 +2073,6 @@ def build_upgrade_command(executable=None):
 
 
 def is_frozen_executable():
-    """Nuitka/PyInstaller 等の単体バイナリ実行かどうか。
-
-    True の場合 sys.executable はエディタ自身なので、
-    `-m pip` を実行すると自分自身が再起動してしまう。
-    """
     return bool(getattr(sys, "frozen", False)
                 or "__compiled__" in globals()
                 or os.environ.get("NUITKA_ONEFILE_PARENT"))
@@ -1720,7 +2090,6 @@ def parse_pip_upgrade_result(returncode, stdout, stderr):
         return True, "Upgrade finished. Please restart CAFFEE."
     lines = [line.strip() for line in (stderr or "").splitlines()
              if line.strip()]
-    # 最終行はヒント行のことが多いので ERROR 行を優先する
     errors = [l for l in lines if "ERROR" in l or "error:" in l]
     detail = (errors[0] if errors else
               lines[-1] if lines else f"pip exited with code {returncode}")
