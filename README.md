@@ -85,7 +85,21 @@
 - **Autosave** - Periodically saves modified tabs (`autosave` / `autosave_interval`, off by default).
 - **Bracket Support** - Auto-closing brackets/quotes and matching-bracket highlighting.
 - **Fuzzy File Open** - Open files by fuzzy name search with `:ff`.
-- **Snippets** - Expand trigger words with Tab (or `:snippet`), with `$1`/`$0` tabstops. Customizable via the `snippets` config.
+- **Snippets** - Expand trigger words with Tab (or `:snippet`), with `$1`/`$0` tabstops. Customizable via the `snippets` config. Built-in triggers by language:
+  - **common**: `todo`, `fixme`, `note`, `hack`, `license`, `date`, `sep`
+  - **python**: `def`, `class`, `ifmain`, `for`, `try`, `while`, `with`, `imp`, `from`, `print`, `lambda`, `listcomp`, `dictcomp`, `dataclass`, `property`, `if`, `elif`, `main`
+  - **javascript**: `func`, `arrow`, `clog`, `for`, `forof`, `foreach`, `if`, `try`, `class`, `imp`, `exp`, `async`, `fetch`, `addevent`, `qs`, `qsa`, `promise`, `map`
+  - **go**: `func`, `iferr`, `main`, `for`, `range`, `if`, `struct`, `interface`, `print`, `printf`, `method`, `goroutine`, `defer`, `switch`
+  - **html**: `html5`, `div`, `span`, `a`, `img`, `ul`, `ol`, `li`, `table`, `form`, `input`, `button`, `script`, `link`, `section`, `p`
+  - **css**: `flex`, `grid`, `media`, `keyframes`, `center`, `reset`, `var`, `root`, `hover`, `transition`, `shadow`, `radius`
+  - **php**: `func`, `class`, `foreach`, `for`, `if`, `try`, `echo`, `vardump`, `method`, `array`, `pdo`, `php`
+  - **lua**: `func`, `if`, `for`, `forpairs`, `foripairs`, `while`, `local`, `print`, `table`, `require`, `repeat`
+  - **shell**: `shebang`, `if`, `for`, `while`, `case`, `func`, `echo`, `read`, `exists`, `dir`, `args`, `trap`
+  - **c**: `main`, `for`, `if`, `printf`, `include`, `struct`, `func`, `while`, `switch`, `malloc`, `guard`
+  - **cpp**: `main`, `for`, `forrange`, `if`, `cout`, `include`, `class`, `struct`, `func`, `vector`, `lambda`, `namespace`, `guard`
+  - **java**: `main`, `class`, `method`, `for`, `foreach`, `if`, `try`, `sout`, `scanner`, `arraylist`
+  - **rust**: `main`, `func`, `for`, `if`, `match`, `struct`, `impl`, `println`, `let`, `letmut`
+  - **ruby**: `def`, `class`, `if`, `each`, `puts`, `require`, `begin`, `attr`
 - **Minimap** - Overview of the whole buffer on the right edge (`show_minimap`, toggle with `:minimap`).
 - **Tab Pinning/Reordering** - `:pin` to pin a tab (asks before closing), `:tabmove <position>` / `:moveleft` / `:moveright` to reorder.
 - **Regex Search** - Toggle regex/literal in the search UI with `Ctrl+R`; replacements support `\1` backreferences.

@@ -87,7 +87,21 @@
 - **自動保存** - 一定間隔で変更のあるタブを保存 (`autosave` / `autosave_interval`、デフォルトOFF)。
 - **括弧サポート** - 括弧・クォートの自動クローズと、対応する括弧のハイライト。
 - **ファジーファイルオープン** - `:ff` でファイル名のあいまい検索から開く。
-- **スニペット** - トリガー語＋Tabで展開（`:snippet` でも可）。`$1`/`$0` タブストップ対応。configの `snippets` でカスタム定義可能。
+- **スニペット** - トリガー語＋Tabで展開（`:snippet` でも可）。`$1`/`$0` タブストップ対応。configの `snippets` でカスタム定義可能。言語別の組み込みトリガー:
+  - **common**: `todo`, `fixme`, `note`, `hack`, `license`, `date`, `sep`
+  - **python**: `def`, `class`, `ifmain`, `for`, `try`, `while`, `with`, `imp`, `from`, `print`, `lambda`, `listcomp`, `dictcomp`, `dataclass`, `property`, `if`, `elif`, `main`
+  - **javascript**: `func`, `arrow`, `clog`, `for`, `forof`, `foreach`, `if`, `try`, `class`, `imp`, `exp`, `async`, `fetch`, `addevent`, `qs`, `qsa`, `promise`, `map`
+  - **go**: `func`, `iferr`, `main`, `for`, `range`, `if`, `struct`, `interface`, `print`, `printf`, `method`, `goroutine`, `defer`, `switch`
+  - **html**: `html5`, `div`, `span`, `a`, `img`, `ul`, `ol`, `li`, `table`, `form`, `input`, `button`, `script`, `link`, `section`, `p`
+  - **css**: `flex`, `grid`, `media`, `keyframes`, `center`, `reset`, `var`, `root`, `hover`, `transition`, `shadow`, `radius`
+  - **php**: `func`, `class`, `foreach`, `for`, `if`, `try`, `echo`, `vardump`, `method`, `array`, `pdo`, `php`
+  - **lua**: `func`, `if`, `for`, `forpairs`, `foripairs`, `while`, `local`, `print`, `table`, `require`, `repeat`
+  - **shell**: `shebang`, `if`, `for`, `while`, `case`, `func`, `echo`, `read`, `exists`, `dir`, `args`, `trap`
+  - **c**: `main`, `for`, `if`, `printf`, `include`, `struct`, `func`, `while`, `switch`, `malloc`, `guard`
+  - **cpp**: `main`, `for`, `forrange`, `if`, `cout`, `include`, `class`, `struct`, `func`, `vector`, `lambda`, `namespace`, `guard`
+  - **java**: `main`, `class`, `method`, `for`, `foreach`, `if`, `try`, `sout`, `scanner`, `arraylist`
+  - **rust**: `main`, `func`, `for`, `if`, `match`, `struct`, `impl`, `println`, `let`, `letmut`
+  - **ruby**: `def`, `class`, `if`, `each`, `puts`, `require`, `begin`, `attr`
 - **ミニマップ** - 右端に全体の縮小表示（`show_minimap`、`:minimap` で切替）。
 - **タブのピン留め・並び替え** - `:pin` でピン留め（閉じる際に確認）、`:tabmove <位置>` / `:moveleft` / `:moveright` で並び替え。
 - **正規表現検索** - 検索UIで `Ctrl+R` により正規表現/リテラルを切替。置換では `\1` 等の後方参照に対応。
