@@ -34,7 +34,7 @@ from caffee_search import (
     parse_grep_command,
 )
 from caffee_snippets import expand_snippet
-from caffee_update import (
+from caffee_state import (
     parse_pip_upgrade_result,
     should_check_update,
 )

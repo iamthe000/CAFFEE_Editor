@@ -6,7 +6,7 @@
 import fnmatch
 import os
 
-from caffee_completion import parse_command_args_detailed
+from caffee_command import parse_command_args_detailed
 
 
 def fuzzy_score(query, candidate):
@@ -112,7 +112,7 @@ def is_openall_excluded_root(path):
     if not name or name in (".", ".."):
         return False
     return (name.startswith(".") or name in _OPENALL_SKIP_DIRS
-            or _is_secret_filename(name))
+            or is_secret_filename(name))
 
 
 def parse_openall_command(rest):
@@ -151,7 +151,7 @@ def parse_openall_command(rest):
 def _openall_file_ok(path, max_size=OPENALL_MAX_FILE_SIZE):
     """path が :openall で開いてよい通常のテキストファイルか。"""
     name = os.path.basename(path)
-    if name.startswith(".") or _is_secret_filename(name):
+    if name.startswith(".") or is_secret_filename(name):
         return False
     try:
         if os.path.islink(path) or not os.path.isfile(path):
@@ -194,7 +194,7 @@ def collect_openall_candidates(root=".", recursive=False,
         """候補に加える。None=継続、文字列=上限エラーで打ち切り。"""
         nonlocal skipped, total_size
         name = os.path.basename(path)
-        if name.startswith(".") or _is_secret_filename(name):
+        if name.startswith(".") or is_secret_filename(name):
             skipped += 1
             return None
         try:
@@ -309,7 +309,7 @@ def sort_explorer_items(items, sort_by="name", sort_order="asc"):
     return ordered
 
 
-def _is_secret_filename(name):
+def is_secret_filename(name):
     return name == ".env" or name.startswith(".env.")
 
 

@@ -16,7 +16,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import caffee
-from caffee_completion import parse_command_args
+from caffee_command import parse_command_args
 from caffee_search import (
     add_search_history,
     compile_search_pattern,

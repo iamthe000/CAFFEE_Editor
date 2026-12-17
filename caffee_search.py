@@ -15,9 +15,9 @@ import subprocess
 import threading
 import time
 
-from caffee_completion import parse_command_args_detailed
-from caffee_files import _is_secret_filename
-from caffee_state import _load_json, _save_json
+from caffee_command import parse_command_args_detailed
+from caffee_files import is_secret_filename
+from caffee_state import load_json, save_json
 from caffee_text import split_content_detailed
 
 
@@ -632,7 +632,7 @@ def search_history_entry_key(entry):
 
 def load_search_history_entries(path):
     """検索履歴 (新しい順、トグル付き dict のリスト) を返す。"""
-    data = _load_json(path, [])
+    data = load_json(path, [])
     if not isinstance(data, list):
         return []
     entries = []
@@ -694,7 +694,7 @@ def add_search_history_entry(path, query, regex=None,
         "whole_word": _pick(whole_word, "whole_word"),
     })
     entries = entries[:limit]
-    saved = _save_json(path, entries)
+    saved = save_json(path, entries)
     return (entries, saved) if return_status else entries
 
 
@@ -731,7 +731,7 @@ def _grep_rel_path_skipped(rel):
         if part in _GREP_SKIP_DIRS:
             return True
     name = parts[-1] if parts else ""
-    return name.startswith(".") or _is_secret_filename(name)
+    return name.startswith(".") or is_secret_filename(name)
 
 
 def parse_grep_command(rest):
