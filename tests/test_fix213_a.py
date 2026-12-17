@@ -16,11 +16,15 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import caffee
-from caffee_features import (
+from caffee_command import (
     format_completion_hint,
-    load_session,
     path_completion_candidates,
+)
+from caffee_state import (
+    load_session,
     save_session,
+)
+from caffee_text import (
     word_left_index,
     word_right_index,
 )

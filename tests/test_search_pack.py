@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from caffee_features import (
+from caffee_search import (
     add_search_history,
     compile_search_pattern,
     find_all_matches,

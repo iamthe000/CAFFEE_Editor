@@ -24,6 +24,9 @@ import threading
 
 from caffee_text import (
     char_display_width,
+    cluster_display_width,
+    grapheme_clusters,
+    split_incomplete_ansi,
     display_column_to_index,
     display_width_between,
     format_csv_to_table,
@@ -34,32 +37,48 @@ from caffee_text import (
     strip_ansi,
     truncate_to_width,
     visible_window,
+    join_content,
+    split_content,
+    split_content_detailed,
+    word_left_index,
+    word_right_index,
 )
 from caffee_constants import DEFAULT_KEYBINDINGS, EDITOR_NAME, VERSION
-from caffee_draw import EditorDrawMixin
-from caffee_features import (
-    AUTO_CLOSE_PAIRS,
-    UndoHistory,
-    add_recent_file,
-    bracket_at_cursor,
-    duplicate_line,
+from caffee_draw import (
+    EditorDrawMixin,
+    syntax_display_name,
+    layout_tab_bar,
+    find_current_symbol,
+    start_screen_layout,
+    format_recent_label,
+)
+from caffee_comments import delete_comments
+from caffee_command import (
+    parse_command_args,
+    complete_word,
+    format_completion_hint,
+    path_completion_candidates,
+)
+from caffee_files import (
+    backup_stem,
+    canonical_path,
     fuzzy_filter,
     is_safe_child_name,
-    join_content,
     list_files_for_fuzzy,
     OPENALL_CONFIRM_THRESHOLD,
+    OPENALL_MAX_FILES,
+    OPENALL_MAX_TOTAL_SIZE,
+    collect_openall_candidates,
     collect_openall_files,
+    is_openall_excluded_root,
+    openall_file_ok,
     parse_openall_command,
-    load_recent_files,
-    clamp_config_value,
-    load_session,
-    move_line,
-    normalize_session_restore_value,
-    sanitize_config,
-    save_session,
-    session_restore_mode,
-    snippet_language_for_filename,
-    SNIPPET_LANGUAGE_BY_EXT,
+    unique_backup_name,
+    shorten_home_path,
+    explorer_name_matches,
+    sort_explorer_items,
+)
+from caffee_search import (
     REPLACE_ALL_MATCH_LIMIT,
     REPLACE_ALL_TIMEOUT_SEC,
     SEARCH_MATCH_LIMIT,
@@ -75,26 +94,42 @@ from caffee_features import (
     load_search_history_entries,
     add_search_history_entry,
     normalize_search_history_entry,
+    search_history_entry_key,
     nearest_match_index,
     next_match_after_replace,
     next_match_index,
-    parse_command_args,
     parse_grep_command,
     search_time_limit,
+    parse_git_blame_porcelain,
+)
+from caffee_snippets import (
+    snippet_language_for_filename,
+    SNIPPET_LANGUAGE_BY_EXT,
     expand_snippet,
     expand_snippet_detailed,
     find_snippet_trigger,
     get_snippets,
-    move_item,
-    parse_git_blame_porcelain,
-    split_content,
-    unique_backup_name,
-    syntax_display_name,
-    split_content_detailed,
-    shorten_home_path,
-    layout_tab_bar,
-    find_current_symbol,
-    delete_comments,
+)
+from caffee_state import (
+    add_recent_file,
+    add_recent_files,
+    load_recent_files,
+    clamp_config_value,
+    load_session,
+    normalize_session_restore_value,
+    sanitize_config,
+    save_session,
+    session_restore_mode,
+)
+from caffee_tetris import (
+    TETRIS_HEIGHT,
+    TETRIS_PIECE_IDS,
+    TETRIS_SHAPES,
+    TETRIS_WIDTH,
+    TetrisGame,
+    tetris_drop_interval,
+)
+from caffee_state import (
     build_upgrade_command,
     is_frozen_executable,
     fetch_latest_stable_version,
@@ -105,22 +140,180 @@ from caffee_features import (
     update_available,
     update_notice_message,
     update_check_failed_message,
-    start_screen_layout,
-    format_recent_label,
-    explorer_name_matches,
-    sort_explorer_items,
-    TETRIS_HEIGHT,
-    TETRIS_PIECE_IDS,
-    TETRIS_SHAPES,
-    TETRIS_WIDTH,
-    TetrisGame,
-    tetris_drop_interval,
-    complete_word,
-    format_completion_hint,
-    path_completion_candidates,
-    word_left_index,
-    word_right_index,
 )
+
+# --- 括弧・行操作・タブ並び替え・Undo 履歴 ---
+# Editor の状態と密に絡むため本体に置く (旧 caffee_features から戻した)。
+
+BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}"}
+
+
+CLOSING_BRACKETS = {v: k for k, v in BRACKET_PAIRS.items()}
+
+
+QUOTE_PAIRS = {'"': '"', "'": "'", "`": "`"}
+
+
+AUTO_CLOSE_PAIRS = dict(BRACKET_PAIRS, **QUOTE_PAIRS)
+
+
+def find_matching_bracket(lines, y, x):
+    """(y, x) の括弧に対応する括弧の位置 (y, x) を返す。なければ None。
+
+    開き括弧なら前方へ、閉じ括弧なら後方へ、同じ種類の括弧だけを
+    数えながら探す (文字列リテラル内の括弧は区別しない)。
+    """
+    if y < 0 or y >= len(lines):
+        return None
+    line = lines[y]
+    if x < 0 or x >= len(line):
+        return None
+    ch = line[x]
+    if ch in BRACKET_PAIRS:
+        open_ch, close_ch = ch, BRACKET_PAIRS[ch]
+        depth = 0
+        for cy in range(y, len(lines)):
+            start = x if cy == y else 0
+            for cx in range(start, len(lines[cy])):
+                c = lines[cy][cx]
+                if c == open_ch:
+                    depth += 1
+                elif c == close_ch:
+                    depth -= 1
+                    if depth == 0:
+                        return (cy, cx)
+        return None
+    if ch in CLOSING_BRACKETS:
+        close_ch, open_ch = ch, CLOSING_BRACKETS[ch]
+        depth = 0
+        for cy in range(y, -1, -1):
+            end = x if cy == y else len(lines[cy]) - 1
+            for cx in range(end, -1, -1):
+                c = lines[cy][cx]
+                if c == close_ch:
+                    depth += 1
+                elif c == open_ch:
+                    depth -= 1
+                    if depth == 0:
+                        return (cy, cx)
+        return None
+    return None
+
+
+def bracket_at_cursor(lines, y, x):
+    """カーソル位置または直前の括弧とその対応位置のペアを返す。
+
+    戻り値は ((y1, x1), (y2, x2)) または None。
+    """
+    for cx in (x, x - 1):
+        if 0 <= y < len(lines) and 0 <= cx < len(lines[y]):
+            if lines[y][cx] in BRACKET_PAIRS or lines[y][cx] in CLOSING_BRACKETS:
+                match = find_matching_bracket(lines, y, cx)
+                if match is not None:
+                    return ((y, cx), match)
+    return None
+
+
+def duplicate_line(lines, y, direction=1):
+    """y 行目を複製する。direction=1 は下、-1 は上へ。複製先の行番号を返す。"""
+    if not lines or y < 0 or y >= len(lines):
+        return y
+    insert_at = y + 1 if direction >= 0 else y
+    lines.insert(insert_at, lines[y])
+    return insert_at
+
+
+def move_line(lines, y, direction):
+    """y 行目を direction (-1=上, 1=下) の行と入れ替える。移動後の行番号を返す。"""
+    target = y + direction
+    if not lines or y < 0 or y >= len(lines) or target < 0 or target >= len(lines):
+        return y
+    lines[y], lines[target] = lines[target], lines[y]
+    return target
+
+
+def move_item(items, index, new_index):
+    """items の index 番目を new_index へ移動した新しいリストを返す。
+
+    範囲外の new_index は端にクランプする。元のリストは変更しない。
+    """
+    result = list(items)
+    if not result or index < 0 or index >= len(result):
+        return result
+    new_index = max(0, min(new_index, len(result) - 1))
+    item = result.pop(index)
+    result.insert(new_index, item)
+    return result
+
+
+class UndoHistory:
+    """編集前スナップショット方式の Undo/Redo。
+
+    record() は編集の直前に呼ぶ。undo(current) は現在の状態を
+    Redo 用に退避してから直前の状態を返す。スナップショットは
+    常にコピーして保持するので、後続の編集で書き換わらない。
+    """
+
+    def __init__(self, limit=50):
+        self._limit = 50
+        self.limit = limit
+        self._undo = []
+        self._redo = []
+
+    @property
+    def limit(self):
+        return self._limit
+
+    @limit.setter
+    def limit(self, value):
+        # 0・負数・巨大値・bool でも履歴が壊れないようクランプする
+        if isinstance(value, int) and not isinstance(value, bool):
+            self._limit = max(1, min(value, 10000))
+        else:
+            self._limit = 50
+
+    @staticmethod
+    def _snap(lines, cursor_y, cursor_x):
+        return (list(lines), cursor_y, cursor_x)
+
+    def reset(self):
+        self._undo.clear()
+        self._redo.clear()
+
+    def record(self, lines, cursor_y, cursor_x):
+        snap = self._snap(lines, cursor_y, cursor_x)
+        if self._undo and self._undo[-1][0] == snap[0]:
+            # 同じ内容の連続記録はカーソル位置だけ更新する
+            self._undo[-1] = snap
+        else:
+            self._undo.append(snap)
+            if len(self._undo) > self.limit:
+                del self._undo[:len(self._undo) - self.limit]
+        self._redo.clear()
+
+    def undo(self, lines, cursor_y, cursor_x):
+        if not self._undo:
+            return None
+        self._redo.append(self._snap(lines, cursor_y, cursor_x))
+        lines_out, y, x = self._undo.pop()
+        return (list(lines_out), y, x)
+
+    def redo(self, lines, cursor_y, cursor_x):
+        if not self._redo:
+            return None
+        self._undo.append(self._snap(lines, cursor_y, cursor_x))
+        lines_out, y, x = self._redo.pop()
+        return (list(lines_out), y, x)
+
+    @property
+    def can_undo(self):
+        return bool(self._undo)
+
+    @property
+    def can_redo(self):
+        return bool(self._redo)
+
+
 
 # --- 定数定義 (Key Codes) ---
 CTRL_A = 1
@@ -705,6 +898,9 @@ for _lang, (_line, _block, _quotes) in _COMMENT_SYNTAX.items():
         DEFAULT_SYNTAX_RULES[_lang]["line_comments"] = _line
         DEFAULT_SYNTAX_RULES[_lang]["block_comments"] = _block
         DEFAULT_SYNTAX_RULES[_lang]["string_quotes"] = _quotes
+        # delete_comments が言語固有の構文 (heredoc・正規表現
+        # リテラル・入れ子ブロック等) を判定するための言語名
+        DEFAULT_SYNTAX_RULES[_lang]["comment_language"] = _lang
 for _lang in ("markdown", "diff", "csv_preview"):
     if _lang in DEFAULT_SYNTAX_RULES:
         DEFAULT_SYNTAX_RULES[_lang]["no_comments"] = True
@@ -806,59 +1002,105 @@ class _TrackedLines(list):
     検索結果のような「バッファ位置を指すキャッシュ」が、編集後に
     古い位置を指したままになっていないか判定するために使う。
     直接 buffer.lines[...] = ... と書く既存コードでも検知できる。
+    owner (Buffer) があれば、行の挿入/削除に合わせて行ごとの
+    改行コード (line_endings) も同期する。混在改行ファイルで
+    行を足したり消したりしても、他の行の改行がずれない。
     """
 
-    def __init__(self, iterable=()):
+    def __init__(self, iterable=(), owner=None):
         super().__init__(iterable)
         self.version = 0
+        self._owner = owner
 
     def _bump(self):
         self.version += 1
 
+    def _sync(self, method, *args):
+        owner = getattr(self, "_owner", None)
+        if owner is not None:
+            getattr(owner, method)(*args)
+
     def __setitem__(self, index, value):
-        super().__setitem__(index, value)
+        if isinstance(index, slice):
+            values = list(value)
+            start, stop, step = index.indices(len(self))
+            if step == 1:
+                self._sync("_endings_replace_slice", start, stop,
+                           len(values))
+            super().__setitem__(index, values)
+        else:
+            super().__setitem__(index, value)
         self._bump()
 
     def __delitem__(self, index):
-        super().__delitem__(index)
+        if isinstance(index, slice):
+            start, stop, step = index.indices(len(self))
+            if step == 1:
+                self._sync("_endings_delete_slice", start, stop)
+            super().__delitem__(index)
+        else:
+            idx = index if index >= 0 else len(self) + index
+            self._sync("_endings_delete_slice", idx, idx + 1)
+            super().__delitem__(index)
         self._bump()
 
     def __iadd__(self, other):
-        result = super().__iadd__(other)
+        values = list(other)
+        self._sync("_endings_append", len(values))
+        result = super().__iadd__(values)
         self._bump()
         return result
 
     def __imul__(self, n):
+        old_len = len(self)
         result = super().__imul__(n)
+        if n <= 0:
+            self._sync("_endings_clear")
+        elif n > 1:
+            self._sync("_endings_repeat", old_len, n)
         self._bump()
         return result
 
     def append(self, item):
+        self._sync("_endings_append", 1)
         super().append(item)
         self._bump()
 
     def extend(self, iterable):
-        super().extend(iterable)
+        values = list(iterable)
+        self._sync("_endings_append", len(values))
+        super().extend(values)
         self._bump()
 
     def insert(self, index, item):
+        idx = index
+        if idx < 0:
+            idx = max(0, len(self) + idx)
+        idx = min(idx, len(self))
+        self._sync("_endings_insert", idx)
         super().insert(index, item)
         self._bump()
 
     def pop(self, index=-1):
+        idx = index if index >= 0 else len(self) + index
         result = super().pop(index)
+        self._sync("_endings_delete_slice", idx, idx + 1)
         self._bump()
         return result
 
     def remove(self, item):
+        idx = self.index(item)
         super().remove(item)
+        self._sync("_endings_delete_slice", idx, idx + 1)
         self._bump()
 
     def clear(self):
         super().clear()
+        self._sync("_endings_clear")
         self._bump()
 
     def sort(self, **kwargs):
+        # 改行は行位置の区切りとして残す (内容だけ並び替える)
         super().sort(**kwargs)
         self._bump()
 
@@ -867,10 +1109,100 @@ class _TrackedLines(list):
         self._bump()
 
 
+_VALID_ENDINGS = ("\n", "\r\n", "\r")
+
+
 class Buffer:
-    """エディタのテキスト内容を保持するクラス"""
-    def __init__(self, lines=None):
-        self._lines = _TrackedLines(lines if lines else [""])
+    """エディタのテキスト内容を保持するクラス。
+
+    line_endings は各行の直後の改行コードで、lines と同じ長さを
+    保つ (最終行は末尾改行がなければ "")。行の挿入/削除では
+    _TrackedLines 経由で自動同期される。
+    """
+    def __init__(self, lines=None, line_endings=None, newline="\n"):
+        self.newline = newline if newline in _VALID_ENDINGS else "\n"
+        initial = list(lines) if lines else [""]
+        self._line_endings = self._normalize_endings(
+            line_endings, len(initial))
+        self._lines = _TrackedLines(initial, owner=self)
+
+    def _normalize_endings(self, endings, count):
+        result = []
+        for i in range(count):
+            ending = endings[i] if endings and i < len(endings) else None
+            if ending in _VALID_ENDINGS or ending == "":
+                result.append(ending)
+            else:
+                # 未設定は "" (join 時に主改行へフォールバックする。
+                # newline を後から設定する既存コードでも効く)
+                result.append("")
+        return result
+
+    @property
+    def line_endings(self):
+        return self._line_endings
+
+    @line_endings.setter
+    def line_endings(self, value):
+        self._line_endings = self._normalize_endings(
+            list(value) if value else [], len(self._lines))
+
+    def _style_ending(self, near=None):
+        """新しい行の区切りに使う改行 (近くの行のものを優先)。"""
+        endings = self._line_endings
+        if near is not None:
+            for idx in (near - 1, near, near + 1):
+                if 0 <= idx < len(endings) \
+                        and endings[idx] in _VALID_ENDINGS:
+                    return endings[idx]
+        for ending in endings:
+            if ending in _VALID_ENDINGS:
+                return ending
+        return self.newline
+
+    def _endings_insert(self, idx):
+        endings = self._line_endings
+        if idx >= len(endings):
+            # 末尾へ追加: それまで最終行だった行に区切りを付け、
+            # 新しい最終行の末尾状態 (改行有無) を引き継ぐ
+            if endings and endings[-1] == "":
+                endings[-1] = self._style_ending(idx)
+                endings.append("")
+            else:
+                endings.append(self._style_ending(idx))
+            return
+        endings.insert(idx, self._style_ending(idx))
+
+    def _endings_append(self, count):
+        for _ in range(count):
+            self._endings_insert(len(self._line_endings))
+
+    def _endings_delete_slice(self, start, stop):
+        del self._line_endings[start:stop]
+
+    def _endings_replace_slice(self, start, stop, new_count):
+        endings = self._line_endings
+        if new_count == 0:
+            del endings[start:stop]
+            return
+        if stop > start:
+            # 置き換えられた最後の行の改行を、新しい最後の行が引き継ぐ
+            last = endings[stop - 1]
+            style = self._style_ending(start)
+            replacement = [style] * (new_count - 1) + [last]
+        else:
+            # 純粋な挿入 (vim の行貼り付け等)
+            replacement = [self._style_ending(start)] * new_count
+            if start >= len(endings) and endings and endings[-1] == "":
+                endings[-1] = self._style_ending(start)
+                replacement[-1] = ""
+        endings[start:stop] = replacement
+
+    def _endings_clear(self):
+        self._line_endings = []
+
+    def _endings_repeat(self, old_len, times):
+        self._line_endings = (self._line_endings[:old_len] * times)
 
     @property
     def lines(self):
@@ -878,8 +1210,43 @@ class Buffer:
 
     @lines.setter
     def lines(self, value):
-        # 差し替え自体も変更として扱う (オブジェクト同一性で検知)
-        self._lines = _TrackedLines(value if value else [""])
+        # 差し替え自体も変更として扱う (オブジェクト同一性で検知)。
+        # undo/redo・delcomm・replace-all のような全体差し替えでは、
+        # 旧行との対応付けで改行を引き継ぐ (削除行の改行は落とし、
+        # 挿入行には近くの改行を使う)。
+        new_lines = list(value) if value else [""]
+        old_lines = list(self._lines)
+        old_endings = list(self._line_endings)
+        if len(old_endings) < len(old_lines):
+            old_endings += [self.newline] * (
+                len(old_lines) - len(old_endings))
+        new_endings = [None] * len(new_lines)
+        matcher = difflib.SequenceMatcher(
+            None, old_lines, new_lines, autojunk=False)
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag == "equal":
+                for k in range(j2 - j1):
+                    new_endings[j1 + k] = old_endings[i1 + k]
+            elif tag == "replace":
+                # 最後の新しい行が、置き換えられた最後の行の改行を継ぐ
+                if j2 > j1 and i2 > i1:
+                    new_endings[j2 - 1] = old_endings[i2 - 1]
+                    paired = min(i2 - i1, j2 - j1)
+                    for k in range(paired - 1):
+                        new_endings[j1 + k] = old_endings[i1 + k]
+        style = self._style_ending()
+        for i, ending in enumerate(new_endings):
+            if ending is None:
+                # 近くの確定済み改行を優先する
+                for idx in (i - 1, i + 1):
+                    if 0 <= idx < len(new_endings) and \
+                            new_endings[idx] in _VALID_ENDINGS:
+                        ending = new_endings[idx]
+                        break
+                new_endings[i] = ending if ending in _VALID_ENDINGS \
+                    else style
+        self._line_endings = new_endings
+        self._lines = _TrackedLines(new_lines, owner=self)
 
     def __len__(self):
         return len(self.lines)
@@ -894,7 +1261,10 @@ class Buffer:
         self.lines = list(lines) if lines else [""]
 
     def clone(self):
-        return Buffer([line for line in self.lines])
+        return Buffer([line for line in self.lines],
+                      line_endings=list(self._line_endings),
+                      newline=self.newline)
+
 
 def _decode_macro_escapes(text):
     """マクロ文字列中のエスケープだけを展開する (日本語を壊さない)。"""
@@ -1238,11 +1608,27 @@ class KeybindingSettingsManager:
     """フッターに表示するキーバインディングを対話的に編集するクラス"""
     def __init__(self, editor):
         self.editor = editor
-        self.config = editor.config
+        self._config = editor.config
         self.items = []
         self.selected_index = 0
         self.scroll_offset = 0
         self.refresh_list()
+
+    @property
+    def config(self):
+        # アセット適用/reload で editor.config が差し替わっても
+        # 古い dict を編集し続けないよう、常に現在の config を見る
+        editor = getattr(self, "editor", None)
+        if editor is not None and getattr(editor, "config", None) is not None:
+            return editor.config
+        return self._config
+
+    @config.setter
+    def config(self, value):
+        self._config = value
+        editor = getattr(self, "editor", None)
+        if editor is not None:
+            editor.config = value
 
     def refresh_list(self):
         self.items = []
@@ -1270,8 +1656,8 @@ class KeybindingSettingsManager:
         item = self.items[self.selected_index]
         item["enabled"] = not item["enabled"]
         
-        # Update the config list
-        displayed_list = self.config.get("displayed_keybindings", [])
+        # Update the config list (コピーしてから差し替え、共有リストを汚さない)
+        displayed_list = list(self.config.get("displayed_keybindings", []) or [])
         if item["enabled"]:
             if item["id"] not in displayed_list:
                 displayed_list.append(item["id"])
@@ -1414,6 +1800,7 @@ class SettingsManager:
             # bool のときも auto/manual/off を直接入力できるようにする
             self.edit_mode = True
             self.edit_buffer = session_restore_mode(item["value"])
+            self.edit_cursor = len(self.edit_buffer)
             return
 
         if item["type"] == "setting" and (
@@ -1452,10 +1839,28 @@ class SettingsManager:
             self.edit_cursor = 0
         elif char_code == curses.KEY_END or char_code == CTRL_E:
             self.edit_cursor = len(self.edit_buffer)
+        elif char_code == CTRL_U:  # 行頭まで削除
+            self.edit_buffer = self.edit_buffer[self.edit_cursor:]
+            self.edit_cursor = 0
+        elif char_code == CTRL_K:  # カーソル以降を削除
+            self.edit_buffer = self.edit_buffer[:self.edit_cursor]
+        elif char_code == CTRL_W:  # 単語削除
+            start = word_left_index(self.edit_buffer, self.edit_cursor)
+            self.edit_buffer = (self.edit_buffer[:start]
+                                + self.edit_buffer[self.edit_cursor:])
+            self.edit_cursor = start
         elif char_code == KEY_ESC:
             self.edit_mode = False
-        # Check if it's a printable character
-        elif 32 <= char_code <= 126:
+        # 印字可能文字 (日本語パス等、ASCII以外も入力できる)
+        elif isinstance(char_code, str) and len(char_code) == 1 \
+                and char_code.isprintable():
+            self.edit_buffer = (
+                self.edit_buffer[:self.edit_cursor] + char_code
+                + self.edit_buffer[self.edit_cursor:])
+            self.edit_cursor += 1
+        elif isinstance(char_code, int) and char_code >= 32 \
+                and char_code != 127 \
+                and chr(char_code).isprintable():
             self.edit_buffer = (
                 self.edit_buffer[:self.edit_cursor] + chr(char_code)
                 + self.edit_buffer[self.edit_cursor:])
@@ -1466,7 +1871,7 @@ class SettingsManager:
         text = "".join(
             ch for ch in text.replace("\r\n", " ").replace("\n", " ")
             .replace("\r", " ").replace("\t", " ")
-            if 32 <= ord(ch) <= 126)
+            if ch == " " or ch.isprintable())
         if not text:
             return
         self.edit_cursor = max(
@@ -1575,7 +1980,11 @@ class SettingsManager:
                 val_str = (self.edit_buffer[:cur] + "_"
                            + self.edit_buffer[cur:])
 
-            display_str = f"{prefix}{key_str}{val_str}".ljust(width)
+            # 日本語等の全角文字でも表示幅ではみ出さないようにする
+            display_str = slice_to_width(
+                f"{prefix}{key_str}{val_str}", width)
+            display_str += " " * max(
+                0, width - get_string_display_width(display_str))
 
             try:
                 stdscr.addstr(y, 0, display_str, attr)
@@ -1597,6 +2006,7 @@ class FileExplorer:
         self.search_query = ""
         self.show_details = editor.config.get("explorer_show_details", True)
         self._dir_mtime = None  # 自動更新の判定用
+        self._dir_sig = None
         self._last_auto_check = 0.0
         self.page_size = 10  # PgUp/PgDn の移動量 (描画時に更新)
         # -----------------
@@ -1631,11 +2041,32 @@ class FileExplorer:
         self.search_query = query if query is not None else ""
         self.refresh_list()
 
+    def _dir_signature(self):
+        """ディレクトリ内容の署名 (名前・mtime・サイズ)。
+
+        ディレクトリ自体の mtime だけでは既存ファイルの内容変更
+        (サイズ/更新時刻の変化) を検知できないため、各項目も見る。
+        """
+        try:
+            entries = []
+            with os.scandir(self.current_path) as it:
+                for entry in it:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        entries.append((entry.name, st.st_mtime_ns,
+                                        st.st_size))
+                    except OSError:
+                        entries.append((entry.name, None, None))
+            return tuple(sorted(entries))
+        except OSError:
+            return None
+
     def _snapshot_dir_mtime(self):
         try:
             self._dir_mtime = os.stat(self.current_path).st_mtime
         except OSError:
             self._dir_mtime = None
+        self._dir_sig = self._dir_signature()
 
     def maybe_auto_refresh(self, now=None, interval=1.0):
         """表示中ディレクトリが変わっていたら一覧を更新する。
@@ -1646,24 +2077,18 @@ class FileExplorer:
         if now - self._last_auto_check < interval:
             return False
         self._last_auto_check = now
-        try:
-            mtime = os.stat(self.current_path).st_mtime
-        except OSError:
+        signature = self._dir_signature()
+        if signature == getattr(self, "_dir_sig", None):
             return False
-        if self._dir_mtime is not None and mtime == self._dir_mtime:
-            return False
-        selected_name = None
-        if self.files and 0 <= self.selected_index < len(self.files):
-            selected_name = self.files[self.selected_index]["name"]
         self.refresh_list()
-        if selected_name:
-            for i, item in enumerate(self.files):
-                if item["name"] == selected_name:
-                    self.selected_index = i
-                    break
         return True
 
     def refresh_list(self):
+        # ソート/隠し/検索の切替で選択ファイルが変わらないよう、
+        # 選択中の名前を覚えて再構築後に追従させる
+        selected_name = None
+        if self.files and 0 <= self.selected_index < len(self.files):
+            selected_name = self.files[self.selected_index]["name"]
         # 設定変更 (explorer_show_details) を即座に反映する
         config = getattr(self.editor, "config", {}) or {}
         if "explorer_show_details" in config:
@@ -1704,7 +2129,17 @@ class FileExplorer:
             self._dirs_count = sum(1 for f in sorted_items if f["is_dir"])
             self._files_count = len(sorted_items) - self._dirs_count
 
-            if self.selected_index >= len(self.files):
+            if selected_name is not None:
+                for i, item in enumerate(self.files):
+                    if item["name"] == selected_name:
+                        self.selected_index = i
+                        break
+                else:
+                    # 選択項目が消えた (削除/絞り込み外) 場合は
+                    # 近い位置に留める
+                    self.selected_index = max(
+                        0, min(self.selected_index, len(self.files) - 1))
+            elif self.selected_index >= len(self.files):
                 self.selected_index = max(0, len(self.files) - 1)
             self._snapshot_dir_mtime()
 
@@ -1714,6 +2149,8 @@ class FileExplorer:
             self._dirs_count = 0
             self._files_count = 0
             self._dir_mtime = None
+            self._dir_sig = None
+            self.selected_index = 0
 
     def navigate(self, delta):
         self.selected_index += delta
@@ -1850,9 +2287,35 @@ class FileExplorer:
         try:
             os.rename(old_path, new_path)
             self.refresh_list()
-            for tab in self.editor.tabs:
-                if tab.filename and os.path.abspath(tab.filename) == os.path.abspath(old_path):
+            # 名前変更したファイル自身だけでなく、ディレクトリ配下の
+            # タブも新しいパスへ追従させる (旧パス保存で迷子にしない)
+            old_abs = os.path.abspath(old_path)
+            old_canon = canonical_path(old_path)
+            for tab in getattr(self.editor, "tabs", []) or []:
+                if not tab.filename or "://" in tab.filename:
+                    continue
+                tab_abs = os.path.abspath(tab.filename)
+                if tab_abs == old_abs:
                     tab.filename = new_path
+                elif tab_abs.startswith(old_abs + os.sep):
+                    tab.filename = new_path + tab_abs[len(old_abs):]
+                else:
+                    tab_canon = canonical_path(tab.filename)
+                    if tab_canon.startswith(old_canon + os.sep):
+                        tab.filename = (new_path
+                                        + tab_canon[len(old_canon):])
+                    else:
+                        continue
+                update = getattr(self.editor,
+                                 "_update_tab_git_status", None)
+                if update is not None:
+                    try:
+                        update(tab)
+                    except Exception:
+                        pass
+            cache = getattr(self.editor, "_git_branch_cache", None)
+            if isinstance(cache, dict):
+                cache.clear()
             # Try to re-select the renamed item
             for i, f in enumerate(self.files):
                 if f["name"] == new_name:
@@ -2009,15 +2472,23 @@ class FileExplorer:
         try:
             footer_y = y + h - 1
             stdscr.addstr(footer_y, x, "─" * (w-1), colors["ui_border"])
-            help_text = " [a/d/r]File [s/o]Sort [h]Hid [/]Srch [PgUp/Dn]Page [Home/End] [Bksp]Up [Ent]Open "
+            help_text = " [a/d/r]File [A]OpenAll [s/o]Sort [h]Hid [/]Srch [PgUp/Dn]Page [Home/End] [Bksp]Up [Ent]Open "
             stdscr.addstr(footer_y, x + 2, help_text[:w-3], colors["header"])
         except curses.error: pass
+
+
+def terminal_fkey_sequence(number):
+    """F1-F12 を端末へ送る CSI シーケンス。F6 は ESC[17~ (16 は欠番)。"""
+    codes = [11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 23, 24]
+    if 1 <= number <= len(codes):
+        return "\x1b[" + str(codes[number - 1]) + "~"
+    return None
 
 
 class Terminal:
     """統合ターミナル。pty 上のシェルを dumb 端末として扱う。"""
 
-    def __init__(self, height):
+    def __init__(self, height, autostart=True):
         self.master_fd = None
         self.slave_fd = None
         self.pid = None
@@ -2031,10 +2502,11 @@ class Terminal:
         self._rows = max(1, height - 1) if isinstance(height, int) else 6
         self._cols = 80
         self.exited = False
+        self._started = False
 
-        if HAS_PTY:
+        if HAS_PTY and autostart:
             self.start_shell()
-        else:
+        elif not HAS_PTY:
             self.lines = ["Terminal not supported on this OS (requires pty)."]
             self.exited = True
 
@@ -2053,6 +2525,7 @@ class Terminal:
         else:
             os.set_blocking(self.master_fd, False)
             self.exited = False
+            self._started = True
             self._apply_winsize()
 
     def is_alive(self):
@@ -2129,6 +2602,20 @@ class Terminal:
         self._rows, self._cols = rows, cols
         self._apply_winsize()
 
+    def scroll_by(self, delta):
+        """スクロールバックを delta 行分見る (正=過去へ)。"""
+        content_h = max(1, getattr(self, "_rows", 6))
+        max_offset = max(0, len(self.lines) - content_h)
+        self.scroll_offset = max(
+            0, min(getattr(self, "scroll_offset", 0) + delta, max_offset))
+        return self.scroll_offset
+
+    def scroll_page(self, direction):
+        return self.scroll_by(direction * max(1, getattr(self, "_rows", 6)))
+
+    def scroll_to_bottom(self):
+        self.scroll_offset = 0
+
     def write_input(self, data):
         if not data:
             return False
@@ -2146,41 +2633,107 @@ class Terminal:
     def _feed_text(self, text):
         """出力テキストを行バッファへ取り込む。
 
-        \\r は行頭へ戻って上書き (進捗表示)、\\b は1文字戻る、
-        \\t は次の8セル境界まで進む。制御文字は捨てる。
+        _cursor_col は表示セル単位。\\r は行頭へ戻って上書き
+        (進捗表示)、\\b は1セル戻る、\\t は次の8セル境界まで
+        進む。全角文字の半分を上書きした場合は残り半分を空白に
+        して表示幅を保つ。制御文字は捨てる。
         """
         if not self.lines:
             self.lines.append("")
         if not hasattr(self, "_cursor_col"):
-            self._cursor_col = len(self.lines[-1]) if self.lines else 0
-        for char in text:
-            if char == "\n":
+            self._cursor_col = get_string_display_width(self.lines[-1])
+        pos = 0
+        for match in re.finditer(r"[\x00-\x1f]", text):
+            if match.start() > pos:
+                self._write_chars(text[pos:match.start()])
+            cluster = match.group()
+            if cluster == "\n":
                 self.lines.append("")
                 self._cursor_col = 0
-            elif char == "\r":
+                self._line_width = 0
+                self._line_width_text = self.lines[-1]
+            elif cluster == "\r":
                 self._cursor_col = 0
-            elif char == "\b":
+            elif cluster == "\b":
                 self._cursor_col = max(0, self._cursor_col - 1)
-            elif char == "\t":
+            elif cluster == "\t":
                 spaces = 8 - (self._cursor_col % 8)
                 self._write_chars(" " * spaces)
-            elif char == "\x07" or (ord(char) < 32 and char != "\x1b"):
-                continue
-            else:
-                self._write_chars(char)
+            # その他の制御文字 (BEL/ESC含む) は捨てる
+            pos = match.end()
+        if pos < len(text):
+            self._write_chars(text[pos:])
         self.lines = [l[-10000:] if len(l) > 10000 else l
                       for l in self.lines]
         if len(self.lines) > self.buffer_limit:
             self.lines = self.lines[-self.buffer_limit:]
 
     def _write_chars(self, text):
+        """表示セル位置 _cursor_col に text を上書きする。"""
         line = self.lines[-1]
-        col = self._cursor_col
-        if col > len(line):
-            line = line + " " * (col - len(line))
-        end = col + len(text)
-        self.lines[-1] = line[:col] + text + line[end:]
-        self._cursor_col = end
+        if getattr(self, "_line_width_text", None) is not line:
+            self._line_width = get_string_display_width(line)
+            self._line_width_text = line
+        if self._cursor_col >= self._line_width:
+            # 行末への追記 (大量出力の通常経路) はまとめて行う
+            width = get_string_display_width(text)
+            new_line = (line + " " * (self._cursor_col - self._line_width)
+                        + text)
+            self.lines[-1] = new_line
+            self._cursor_col += width
+            self._line_width = self._cursor_col
+            self._line_width_text = new_line
+            return
+        for cluster in grapheme_clusters(text):
+            width = cluster_display_width(cluster)
+            if width == 0:
+                # 結合文字等は直前の文字に付ける
+                line = self.lines[-1]
+                if line:
+                    self.lines[-1] = line + cluster
+                    self._line_width_text = self.lines[-1]
+                continue
+            line = self.lines[-1]
+            col = self._cursor_col
+            end_col = col + width
+            if getattr(self, "_line_width_text", None) is not line:
+                self._line_width = get_string_display_width(line)
+                self._line_width_text = line
+            if col >= self._line_width:
+                # 行末への追記 (大量出力の通常経路) は再構築しない
+                new_line = line + " " * (col - self._line_width) + cluster
+                self.lines[-1] = new_line
+                self._line_width = end_col
+                self._line_width_text = new_line
+                self._cursor_col = end_col
+                continue
+            # 既存行をセル範囲で分解し、重なる部分を空白で埋める
+            before = []
+            after = []
+            pos = 0
+            for existing in grapheme_clusters(line):
+                w = cluster_display_width(existing)
+                if pos + w <= col:
+                    before.append(existing)
+                elif pos >= end_col:
+                    after.append(existing)
+                else:
+                    # 部分的に重なる全角文字は、重ならない側を空白化
+                    left = max(0, col - pos)
+                    right = max(0, pos + w - end_col)
+                    if left:
+                        before.append(" " * left)
+                    if right:
+                        after.append(" " * right)
+                pos += w
+            before_text = "".join(before)
+            pad = col - get_string_display_width(before_text)
+            if pad > 0:
+                before_text += " " * pad
+            self.lines[-1] = before_text + cluster + "".join(after)
+            self._line_width = get_string_display_width(self.lines[-1])
+            self._line_width_text = self.lines[-1]
+            self._cursor_col = end_col
 
     def read_output(self):
         if self.master_fd is None:
@@ -2215,15 +2768,19 @@ class Terminal:
                 # iSH環境で発生するNULL文字(\x00)を除去
                 text = text.replace('\0', '')
                 text = getattr(self, '_pending_ansi', '') + text
-                self._pending_ansi = ""
-                esc = text.rfind('\x1b')
-                if esc != -1 and not any(
-                        c.isalpha() or c == '~' for c in text[esc + 1:]):
-                    self._pending_ansi = text[esc:]
-                    text = text[:esc]
+                # チャンク境界で分割された CSI/OSC は次回へ保留する
+                text, self._pending_ansi = split_incomplete_ansi(text)
+                if len(self._pending_ansi) > 8192:
+                    # 終端の来ないシーケンスで無限に溜めない
+                    self._pending_ansi = ""
                 text = strip_ansi(text)
                 if text:
+                    before = len(self.lines)
                     self._feed_text(text)
+                    if getattr(self, "scroll_offset", 0) > 0:
+                        # 閲覧中の位置が流れないようオフセットを追従
+                        added = max(0, len(self.lines) - before)
+                        self.scroll_offset += added
                 changed = True
             if (eof or not self.is_alive()) and not self.is_alive():
                 # シェル終了を検知して知らせる。再起動は次の入力で。
@@ -2261,6 +2818,9 @@ class Terminal:
         content_h = max(0, h - 1)
         content_y = y + 1
         total_lines = len(self.lines)
+        self.scroll_offset = max(
+            0, min(getattr(self, "scroll_offset", 0),
+                   max(0, total_lines - content_h)))
         end_idx = max(0, total_lines - self.scroll_offset)
         start_idx = max(0, end_idx - content_h)
         display_lines = self.lines[start_idx:end_idx]
@@ -2298,9 +2858,9 @@ class EditorTab:
         self.read_only = False
         self.pinned = False
         self.saved_lines = list(buffer.lines)
-        self.newline = "\n"
         self.final_newline = False
-        self.line_endings = []  # 行ごとの改行 (混在改行保持用)
+        # newline / line_endings は Buffer 側で保持する (下のプロパティ)。
+        # buffer 差し替え (csv/blame 等) でも改行情報が付いてくる。
         # 検索状態はタブ単位 (別タブを置換で壊さない)
         self.search_mode = False
         self.search_query = ""
@@ -2324,6 +2884,9 @@ class EditorTab:
         # 検索履歴ナビゲーションもタブ単位 (別タブへ漏らさない)
         self.search_history_idx = None
         self.search_history_draft = ""
+        # ナビ中の履歴エントリそのもの。別タブや :grep が履歴を
+        # 並び替えても、インデックスではなくエントリで位置を追う。
+        self.search_history_anchor = None
         # スニペット状態もタブ単位 (別タブのバッファをタブストップや
         # 選択範囲で壊さない)。snippet_tabstops は未訪問のグループ、
         # snippet_current は編集中のグループ (ミラー含む)。
@@ -2338,6 +2901,26 @@ class EditorTab:
         self.suggestion_active = False
         self.selected_suggestion_idx = 0
         self.suggestion_word_start = None # (y, x) 補完中の単語の開始位置
+
+    @property
+    def newline(self):
+        return getattr(self.buffer, "newline", "\n")
+
+    @newline.setter
+    def newline(self, value):
+        if value in ("\n", "\r\n", "\r"):
+            self.buffer.newline = value
+
+    @property
+    def line_endings(self):
+        # 行ごとの改行 (混在改行保持用)。Buffer が行挿入/削除に
+        # 合わせて同期するので、ここでは委譲するだけ。
+        return getattr(self.buffer, "line_endings", [])
+
+    @line_endings.setter
+    def line_endings(self, value):
+        self.buffer.line_endings = value
+
 
 class Editor(EditorDrawMixin):
     def __init__(self, stdscr, filename=None, start_time=None):
@@ -2428,7 +3011,7 @@ class Editor(EditorDrawMixin):
         # 編集する等で「復元しない」ことが決まるまで保存を止める)
         self._session_restore_pending = False
         if filename and not load_err:
-            add_recent_file(self._recent_path, filename)
+            self._record_recent_files([filename])
         elif not filename and session_restore_mode(
                 self.config.get("session_restore", True)) == "auto":
             self._restore_session()
@@ -2452,7 +3035,9 @@ class Editor(EditorDrawMixin):
         self.active_pane = 'editor' 
         
         self.explorer = FileExplorer(self, ".")
-        self.terminal = Terminal(self.terminal_height)
+        # 使わない設定ではシェルを起動しない (初回表示時に起動)
+        self.terminal = Terminal(self.terminal_height,
+                                 autostart=bool(self.show_terminal))
         self.plugin_manager = PluginManager(get_config_dir())
         self.macro_manager = MacroManager(self)
         self.settings_manager = SettingsManager(self.config)
@@ -3140,15 +3725,26 @@ class Editor(EditorDrawMixin):
                     self.active_pane = "editor"
             elif k == "show_terminal_default" and key is not None:
                 self.show_terminal = bool(value)
-                if not self.show_terminal and getattr(
-                        self, "active_pane", None) == "terminal":
+                if self.show_terminal:
+                    terminal = getattr(self, "terminal", None)
+                    if terminal is not None and not terminal.is_alive():
+                        terminal.restart()
+                elif getattr(self, "active_pane", None) == "terminal":
                     self.active_pane = "editor"
+                self._ensure_cursor_visible()
             elif k == "colors":
                 if getattr(self, "stdscr", None) is not None:
                     try:
                         self.init_colors()
                     except Exception:
                         pass
+            elif k == "check_updates" and key is not None:
+                # 明示的に変えたら即時反映: 有効化で今すぐ確認し、
+                # 無効化で保留中の通知を出さない
+                if value:
+                    self._start_update_check()
+                else:
+                    self._pending_update_version = None
 
     def reload_config(self):
         """設定を再読み込みして、関連コンポーネントを更新する"""
@@ -3161,11 +3757,14 @@ class Editor(EditorDrawMixin):
                            if k not in DEFAULT_CONFIG}
         previous_session_mode = session_restore_mode(
             self.config.get("session_restore", True))
+        previous_check_updates = self.config.get("check_updates", True)
         self.config = sanitize_config(new_config, DEFAULT_CONFIG)
         for k, v in plugin_defaults.items():
             self.config.setdefault(k, v)
         self._apply_config_side_effects(
             previous_session_mode=previous_session_mode)
+        if self.config.get("check_updates", True) != previous_check_updates:
+            self._apply_config_side_effects("check_updates")
 
         # Update components
         self.init_colors() # Recalculate color pairs
@@ -3220,6 +3819,17 @@ class Editor(EditorDrawMixin):
             notices = self._pending_notices = []
         if message not in notices:
             notices.append(message)
+
+    def _record_recent_files(self, filenames):
+        """最近ファイルへ一括記録する。保存失敗は黙らず通知する。"""
+        names = [f for f in filenames if f]
+        if not names or not getattr(self, "_recent_path", None):
+            return
+        _recent, saved = add_recent_files(self._recent_path, names)
+        if not saved:
+            self._queue_notice(
+                "Could not save recent files list "
+                f"({self._recent_path}); it will not persist.")
 
     def _status_busy(self):
         return bool(self.status_message and self.status_expire_time
@@ -3327,7 +3937,11 @@ class Editor(EditorDrawMixin):
             return
 
         use_nerd_font = self._prompt_for_confirmation("Enable Nerd Font icons? (Requires a Nerd Font installed) (y/n)")
-        
+        if use_nerd_font is None:
+            # Esc/Ctrl+C は「n」ではない: テーマも保存も変えず、
+            # 次回起動時にまた聞く
+            return
+
         updates_to_save = {"nerd_font_check_done": True}
 
         if use_nerd_font:
@@ -3335,6 +3949,8 @@ class Editor(EditorDrawMixin):
             updates_to_save["explorer_icon_theme"] = "nerd_font"
         else:
             install_font = self._prompt_for_confirmation("Download and install Hack Nerd Font? (y/n)")
+            if install_font is None:
+                return
             if install_font:
                 self._install_nerd_font()
                 self.config["explorer_icon_theme"] = "nerd_font"
@@ -3382,6 +3998,18 @@ class Editor(EditorDrawMixin):
     def set_modified(self, state=True):
         self.modified = state
 
+    def _merge_line_endings(self, start_y, end_y):
+        """start_y..end_y を1行に結合する前に呼ぶ。
+
+        結合後の行の改行は end_y 行のものを引き継ぐ (start_y の
+        改行は行間の区切りだったので消える)。実際の行削除で
+        endings[start_y+1:end_y+1] が落ちる前提。
+        """
+        endings = getattr(self.buffer, "line_endings", None)
+        if endings and 0 <= start_y < len(endings) \
+                and 0 <= end_y < len(endings):
+            endings[start_y] = endings[end_y]
+
     def delete_range(self, start_pos, end_pos):
         if self.current_tab.read_only:
             return
@@ -3400,6 +4028,7 @@ class Editor(EditorDrawMixin):
             if y1 > y2: y1, y2 = y2, y1; x1, x2 = x2, x1
             line_start = self.buffer.lines[y1][:x1]
             line_end = self.buffer.lines[y2][x2:]
+            self._merge_line_endings(y1, y2)
             del self.buffer.lines[y1 + 1 : y2 + 1]
             self.buffer.lines[y1] = line_start + line_end
         self.move_cursor(y1, x1, update_desired_x=True)
@@ -3576,24 +4205,33 @@ class Editor(EditorDrawMixin):
         """ブラケットペースト開始 (\x1b[200~) の後ろを読み切る。
 
         終端 \x1b[201~ までを消費するので、ペースト内容が
-        キー入力として漏れることはない。
+        キー入力として漏れることはない。SSH 等で途切れても
+        部分挿入しないよう、無入力が長く続いた場合は全体を
+        破棄する (既定10秒)。
         """
         text = ""
-        self.stdscr.nodelay(True)
-        start_time = time.time()
-        while time.time() - start_time < 2.0:  # 2秒タイムアウト
+        timeout_sec = getattr(self, "_paste_timeout_sec", 10.0)
+        last_input = time.monotonic()
+        try:
+            self.stdscr.timeout(100)
+            while True:
+                try:
+                    ch = self.stdscr.get_wch()
+                except (curses.error, KeyboardInterrupt):
+                    if time.monotonic() - last_input >= timeout_sec:
+                        return ""
+                    continue
+                last_input = time.monotonic()
+                if isinstance(ch, str):
+                    if len(text) < 10_000_000:
+                        text += ch
+                    if text.endswith("\x1b[201~"):
+                        return text[:-6]
+        finally:
             try:
-                ch = self.stdscr.get_wch()
-            except (curses.error, KeyboardInterrupt):
-                time.sleep(0.01)
-                continue
-            if isinstance(ch, str):
-                text += ch
-                if text.endswith("\x1b[201~"):
-                    text = text[:-6]
-                    break
-                start_time = time.time()  # 入力がある間は延長
-        return text
+                self.stdscr.timeout(-1)
+            except (curses.error, AttributeError):
+                pass
 
     def _read_escape_sequence(self, restore_timeout=-1):
         """ESC を読んだ直後に続きを判別する。
@@ -3605,20 +4243,29 @@ class Editor(EditorDrawMixin):
           ("seq", "[1;5C")   CSI/SS3シーケンス
           ("key", key_code)  ESCの後に特殊キー
         判別できなかったシーケンスも消費して返すので、
-        本文や入力欄へ漏れることはない。
+        本文や入力欄へ漏れることはない。SSH 等で ESC と続きが
+        分割到着しても漏れないよう、続きを短時間待つ。
         """
+        wait_ms = getattr(self, "_escape_wait_ms", 50)
+
+        def read_next():
+            self.stdscr.timeout(wait_ms)
+            return self.stdscr.get_wch()
+
+        def stash(key):
+            pending = getattr(self, "_pending_keys", None)
+            if pending is None:
+                pending = self._pending_keys = []
+            pending.append(key)
+
         try:
-            self.stdscr.nodelay(True)
             try:
-                ch = self.stdscr.get_wch()
+                ch = read_next()
             except (curses.error, KeyboardInterrupt):
                 return ("esc", None)
             if isinstance(ch, int):
                 # ESC単体 + 次の特殊キー。特殊キーは次回へ保留する
-                pending = getattr(self, "_pending_keys", None)
-                if pending is None:
-                    pending = self._pending_keys = []
-                pending.append(ch)
+                stash(ch)
                 return ("esc", None)
             if ch == "\x1b":
                 return ("esc", None)
@@ -3626,12 +4273,15 @@ class Editor(EditorDrawMixin):
                 return ("alt", "backspace")
             if ch == "[":
                 seq = "["
-                for _ in range(16):
+                # 長い CSI (kitty keyboard 等) でも打ち切って
+                # 残りを本文へ漏らさない
+                for _ in range(256):
                     try:
-                        nxt = self.stdscr.get_wch()
+                        nxt = read_next()
                     except (curses.error, KeyboardInterrupt):
                         break
                     if not isinstance(nxt, str):
+                        stash(nxt)
                         break
                     seq += nxt
                     if seq == "[200~":
@@ -3642,10 +4292,13 @@ class Editor(EditorDrawMixin):
                 return ("seq", seq)
             if ch == "O":
                 try:
-                    nxt = self.stdscr.get_wch()
+                    nxt = read_next()
                 except (curses.error, KeyboardInterrupt):
                     return ("seq", "O")
-                return ("seq", "O" + nxt if isinstance(nxt, str) else "O")
+                if not isinstance(nxt, str):
+                    stash(nxt)
+                    return ("seq", "O")
+                return ("seq", "O" + nxt)
             return ("alt", ch)
         finally:
             try:
@@ -3744,7 +4397,9 @@ class Editor(EditorDrawMixin):
             self.settings_manager.insert_edit_text(text)
             return
         if self.active_pane == 'terminal':
-            self.terminal.write_input(text)
+            # マーカーなしで生送信すると複数行が即実行されてしまう
+            safe = text.replace("\x1b[201~", "")
+            self._terminal_write("\x1b[200~" + safe + "\x1b[201~")
             return
         if self.active_pane != 'editor':
             self.set_status("Paste ignored in this pane.", timeout=2)
@@ -3758,6 +4413,30 @@ class Editor(EditorDrawMixin):
             return
         text = text.replace('\r\n', '\n').replace('\r', '\n')
         self._insert_text_at_cursor(text)
+
+    @staticmethod
+    def _merge_completion(head, new_head, suffix):
+        """補完結果とカーソル後ろの文字列を二重化せずに繋ぐ。
+
+        カーソルが語の途中にある場合、補完で増えた分と後ろの
+        残りが重なる (例: "open /tm|p/foo" -> "open /tmp/" +
+        "p/foo")。増えた分の接頭辞と一致する後ろ側の先頭を
+        取り除いてから繋ぐ。
+        """
+        if not suffix:
+            return new_head
+        if new_head.startswith(head):
+            added = new_head[len(head):]
+            # "open /tm|p/foo" (added="p/", suffix="p/foo") と
+            # "open tm|/foo" (added="p/", suffix="/foo") の両方で
+            # 重なる分を取り除く
+            overlap = 0
+            for k in range(min(len(added), len(suffix)), 0, -1):
+                if suffix[:k] == added[:k] or suffix[:k] == added[-k:]:
+                    overlap = k
+                    break
+            suffix = suffix[overlap:]
+        return new_head + suffix
 
     def _prompt_for_input(self, prompt_msg, default_text="", completer=None):
         """Draws a prompt on the status bar and waits for user text input.
@@ -3849,10 +4528,12 @@ class Editor(EditorDrawMixin):
                             if action in ("alt_right", "ctrl_right") \
                             else min(len(buffer), cursor + 1)
                         continue
-                    elif action == "home":
+                    elif action in ("home", "ctrl_home", "shift_home",
+                                    "alt_home", "ctrl_shift_home"):
                         cursor = 0
                         continue
-                    elif action == "end":
+                    elif action in ("end", "ctrl_end", "shift_end",
+                                    "alt_end", "ctrl_shift_end"):
                         cursor = len(buffer)
                         continue
                     elif action == "delete":
@@ -3885,11 +4566,11 @@ class Editor(EditorDrawMixin):
             elif completer is not None and key_code in (
                     KEY_TAB, getattr(curses, "KEY_BTAB", -999)):
                 head, suffix = buffer[:cursor], buffer[cursor:]
-                head, completion_hint, completion_state = completer(
+                new_head, completion_hint, completion_state = completer(
                     head, completion_state,
                     reverse=(key_code != KEY_TAB))
-                buffer = head + suffix
-                cursor = len(head)
+                buffer = self._merge_completion(head, new_head, suffix)
+                cursor = len(new_head)
             elif key_code in (curses.KEY_BACKSPACE, KEY_BACKSPACE,
                               KEY_BACKSPACE2):
                 if cursor > 0:
@@ -3920,6 +4601,13 @@ class Editor(EditorDrawMixin):
                 buffer = buffer[:start] + buffer[cursor:]
                 cursor = start
                 reset_completion()
+            elif key_code == CTRL_V:  # 貼り付け
+                clip = self._get_system_clipboard()
+                if clip:
+                    text = self._sanitize_single_line(clip)
+                    buffer = buffer[:cursor] + text + buffer[cursor:]
+                    cursor += len(text)
+                    reset_completion()
             elif char_input:
                 buffer = buffer[:cursor] + char_input + buffer[cursor:]
                 cursor += 1
@@ -3934,6 +4622,12 @@ class Editor(EditorDrawMixin):
                     cursor = max(0, cursor - 1)
                 elif action == "shift_right":
                     cursor = min(len(buffer), cursor + 1)
+                elif action in ("ctrl_home", "shift_home", "alt_home",
+                                "ctrl_shift_home", "home"):
+                    cursor = 0
+                elif action in ("ctrl_end", "shift_end", "alt_end",
+                                "ctrl_shift_end", "end"):
+                    cursor = len(buffer)
                 elif action == "ctrl_delete":
                     end = word_right_index(buffer, cursor)
                     buffer = buffer[:cursor] + buffer[end:]
@@ -3944,6 +4638,9 @@ class Editor(EditorDrawMixin):
 
         ペースト内容やリサイズで誤って確定/キャンセルしないよう、
         ブラケットペーストは消費して捨て、待ち続ける。
+        戻り値: y=True / n=False / Esc・Ctrl+C=None (キャンセル)。
+        キャンセルを「n」と区別したい呼び出し側は None を見ること
+        (単に `if not ...` で受ける側は従来どおり中止になる)。
         """
         while True:
             self.set_status(prompt_msg, timeout=None)
@@ -3953,26 +4650,29 @@ class Editor(EditorDrawMixin):
                 ch = self._get_wch()
             except (curses.error, KeyboardInterrupt):
                 self.set_status("")
-                return False
+                return None
             if isinstance(ch, str) and len(ch) == 1:
                 if ch in ("y", "Y"):
                     self.set_status("")
                     return True
-                if ch in ("n", "N", "\x03"):
+                if ch in ("n", "N"):
                     self.set_status("")
                     return False
+                if ch == "\x03":
+                    self.set_status("")
+                    return None
                 if ch == "\x1b":
                     kind, _value = self._read_escape_sequence()
                     if kind == "esc":
                         self.set_status("")
-                        return False
+                        return None
                     continue
             elif ch == KEY_ESC or ch == CTRL_C:
                 kind, _value = self._read_escape_sequence() \
                     if ch == KEY_ESC else ("esc", None)
                 if kind == "esc":
                     self.set_status("")
-                    return False
+                    return None
             # その他のキー (リサイズ含む) は待ち続ける
 
     def _get_git_branch(self, filename=None):
@@ -4395,6 +5095,62 @@ class Editor(EditorDrawMixin):
         """Update the git status for a specific tab."""
         tab.git_status = self._get_git_file_status(tab.filename)
 
+    def _update_tabs_git_status(self, tabs):
+        """複数タブの git 状態をディレクトリ単位で一括更新する。
+
+        :openall でファイルごとに git を何回も起動しないためのもの。
+        ディレクトリごとに rev-parse + status --porcelain の2回だけ。
+        """
+        by_dir = {}
+        for tab in tabs:
+            if not tab.filename or "://" in tab.filename:
+                tab.git_status = None
+                continue
+            if not os.path.exists(tab.filename):
+                tab.git_status = 'A'
+                continue
+            directory = os.path.dirname(os.path.abspath(tab.filename))
+            by_dir.setdefault(directory, []).append(tab)
+        for directory, dir_tabs in by_dir.items():
+            status_by_path = {}
+            in_repo = False
+            try:
+                top = subprocess.run(
+                    ['git', 'rev-parse', '--show-toplevel'],
+                    capture_output=True, text=True, cwd=directory,
+                    timeout=5)
+                if top.returncode == 0 and top.stdout.strip():
+                    in_repo = True
+                    root = top.stdout.strip()
+                    rel_dir = os.path.relpath(directory, root)
+                    proc = subprocess.run(
+                        ['git', 'status', '--porcelain', '-z',
+                         '--untracked-files=all', '--', rel_dir],
+                        capture_output=True, cwd=root, timeout=10)
+                    if proc.returncode == 0:
+                        entries = proc.stdout.decode(
+                            "utf-8", "surrogateescape").split("\0")
+                        i = 0
+                        while i < len(entries):
+                            entry = entries[i]
+                            i += 1
+                            if len(entry) < 4:
+                                continue
+                            code, rel = entry[:2], entry[3:]
+                            if code[0] in "RC" and i < len(entries):
+                                i += 1  # rename/copy の旧パスを読み飛ばす
+                            path = canonical_path(os.path.join(root, rel))
+                            status_by_path[path] = (
+                                'A' if code == "??" else 'M')
+            except (OSError, subprocess.TimeoutExpired):
+                in_repo = False
+            for tab in dir_tabs:
+                if not in_repo:
+                    tab.git_status = None
+                else:
+                    tab.git_status = status_by_path.get(
+                        canonical_path(tab.filename))
+
     def _process_vim_input(self, key_code, char_input):
         """vimモードのキー入力を処理する"""
         if self.vim_state == 'normal':
@@ -4562,7 +5318,10 @@ class Editor(EditorDrawMixin):
             self.set_status(msg, timeout=2)
         elif cmd_key == ord('/'):
             query = self._prompt_for_input(f"Search in {os.path.basename(self.explorer.current_path)}/: ", self.explorer.search_query)
-            self.explorer.set_search_query(query)
+            # Esc/Ctrl+C (None) はキャンセル: 既存フィルターを残す。
+            # 空文字で Enter した時だけ絞り込みを解除する。
+            if query is not None:
+                self.explorer.set_search_query(query)
         elif cmd_key == ord('a'):
             msg = self.explorer.prompt_for_creation()
             if msg: self.set_status(msg, timeout=3)
@@ -4578,14 +5337,33 @@ class Editor(EditorDrawMixin):
                 self.explorer.show_details
             self.set_status(f"Show Details: {self.explorer.show_details}", timeout=2)
         elif cmd_key == ord('A'):
-            # 選択中のディレクトリ内 (ファイル選択時は表示中) を全部タブで開く
+            # 選択中のディレクトリ内 (ファイル選択時は表示中) を全部タブで開く。
+            # ".." 選択時は対象が曖昧なので開かず、除外ディレクトリ
+            # (.git 等) や symlink ディレクトリも _open_all_in_directory
+            # 側で拒否する。絞り込み中は表示中のファイルだけを開く。
             target = self.explorer.current_path
-            if self.explorer.files:
+            only_files = None
+            item = None
+            if self.explorer.files and \
+                    0 <= self.explorer.selected_index < len(
+                        self.explorer.files):
                 item = self.explorer.files[self.explorer.selected_index]
-                if item["is_dir"] and item["name"] != "..":
+            if item is not None and item["name"] == "..":
+                self.set_status(
+                    "Select a directory (or a file in it) for OpenAll.",
+                    timeout=3)
+            else:
+                if item is not None and item["is_dir"]:
                     target = os.path.join(target, item["name"])
-            if self._open_all_in_directory(target):
-                self.active_pane = 'editor'
+                elif self.explorer.search_query:
+                    only_files = [
+                        os.path.join(self.explorer.current_path,
+                                     entry["name"])
+                        for entry in self.explorer.files
+                        if entry["name"] != ".." and not entry["is_dir"]]
+                if self._open_all_in_directory(
+                        target, only_files=only_files):
+                    self.active_pane = 'editor'
         elif cmd_key == KEY_ESC:
             self.active_pane = 'editor'
 
@@ -4603,6 +5381,7 @@ class Editor(EditorDrawMixin):
             case_sensitive = self.search_case_sensitive
             whole_word = self.search_whole_word
             self._search_history_idx = None
+            self.current_tab.search_history_anchor = None
         if not query:
             return False
         _pattern, error = compile_search_pattern(
@@ -4610,9 +5389,15 @@ class Editor(EditorDrawMixin):
             whole_word=bool(whole_word))
         if error:
             return False
-        entries = add_search_history_entry(
+        entries, saved = add_search_history_entry(
             self._search_history_path, query, regex=regex,
-            case_sensitive=case_sensitive, whole_word=whole_word)
+            case_sensitive=case_sensitive, whole_word=whole_word,
+            return_status=True)
+        if not saved:
+            self._queue_notice(
+                "Could not save search history "
+                f"({self._search_history_path}); "
+                "it will not persist.")
         self._search_history = [e["query"] for e in entries]
         self._search_history_meta = entries
         return True
@@ -4656,50 +5441,66 @@ class Editor(EditorDrawMixin):
         """検索履歴を辿る。direction=-1 が古い方、+1 が新しい方。
 
         ナビゲーション状態はタブ単位なので、別タブの入力中クエリを
-        書き換えることはない。
+        書き換えることはない。位置はインデックスだけでなく履歴
+        エントリ自体 (アンカー) でも保持するので、別タブや :grep が
+        履歴を並び替えても、次に辿るエントリがずれない。
         """
         if not self._search_history:
             self.set_status("No search history.", timeout=2)
             return
+        meta = getattr(self, "_search_history_meta", []) or []
+        entries = []
+        for i, query in enumerate(self._search_history):
+            entry = normalize_search_history_entry(
+                meta[i]) if i < len(meta) else None
+            entries.append(entry or normalize_search_history_entry(query))
+        tab = self.current_tab
         if self._search_history_idx is None:
             if direction > 0:
                 return
             self._search_history_draft = self.search_query
-            self.current_tab.search_history_draft_toggles = (
+            tab.search_history_draft_toggles = (
                 self.search_regex, self.search_case_sensitive,
                 self.search_whole_word)
             self._search_history_idx = 0
         else:
+            anchor = getattr(tab, "search_history_anchor", None)
+            if anchor is not None:
+                anchor_key = search_history_entry_key(anchor)
+                for i, entry in enumerate(entries):
+                    if search_history_entry_key(entry) == anchor_key:
+                        self._search_history_idx = i
+                        break
             self._search_history_idx -= direction
             if self._search_history_idx < 0:
                 # 最新より新しい側へ戻ったら入力中だったクエリと
                 # トグルを復元する
                 self._search_history_idx = None
+                tab.search_history_anchor = None
                 self.search_query = self._search_history_draft
                 draft_toggles = getattr(
-                    self.current_tab, "search_history_draft_toggles", None)
+                    tab, "search_history_draft_toggles", None)
                 if draft_toggles:
                     (self.search_regex, self.search_case_sensitive,
                      self.search_whole_word) = draft_toggles
-                self.current_tab.search_cursor = len(self.search_query)
+                tab.search_cursor = len(self.search_query)
                 self._live_research()
                 return
-            if self._search_history_idx >= len(self._search_history):
-                self._search_history_idx = len(self._search_history) - 1
-        self.search_query = self._search_history[self._search_history_idx]
+            if self._search_history_idx >= len(entries):
+                self._search_history_idx = len(entries) - 1
+        entry = entries[self._search_history_idx]
+        tab.search_history_anchor = dict(entry) if entry else None
+        self.search_query = entry["query"] if entry else \
+            self._search_history[self._search_history_idx]
         # 記録時のトグル (regex/case/word) も一緒に復元する
-        meta = getattr(self, "_search_history_meta", []) or []
-        if self._search_history_idx < len(meta):
-            entry = normalize_search_history_entry(
-                meta[self._search_history_idx])
-            if entry:
-                if entry["regex"] is not None:
-                    self.search_regex = entry["regex"]
-                if entry["case_sensitive"] is not None:
-                    self.search_case_sensitive = entry["case_sensitive"]
-                if entry["whole_word"] is not None:
-                    self.search_whole_word = entry["whole_word"]
-        self.current_tab.search_cursor = len(self.search_query)
+        if entry:
+            if entry["regex"] is not None:
+                self.search_regex = entry["regex"]
+            if entry["case_sensitive"] is not None:
+                self.search_case_sensitive = entry["case_sensitive"]
+            if entry["whole_word"] is not None:
+                self.search_whole_word = entry["whole_word"]
+        tab.search_cursor = len(self.search_query)
         self._live_research()
 
     def _close_search(self):
@@ -4772,9 +5573,11 @@ class Editor(EditorDrawMixin):
             setattr(tab, cursor_attr, word_left_index(text, cursor))
         elif action in ("ctrl_right", "alt_right"):
             setattr(tab, cursor_attr, word_right_index(text, cursor))
-        elif action == "home":
+        elif action in ("home", "ctrl_home", "shift_home",
+                        "alt_home", "ctrl_shift_home"):
             setattr(tab, cursor_attr, 0)
-        elif action == "end":
+        elif action in ("end", "ctrl_end", "shift_end",
+                        "alt_end", "ctrl_shift_end"):
             setattr(tab, cursor_attr, len(text))
         elif action == "delete":
             if cursor < len(text):
@@ -4836,6 +5639,18 @@ class Editor(EditorDrawMixin):
             self._replace_current()
         elif key_code == CTRL_A:  # Ctrl+A for Replace All (確認付き)
             self._replace_all()
+        elif key_code == CTRL_U:  # 行頭まで削除
+            text, cursor = self._search_field_state()
+            self._set_search_field(text[cursor:], 0)
+        elif key_code == CTRL_K:  # カーソル以降を削除
+            text, cursor = self._search_field_state()
+            self._set_search_field(text[:cursor], cursor)
+        elif key_code == CTRL_V:  # システムクリップボードから貼り付け
+            clip = self._get_system_clipboard()
+            if clip:
+                self._insert_into_search_field(clip)
+        elif key_code == CTRL_Q:
+            self._search_key_action("home")
         elif key_code == KEY_TAB:
             self.search_input_focused = "replace" if self.search_input_focused == "search" else "search"
         elif key_code == KEY_ESC:
@@ -5086,6 +5901,38 @@ class Editor(EditorDrawMixin):
                 "search timed out; replace-all aborted. "
                 "Narrow the query.", timeout=5)
             return
+        # 不正な後方参照は確認プロンプトの前に検証する。
+        # 確認させてからエラーになるのは無駄なため。後方参照の
+        # 正否はパターンのグループ構成で決まるので、最初のマッチで
+        # 置換文字列を展開してみれば全件分を代表できる。
+        pattern, error = self._search_pattern()
+        if error:
+            self.set_status(f"Regex Error: {error}", timeout=4)
+            return
+        if self.search_regex:
+            first_y, first_start, first_end = results[0]
+            try:
+                with search_time_limit(REPLACE_ALL_TIMEOUT_SEC):
+                    first_match = next(
+                        (m for m in pattern.finditer(
+                            self.buffer.lines[first_y])
+                         if (m.start(), m.end())
+                         == (first_start, first_end)),
+                        None)
+            except SearchTimeout:
+                self.set_status(
+                    "Replace timed out; nothing was changed.",
+                    timeout=4)
+                return
+            if first_match is None:
+                self.set_status(
+                    "Search results are stale. Search again.", timeout=3)
+                return
+            _replacement, error = expand_replacement(
+                first_match, self.replace_query, True)
+            if error:
+                self.set_status(f"Replace Error: {error}", timeout=4)
+                return
         oy, ox = tab.search_origin or (self.cursor_y, self.cursor_x)
         tab.active_search_idx = nearest_match_index(results, oy, ox)
         self._invalidate_transient_state()
@@ -5101,10 +5948,6 @@ class Editor(EditorDrawMixin):
             self.set_status("Replace all cancelled.", timeout=2)
             return
 
-        pattern, error = self._search_pattern()
-        if error:
-            self.set_status(f"Regex Error: {error}", timeout=4)
-            return
         # 行ごとに、元の行のマッチオブジェクトから置換結果を構築する。
         # スパン位置のずれや後方参照の取り違えが起きない。
         spans_by_line = {}
@@ -5268,29 +6111,48 @@ class Editor(EditorDrawMixin):
                              if k not in DEFAULT_CONFIG}
             previous_session_mode = session_restore_mode(
                 self.config.get("session_restore", True))
+            previous_check_updates = self.config.get("check_updates", True)
             self.config = sanitize_config(merged, DEFAULT_CONFIG)
             for k, v in plugin_values.items():
                 self.config.setdefault(k, v)
             self._apply_config_side_effects(
                 previous_session_mode=previous_session_mode)
+            if self.config.get("check_updates", True) \
+                    != previous_check_updates:
+                self._apply_config_side_effects("check_updates")
             self.init_colors()
             manager = getattr(self, "settings_manager", None)
             if manager is not None:
                 manager.config = self.config
                 manager.refresh_list()
+            # キーバインディング設定も新しい config を編集させる
+            # (古い dict を編集すると保存に反映されない)
+            kb_manager = getattr(
+                self, "keybinding_settings_manager", None)
+            if kb_manager is not None:
+                kb_manager.config = self.config
+                kb_manager.refresh_list()
 
             # ユーザーの設定ファイルに保存 (デフォルトとの差分のみ)
             setting_dir = get_config_dir()
             setting_file = os.path.join(setting_dir, "setting.json")
-            os.makedirs(setting_dir, exist_ok=True)
             user_config = {}
             for key, value in self.config.items():
                 if key in DEFAULT_CONFIG and DEFAULT_CONFIG[key] != value:
                     user_config[key] = value
                 elif key not in DEFAULT_CONFIG:
                     user_config[key] = value
-            with open(setting_file, 'w', encoding='utf-8') as f:
-                json.dump(user_config, f, indent=4, ensure_ascii=False)
+            try:
+                os.makedirs(setting_dir, exist_ok=True)
+                with open(setting_file, 'w', encoding='utf-8') as f:
+                    json.dump(user_config, f, indent=4,
+                              ensure_ascii=False)
+            except OSError as e:
+                # 適用自体は済んでいる。保存失敗を黙らず知らせる。
+                self.set_status(
+                    f"Applied asset '{asset_name}' but could not "
+                    f"save setting.json: {e}", timeout=6)
+                return
 
             self.set_status(f"Applied asset '{asset_name}' and saved to setting.json", timeout=5)
         except Exception as e:
@@ -5384,6 +6246,10 @@ class Editor(EditorDrawMixin):
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
             return
+        if not text:
+            sel = self.get_selection_range()
+            if not sel or sel[0] == sel[1]:
+                return  # 空挿入は無変更 (modified にしない)
         self._invalidate_transient_state(keep_mark=True)
         self.save_history()
         self._delete_selection_for_input()
@@ -5484,13 +6350,26 @@ class Editor(EditorDrawMixin):
             try:
                 ch = self._get_ch()
             except KeyboardInterrupt:
-                break
+                continue
 
             if ch == getattr(curses, "KEY_RESIZE", -999) or ch == -1:
                 # リサイズでスタート画面を抜けたり、復元待ちの
                 # セッションを消したりしない
                 continue
             if self._modal_escape_consumed(ch):
+                continue
+            if ch in (CTRL_C, KEY_ESC, KEY_TAB,
+                      curses.KEY_UP, curses.KEY_DOWN,
+                      curses.KEY_LEFT, curses.KEY_RIGHT,
+                      curses.KEY_HOME, curses.KEY_END,
+                      curses.KEY_PPAGE, curses.KEY_NPAGE,
+                      getattr(curses, "KEY_BTAB", -999),
+                      getattr(curses, "KEY_DC", -998),
+                      curses.KEY_BACKSPACE, KEY_BACKSPACE,
+                      KEY_BACKSPACE2) or \
+                    curses.KEY_F1 <= ch <= curses.KEY_F12:
+                # Ctrl+C/矢印等は「復元しない」決定ではない。
+                # スタート画面に留まり、復元待ちも解除しない。
                 continue
             if ch == CTRL_S:
                 choice = self.run_settings_menu()
@@ -5718,16 +6597,38 @@ class Editor(EditorDrawMixin):
         if y == end[0]: return x < end[1]
         return start[0] < y < end[0]
 
+    def _chrome_heights(self):
+        """(タブバー, ヘッダー, ブレッドクラム) の行数。
+
+        高さ4-6行の小さい端末では編集/ステータス/検索UIが
+        重ならないよう、優先度の低い行から落とす。
+        """
+        height = getattr(self, "height", 24)
+        search = bool(getattr(self, "tabs", None)
+                      and getattr(self, "search_mode", False))
+        if height <= 2:
+            return 0, 0, 0
+        if height == 3:
+            return (0, 0, 0) if search else (1, 0, 0)
+        if height <= 5:
+            return 1, 0, 0
+        if height <= 8:
+            return 1, 1, 0
+        breadcrumb = 1 if self.config.get("show_breadcrumb", True) else 0
+        return 1, 1, breadcrumb
+
     def _bottom_reserved(self):
         # ステータス行 + メニュー/検索UI の行数。小さい端末では
         # フッターが編集領域を食い潰さないよう上限を設ける。
+        height = getattr(self, "height", 24)
         if getattr(self, 'tabs', None) and self.search_mode:
+            if height <= 4:
+                return 2  # 検索UIのみ (ステータス行は落とす)
             reserved = self.status_height + 2
         else:
             reserved = self.status_height + self.menu_height
-        height = getattr(self, "height", 24)
-        # タブバー+ヘッダー+ブレッドクラム+編集1行は最低限残す
-        return max(1, min(reserved, max(1, height - 4)))
+        chrome = sum(self._chrome_heights())
+        return max(1, min(reserved, max(1, height - chrome - 1)))
 
     def _explorer_effective_width(self):
         """エクスプローラーの実効幅。編集/エクスプローラー/ミニマップの
@@ -5748,8 +6649,7 @@ class Editor(EditorDrawMixin):
         return max(0, min(self.terminal_height, total_h - 5))
 
     def get_edit_rect(self):
-        breadcrumb_h = 1 if self.config.get("show_breadcrumb", True) else 0
-        y = self.tab_bar_height + self.header_height + breadcrumb_h
+        y = sum(self._chrome_heights())
         x = 0
         h = self.height - y - self._bottom_reserved()
         h -= self._terminal_effective_height(h)
@@ -5760,13 +6660,12 @@ class Editor(EditorDrawMixin):
     def get_explorer_rect(self):
         if not self.show_explorer:
             return 0, 0, 0, 0
-        breadcrumb_h = 1 if self.config.get("show_breadcrumb", True) else 0
-        y = self.tab_bar_height + self.header_height + breadcrumb_h
+        y = sum(self._chrome_heights())
         w = self._explorer_effective_width()
         x = max(0, self.width - w - self._minimap_width())
         h = self.height - y - self._bottom_reserved()
         h -= self._terminal_effective_height(h)
-        return y, x, max(1, h), max(1, w)
+        return y, x, max(1, h), w
 
     def get_terminal_rect(self):
         if not self.show_terminal:
@@ -6018,6 +6917,7 @@ class Editor(EditorDrawMixin):
         else:
             merged = (self.buffer.lines[start[0]][:start[1]]
                       + self.buffer.lines[end[0]][end[1]:])
+            self._merge_line_endings(start[0], end[0])
             del self.buffer.lines[start[0] + 1:end[0] + 1]
             self.buffer.lines[start[0]] = merged
         self.mark_pos = None
@@ -6029,6 +6929,9 @@ class Editor(EditorDrawMixin):
         """通常文字入力。選択範囲があれば置換する。"""
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
+            return
+        if getattr(self, "_snippet_selection", False) \
+                and self._snippet_replace_selection(char_input):
             return
         sel = self.get_selection_range()
         if sel and sel[0] != sel[1]:
@@ -6078,6 +6981,9 @@ class Editor(EditorDrawMixin):
         """Enter 入力。選択置換と自動インデント (二重化防止)。"""
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
+            return
+        if getattr(self, "_snippet_selection", False) \
+                and self._snippet_replace_selection("\n"):
             return
         self._invalidate_transient_state(keep_mark=True)
         self.save_history()
@@ -6176,6 +7082,7 @@ class Editor(EditorDrawMixin):
         else:
             line_start = self.buffer.lines[start[0]][:start[1]]
             line_end = self.buffer.lines[end[0]][end[1]:]
+            self._merge_line_endings(start[0], end[0])
             del self.buffer.lines[start[0]+1:end[0]+1]
             self.buffer.lines[start[0]] = line_start + line_end
         self.move_cursor(start[0], start[1])
@@ -6190,10 +7097,18 @@ class Editor(EditorDrawMixin):
         # システムクリップボードとの同期を試みる
         self._sync_from_system_clipboard()
 
-        if not self.clipboard:
-            self.set_status("Clipboard empty.", timeout=3)
-            return
+        if not self.clipboard or self.clipboard == [""]:
+            sel = self.get_selection_range()
+            if not sel or sel[0] == sel[1]:
+                # 空貼り付けは無変更 (modified にしない)
+                self.set_status("Clipboard empty.", timeout=3)
+                return
 
+        if getattr(self, "_snippet_selection", False) and \
+                self._snippet_replace_selection(
+                    "\n".join(self.clipboard)):
+            self.set_status("Pasted from system clipboard.", timeout=2)
+            return
         self._invalidate_transient_state(keep_mark=True)
         self.save_history()
         self._delete_selection_for_input()
@@ -6222,6 +7137,9 @@ class Editor(EditorDrawMixin):
         if not text: return
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
+            return
+        if getattr(self, "_snippet_selection", False) \
+                and self._snippet_replace_selection(text):
             return
         self._invalidate_transient_state(keep_mark=True)
         self.save_history()
@@ -6373,16 +7291,22 @@ class Editor(EditorDrawMixin):
             state = load_update_state(state_path)
             # last_checked は進めず last_failed を記録する
             # (翌日まで再確認できない状態にしない)
-            save_update_state(state_path, state.get("last_checked"),
-                              state.get("latest_version"),
-                              last_failed=time.time())
+            if not save_update_state(state_path, state.get("last_checked"),
+                                     state.get("latest_version"),
+                                     last_failed=time.time()):
+                self._queue_notice(
+                    "Could not save update check state "
+                    f"({state_path}).")
             cached = state.get("latest_version")
             if update_available(VERSION, cached):
                 self._pending_update_version = cached
             else:
                 self._queue_notice(update_check_failed_message())
             return
-        save_update_state(state_path, time.time(), latest)
+        if not save_update_state(state_path, time.time(), latest):
+            self._queue_notice(
+                "Could not save update check state "
+                f"({state_path}).")
         if update_available(VERSION, latest):
             self._pending_update_version = latest
 
@@ -6390,6 +7314,10 @@ class Editor(EditorDrawMixin):
         """確認結果が届いていれば、ステータスバーに一度だけ通知する。"""
         version = self._pending_update_version
         if not version:
+            return
+        if not self.config.get("check_updates", True):
+            # 確認中に無効化されたら通知しない
+            self._pending_update_version = None
             return
         # 他の重要なステータス表示中は上書きせず、次の機会に回す
         if self._status_busy():
@@ -6478,19 +7406,22 @@ class Editor(EditorDrawMixin):
             self.set_status(
                 f"Cannot save: {filename} is a directory.", timeout=4)
             return False
+        # 自分自身かどうかは別表記 (./file、symlink、/tmp の実体等)
+        # でも判定できるよう realpath 基準で見る
+        is_self = bool(self.filename) and \
+            canonical_path(filename) == canonical_path(self.filename)
         # 無名バッファの保存先・saveas先が既存ファイルなら上書き確認する
-        # (自分のファイルへの通常保存は確認しない)
+        # (自分のファイルへの保存は確認しない)
         if (prompted or target_filename is not None) \
-                and os.path.exists(filename) \
-                and os.path.abspath(filename) != os.path.abspath(
-                    self.filename or ""):
+                and os.path.exists(filename) and not is_self:
             if not self._prompt_for_confirmation(
                     f"Overwrite {filename}? (y/n)"):
                 self.set_status("Save cancelled.", timeout=2)
                 return False
 
-        if (target_filename is None and filename == self.filename
-                and self.file_mtime and os.path.exists(filename)):
+        # 自分自身への保存なら、:saveas ./file のような別表記でも
+        # 外部変更チェックを行う
+        if (is_self and self.file_mtime and os.path.exists(filename)):
             try:
                 if os.path.getmtime(filename) != self.file_mtime:
                     if not self._prompt_for_confirmation(
@@ -6502,15 +7433,19 @@ class Editor(EditorDrawMixin):
         # シンボリックリンクはリンク先へ書き、リンク自体を残す
         write_path = os.path.realpath(filename) if os.path.islink(filename) else filename
         orig_mode = None
+        hard_linked = False
         if os.path.exists(write_path):
             try:
-                orig_mode = stat.S_IMODE(os.stat(write_path).st_mode)
+                orig_stat = os.stat(write_path)
+                orig_mode = stat.S_IMODE(orig_stat.st_mode)
+                hard_linked = orig_stat.st_nlink > 1
             except OSError:
                 orig_mode = None
             if orig_mode is not None and not (orig_mode & 0o222):
                 self.set_status(f"File is read-only: {filename}", timeout=4)
                 return False
 
+        backup_warning = None
         try:
             backup_count = self.config.get("backup_count", 5)
             if make_backup and os.path.exists(write_path) and isinstance(backup_count, int) and backup_count > 0:
@@ -6521,19 +7456,18 @@ class Editor(EditorDrawMixin):
                         backup_subdir = "backup"
                     backup_dir = os.path.join(setting_dir, backup_subdir)
                     os.makedirs(backup_dir, exist_ok=True)
-                    safe_filename = filename.replace(os.path.sep, '_').replace(':', '_')
                     timestamp = datetime.datetime.now().strftime('%Y%m%d%H%M%S%f')
                     # /a/b_c と /a_b/c のような衝突を避ける
                     existing_names = set(os.listdir(backup_dir))
                     bak_name = os.path.join(
                         backup_dir,
-                        unique_backup_name(filename, timestamp,
+                        unique_backup_name(write_path, timestamp,
                                            existing_names))
                     shutil.copy2(write_path, bak_name)
                     # 新形式 (ハッシュ付き) だけを数える。旧形式や
                     # 別ファイルの同名バックアップを消さない。
-                    stem = os.path.basename(bak_name).rsplit(
-                        ".", 2)[0]  # safe.hash
+                    # stem は経路表記に依らない実パス基準。
+                    stem = backup_stem(write_path)
                     existing_backups = sorted(
                         os.path.join(backup_dir, name)
                         for name in os.listdir(backup_dir)
@@ -6544,29 +7478,43 @@ class Editor(EditorDrawMixin):
                             try: os.remove(old_backup)
                             except OSError: pass
                 except (IOError, OSError) as e:
-                    self.set_status(f"Backup warning: {e}", timeout=4)
+                    # 直後の Saved 表示に上書きされないよう保持し、
+                    # 最終ステータスに含める
+                    backup_warning = f"Backup warning: {e}"
 
             content = join_content(
                 self.buffer.lines, self.current_tab.newline,
                 self.current_tab.final_newline,
                 getattr(self.current_tab, "line_endings", None))
-            directory = os.path.dirname(os.path.abspath(write_path))
-            fd, tmp_name = tempfile.mkstemp(
-                dir=directory, prefix=".caffee-", suffix=".tmp")
-            try:
-                with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
+            if hard_linked:
+                # ハードリンクは同じ inode へ直接書いて維持する
+                # (tmp + replace だとリンクが切れて他方が旧内容のまま)。
+                # 原子性は失われるが、リンク維持を優先する。
+                with open(write_path, 'w', encoding='utf-8',
+                          newline='') as f:
                     f.write(content)
                     f.flush()
                     try: os.fsync(f.fileno())
                     except OSError: pass
-                if orig_mode is not None:
-                    try: os.chmod(tmp_name, orig_mode)
+            else:
+                directory = os.path.dirname(os.path.abspath(write_path))
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=directory, prefix=".caffee-", suffix=".tmp")
+                try:
+                    with os.fdopen(fd, 'w', encoding='utf-8',
+                                   newline='') as f:
+                        f.write(content)
+                        f.flush()
+                        try: os.fsync(f.fileno())
+                        except OSError: pass
+                    if orig_mode is not None:
+                        try: os.chmod(tmp_name, orig_mode)
+                        except OSError: pass
+                    os.replace(tmp_name, write_path)
+                except BaseException:
+                    try: os.remove(tmp_name)
                     except OSError: pass
-                os.replace(tmp_name, write_path)
-            except BaseException:
-                try: os.remove(tmp_name)
-                except OSError: pass
-                raise
+                    raise
 
             self.filename = filename
             try:
@@ -6576,9 +7524,12 @@ class Editor(EditorDrawMixin):
             self.current_syntax_rules = self.detect_syntax(filename)
             self.modified = False
             self.current_tab.saved_lines = list(self.buffer.lines)
-            add_recent_file(self._recent_path, filename)
+            self._record_recent_files([filename])
             self._update_tab_git_status(self.current_tab)
-            self.set_status(f"Saved {len(self.buffer)} lines to {filename}.", timeout=3)
+            saved_msg = f"Saved {len(self.buffer)} lines to {filename}."
+            if backup_warning:
+                saved_msg += f" ({backup_warning})"
+            self.set_status(saved_msg, timeout=5 if backup_warning else 3)
 
             if filename:
                 csv_tab_name = f"csv://{os.path.basename(filename)}"
@@ -6720,6 +7671,18 @@ class Editor(EditorDrawMixin):
             if m:
                 arg = m.group(2)
                 head = buffer[:len(buffer) - len(arg)] if arg else buffer
+            elif arg.startswith("-") and "/" not in arg and \
+                    not rest.lstrip().startswith("-- "):
+                # フラグ自体の補完 (:openall - で -r/--recursive 候補)
+                word, candidates, index, state = complete_word(
+                    arg, ["-r", "--recursive"], state, reverse=reverse)
+                if len(candidates) == 1:
+                    return head + word + " ", "", None
+                hint = format_completion_hint(
+                    candidates, index,
+                    max_width=max(10, self.width
+                                  - get_string_display_width(buffer) - 6))
+                return head + word, hint, state
         if cmd in self._COMPLETION_FILE_COMMANDS:
             if arg.startswith(("'", '"')):
                 return buffer, "", None
@@ -6825,25 +7788,34 @@ class Editor(EditorDrawMixin):
         if not self._reject_extra_args(args, "moveright"):
             self._move_current_tab(self.active_tab_idx + 1)
 
-    def _command_open(self, filename=None, *args):
-        """'open'コマンド: 新しいファイルを開く。成功したら True。"""
+    def _command_open(self, filename=None, *args, _bulk=False):
+        """'open'コマンド: 新しいファイルを開く。成功したら True。
+
+        _bulk=True (:openall 用) では最近ファイル・git状態・
+        ステータス表示を個別に更新しない (呼び出し側が一括後に
+        1回だけ更新する)。
+        """
         if args or not filename:
             self.set_status("Usage: open <filename>", timeout=3)
             return False
         filename = os.path.expanduser(filename)
 
-        abs_path = os.path.abspath(filename)
+        # symlink / 別表記でも同一ファイルなら既存タブへ切り替える
+        canon = canonical_path(filename)
         for i, tab in enumerate(self.tabs):
-            if tab.filename and os.path.abspath(tab.filename) == abs_path:
+            if tab.filename and "://" not in tab.filename \
+                    and canonical_path(tab.filename) == canon:
                 self._session_restore_pending = False
                 self._activate_tab(i)
-                self.set_status(f"Switched to already open file: {filename}", timeout=3)
+                if not _bulk:
+                    self.set_status(f"Switched to already open file: {filename}", timeout=3)
                 return True
 
         new_lines, err, nl, final_nl, endings = \
             self.load_file_detailed(filename)
         if err:
-            self.set_status(err, timeout=4)
+            if not _bulk:
+                self.set_status(err, timeout=4)
             return False
         mtime = None
         try: mtime = os.path.getmtime(filename)
@@ -6853,7 +7825,8 @@ class Editor(EditorDrawMixin):
         new_tab.newline = nl
         new_tab.final_newline = final_nl
         new_tab.line_endings = endings
-        self._update_tab_git_status(new_tab)
+        if not _bulk:
+            self._update_tab_git_status(new_tab)
         current = self.current_tab
         if (not current.filename and not current.modified
                 and not getattr(current, "pinned", False)
@@ -6864,41 +7837,119 @@ class Editor(EditorDrawMixin):
             self.tabs.append(new_tab)
             self._activate_tab(len(self.tabs) - 1)
         self._session_restore_pending = False
-        add_recent_file(self._recent_path, filename)
-        self.set_status(f"Opened {filename}", timeout=3)
+        if not _bulk:
+            self._record_recent_files([filename])
+            self.set_status(f"Opened {filename}", timeout=3)
         return True
 
-    def _open_all_in_directory(self, directory, recursive=False):
-        """directory 内のファイルを全部タブで開く。1件以上開いたら True。"""
+    def _open_all_in_directory(self, directory, recursive=False,
+                               only_files=None):
+        """directory 内のファイルを全部タブで開く。1件以上開いたら True。
+
+        収集は名前とサイズだけ (内容は読まない)。件数・合計サイズの
+        絶対上限を超えたら拒否し、確認は内容を読む前に行う。
+        only_files を渡すとそのファイルだけを対象にする
+        (ファイラーの絞り込み表示から開く場合)。
+        """
+        if os.path.islink(directory):
+            self.set_status(
+                f"Refusing to open all in a symlinked directory: "
+                f"{directory}", timeout=4)
+            return False
         if not os.path.isdir(directory):
             self.set_status(f"Not a directory: {directory}", timeout=3)
             return False
-        files, skipped = collect_openall_files(directory, recursive)
+        if is_openall_excluded_root(directory):
+            self.set_status(
+                f"Refusing to open all in excluded directory: "
+                f"{directory}", timeout=4)
+            return False
+        if only_files is not None:
+            candidates = []
+            skipped = 0
+            total_size = 0
+            for path in only_files:
+                name = os.path.basename(path)
+                if name.startswith(".") or os.path.islink(path) \
+                        or not os.path.isfile(path):
+                    skipped += 1
+                    continue
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    skipped += 1
+                    continue
+                if len(candidates) >= OPENALL_MAX_FILES or \
+                        total_size + size > OPENALL_MAX_TOTAL_SIZE:
+                    self.set_status(
+                        "Too many files to open at once "
+                        f"(limit {OPENALL_MAX_FILES} files / "
+                        f"{OPENALL_MAX_TOTAL_SIZE // (1024 * 1024)}MB).",
+                        timeout=4)
+                    return False
+                candidates.append((path, size))
+                total_size += size
+            candidates.sort()
+        else:
+            candidates, skipped, limit_error = \
+                collect_openall_candidates(directory, recursive)
+            if limit_error:
+                self.set_status(limit_error, timeout=4)
+                return False
         already = {
-            os.path.abspath(tab.filename)
-            for tab in self.tabs if tab.filename
+            canonical_path(tab.filename)
+            for tab in self.tabs if tab.filename and "://" not in tab.filename
         }
-        to_open = [p for p in files if os.path.abspath(p) not in already]
-        skipped += len(files) - len(to_open)
+        seen = set()
+        to_open = []
+        for path, _size in candidates:
+            canon = canonical_path(path)
+            if canon in already or canon in seen:
+                skipped += 1
+                continue
+            seen.add(canon)
+            to_open.append(path)
         if not to_open:
             self.set_status(
                 f"No files to open in {directory} ({skipped} skipped)",
                 timeout=3)
             return False
+        # 確認は内容 (バイナリ判定・読込) の前に行う
         if len(to_open) > OPENALL_CONFIRM_THRESHOLD:
             if not self._prompt_for_confirmation(
                     f"Open {len(to_open)} files as tabs? (y/n)"):
                 self.set_status("Openall cancelled.", timeout=2)
                 return False
-        opened = 0
+        opened_paths = []
         for path in to_open:
-            if self._command_open(path):
-                opened += 1
+            if not openall_file_ok(path):
+                skipped += 1
+                continue
+            if self._command_open(path, _bulk=True):
+                opened_paths.append(path)
             else:
                 skipped += 1
+        if opened_paths:
+            # 最近ファイルと git 状態は一括後に1回だけ更新する
+            self._record_recent_files(opened_paths)
+            opened_tabs = []
+            by_canon = {}
+            for i, tab in enumerate(self.tabs):
+                if tab.filename and "://" not in tab.filename:
+                    by_canon.setdefault(canonical_path(tab.filename), i)
+            for path in opened_paths:
+                idx = by_canon.get(canonical_path(path))
+                if idx is not None:
+                    opened_tabs.append(self.tabs[idx])
+            self._update_tabs_git_status(opened_tabs)
+            # アクティブタブは先頭ファイルにする
+            first_idx = by_canon.get(canonical_path(opened_paths[0]))
+            if first_idx is not None:
+                self._activate_tab(first_idx)
         self.set_status(
-            f"Opened {opened} files ({skipped} skipped)", timeout=4)
-        return opened > 0
+            f"Opened {len(opened_paths)} files ({skipped} skipped)",
+            timeout=4)
+        return bool(opened_paths)
 
     def _command_openall(self, rest=""):
         """'openall'コマンド: ディレクトリ内のファイルを全部タブで開く。"""
@@ -7058,7 +8109,7 @@ class Editor(EditorDrawMixin):
         デフォルトはリテラル・大文字小文字を区別しない。
         -r 正規表現、-s 大文字小文字を区別、-w 単語単位。
         ripgrep があれば候補列挙に使い、なければ Python 走査。
-        どちらの経路でも対象・判定は同じ (caffee_features 参照)。
+        どちらの経路でも対象・判定は同じ (caffee_search 参照)。
         現在のタブの検索状態 (クエリ・結果・トグル) は変更しない。
         """
         options, error = parse_grep_command(rest or "")
@@ -7488,7 +8539,9 @@ class Editor(EditorDrawMixin):
                 tab.pinned = True
                 tab.modified = list(lines) != [""]
                 tab.saved_lines = [""]
-                tab.desired_x = tab.cursor_x
+                tab.desired_x = display_width_between(
+                    lines[tab.cursor_y], 0, tab.cursor_x,
+                    self._tab_width_value())
                 tab.history_obj.limit = self.config.get("history_limit", 50)
                 restored.append((orig_idx, tab))
                 continue
@@ -7520,11 +8573,34 @@ class Editor(EditorDrawMixin):
             self._session_restore_pending = False
             return False
 
+        # セッション自体に同一のピン留め無名タブが重複していたら
+        # 先のものだけ残す (過去の増殖分もここで解消する)
+        deduped = []
+        dropped_to_kept = {}
+        for orig_idx, tab in restored:
+            kept_orig = None
+            if tab.filename is None:
+                for other_orig, other in deduped:
+                    if other.filename is None \
+                            and list(other.buffer.lines) == \
+                            list(tab.buffer.lines) \
+                            and other.cursor_y == tab.cursor_y \
+                            and other.cursor_x == tab.cursor_x:
+                        kept_orig = other_orig
+                        break
+            if kept_orig is not None:
+                dropped_to_kept[orig_idx] = kept_orig
+                continue
+            deduped.append((orig_idx, tab))
+        restored = deduped
+
         # active だったタブが読込失敗で落ちていたら最も近いものを選ぶ
         session_active = session.get("active_idx", 0)
         if not isinstance(session_active, int) \
                 or isinstance(session_active, bool):
             session_active = 0
+        session_active = dropped_to_kept.get(session_active,
+                                             session_active)
         active_orig = None
         for orig_idx, _tab in restored:
             if orig_idx >= session_active:
@@ -7551,16 +8627,30 @@ class Editor(EditorDrawMixin):
             by_path = {}
             for i, tab in enumerate(existing):
                 if tab.filename and "://" not in tab.filename:
-                    by_path.setdefault(os.path.abspath(tab.filename), i)
+                    by_path.setdefault(canonical_path(tab.filename), i)
             merged = list(existing)
             active_idx = self.active_tab_idx
             for orig_idx, tab in restored:
                 if tab.filename is None:
-                    merged.append(tab)
+                    # ピン留め無名タブは本文+カーソルが同一なら
+                    # 重複させない (:restore 繰り返しで増殖しない)
+                    duplicate_idx = None
+                    for i, other in enumerate(merged):
+                        if other.filename is None \
+                                and getattr(other, "pinned", False) \
+                                and list(other.buffer.lines) == \
+                                list(tab.buffer.lines) \
+                                and other.cursor_y == tab.cursor_y \
+                                and other.cursor_x == tab.cursor_x:
+                            duplicate_idx = i
+                            break
+                    if duplicate_idx is None:
+                        merged.append(tab)
+                        duplicate_idx = len(merged) - 1
                     if orig_idx == active_orig:
-                        active_idx = len(merged) - 1
+                        active_idx = duplicate_idx
                     continue
-                path = os.path.abspath(tab.filename)
+                path = canonical_path(tab.filename)
                 if path in by_path:
                     idx = by_path[path]
                 else:
@@ -7636,8 +8726,18 @@ class Editor(EditorDrawMixin):
                         (k, tuple(v) if isinstance(v, list) else v)
                         for k, v in entry.items())) for entry in tabs))
         if snapshot != getattr(self, "_last_session_snapshot", None):
-            save_session(session_path, tabs, self.active_tab_idx)
-            self._last_session_snapshot = snapshot
+            if save_session(session_path, tabs, self.active_tab_idx):
+                self._last_session_snapshot = snapshot
+                self._session_save_failed = False
+            else:
+                # 失敗したらスナップショットを進めない: 次回の
+                # 定期保存で同じ内容を再試行する。通知は連続失敗で
+                # 一度だけ (2秒ごとに積まない)。
+                if not getattr(self, "_session_save_failed", False):
+                    self._queue_notice(
+                        "Could not save session "
+                        f"({session_path}); will retry.")
+                self._session_save_failed = True
         self._last_session_save = time.time()
 
     def _maybe_autosave(self):
@@ -7829,6 +8929,8 @@ class Editor(EditorDrawMixin):
             "[1~": "home", "[7~": "home", "[4~": "end", "[8~": "end",
             "[2~": "insert", "[3~": "delete",
             "[5~": "page_up", "[6~": "page_down",
+            "[5;2~": "shift_page_up", "[6;2~": "shift_page_down",
+            "[5;5~": "ctrl_page_up", "[6;5~": "ctrl_page_down",
             "[Z": "shift_tab",
             "[1;2A": "shift_up", "[1;2B": "shift_down",
             "[1;2C": "shift_right", "[1;2D": "shift_left",
@@ -7842,6 +8944,9 @@ class Editor(EditorDrawMixin):
             "[1;6C": "ctrl_shift_right", "[1;6D": "ctrl_shift_left",
             "[3;5~": "ctrl_delete", "[3;3~": "alt_delete",
             "[1;5H": "ctrl_home", "[1;5F": "ctrl_end",
+            "[1;2H": "shift_home", "[1;2F": "shift_end",
+            "[1;6H": "ctrl_shift_home", "[1;6F": "ctrl_shift_end",
+            "[1;3H": "alt_home", "[1;3F": "alt_end",
         }.get(seq)
 
     @staticmethod
@@ -7877,6 +8982,13 @@ class Editor(EditorDrawMixin):
             'kLFT5': 'ctrl_left', 'kRIT5': 'ctrl_right',
             'kLFT6': 'ctrl_shift_left', 'kRIT6': 'ctrl_shift_right',
             'kDC3': 'alt_delete', 'kDC5': 'ctrl_delete',
+            'kHOM2': 'shift_home', 'kEND2': 'shift_end',
+            'kHOM5': 'ctrl_home', 'kEND5': 'ctrl_end',
+            'kHOM6': 'ctrl_shift_home', 'kEND6': 'ctrl_shift_end',
+            'kHOM3': 'alt_home', 'kEND3': 'alt_end',
+            'kUP6': 'ctrl_shift_up', 'kDN6': 'ctrl_shift_down',
+            'kPRV2': 'shift_page_up', 'kNXT2': 'shift_page_down',
+            'kPRV5': 'ctrl_page_up', 'kNXT5': 'ctrl_page_down',
             'KEY_SR': 'shift_up', 'KEY_SUP': 'shift_up',
             'KEY_SF': 'shift_down', 'KEY_SDOWN': 'shift_down',
             'KEY_SLEFT': 'shift_left', 'KEY_SRIGHT': 'shift_right',
@@ -7895,67 +9007,114 @@ class Editor(EditorDrawMixin):
         return Editor._special_key_action(key_code) == "shift_up"
 
     # --- 単語移動 / 選択 / Delete (本文) ---
+    def _word_move_target(self, direction):
+        """単語移動の到達位置。移動・Shift選択で共通化し行境界を揃える。
+
+        右: 次の単語先頭 (行末を跨いだら次行のインデント直後、
+        空行ではその行頭で止まる)。
+        左: 前の単語先頭 (インデント内からは前行の単語へ跨ぐ)。
+        """
+        y, x = self.cursor_y, self.cursor_x
+        lines = self.buffer.lines
+        if direction < 0:
+            if x > 0:
+                nx = word_left_index(lines[y], x)
+                if nx > 0 or lines[y][:x].strip():
+                    return y, nx
+            if y == 0:
+                return 0, 0
+            prev = lines[y - 1]
+            if not prev.strip():
+                return y - 1, 0
+            return y - 1, word_left_index(prev, len(prev))
+        line = lines[y]
+        if x < len(line):
+            nx = word_right_index(line, x)
+            if nx < len(line):
+                return y, nx
+        if y + 1 >= len(lines):
+            return y, len(line)
+        nxt = lines[y + 1]
+        if not nxt.strip():
+            return y + 1, 0
+        return y + 1, len(nxt) - len(nxt.lstrip())
+
     def _move_word(self, direction):
         """Ctrl+←/→, Alt+b/f: 単語単位でカーソルを移動する (行跨ぎ可)。"""
         self._invalidate_transient_state()
-        line = self.buffer.lines[self.cursor_y]
-        if direction < 0:
-            if self.cursor_x > 0:
-                new_x = word_left_index(line, self.cursor_x)
-                self.move_cursor(self.cursor_y, new_x,
-                                 update_desired_x=True)
-            elif self.cursor_y > 0:
-                prev = self.buffer.lines[self.cursor_y - 1]
-                self.move_cursor(self.cursor_y - 1,
-                                 word_left_index(prev, len(prev)),
-                                 update_desired_x=True)
-        else:
-            if self.cursor_x < len(line):
-                new_x = word_right_index(line, self.cursor_x)
-                if new_x >= len(line) and self.cursor_y + 1 < len(self.buffer):
-                    nxt = self.buffer.lines[self.cursor_y + 1]
-                    self.move_cursor(
-                        self.cursor_y + 1,
-                        len(nxt) - len(nxt.lstrip()) if nxt.strip() else 0,
-                        update_desired_x=True)
-                else:
-                    self.move_cursor(self.cursor_y, new_x,
-                                     update_desired_x=True)
-            elif self.cursor_y + 1 < len(self.buffer):
-                nxt = self.buffer.lines[self.cursor_y + 1]
-                self.move_cursor(
-                    self.cursor_y + 1,
-                    len(nxt) - len(nxt.lstrip()) if nxt.strip() else 0,
-                    update_desired_x=True)
+        y, x = self._word_move_target(direction)
+        self.move_cursor(y, x, update_desired_x=True)
+
+    def _delete_selection_plain(self):
+        """選択範囲をコピーせずに削除する。削除したら True。
+
+        Delete/Backspace はカットではないので、システム
+        クリップボードを上書きしない。スニペット選択中は
+        ミラーへ同期してセッションを保つ。空選択はマークだけ
+        解除して False (呼び出し側が通常削除へ落とす)。
+        """
+        sel = self.get_selection_range()
+        if not sel:
+            return False
+        if sel[0] == sel[1]:
+            self.mark_pos = None
+            return False
+        if getattr(self, "_snippet_selection", False) \
+                and self._snippet_replace_selection(""):
+            return True
+        self._clear_snippet_session(keep_mark=True)
+        self.save_history()
+        self._delete_selection_for_input()
+        self.modified = True
+        self._update_suggestions()
+        return True
 
     def _delete_word(self, direction):
         """Alt+Backspace / Alt+d: 単語単位で削除する。"""
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
             return
-        if self.mark_pos:
-            self.perform_cut()
+        if self._delete_selection_plain():
             return
         line = self.buffer.lines[self.cursor_y]
         if direction < 0:
             if self.cursor_x == 0:
-                return
-            start = word_left_index(line, self.cursor_x)
-            self._clear_snippet_session()
-            self.save_history()
-            self.buffer.lines[self.cursor_y] = \
-                line[:start] + line[self.cursor_x:]
-            self.move_cursor(self.cursor_y, start, update_desired_x=True)
+                if self.cursor_y == 0:
+                    return
+                # 行頭では前行と結合する (Backspace と同じ)
+                self._clear_snippet_session()
+                self.save_history()
+                prev_len = len(self.buffer.lines[self.cursor_y - 1])
+                self.buffer.lines[self.cursor_y - 1] += line
+                del self.buffer.lines[self.cursor_y]
+                self.move_cursor(self.cursor_y - 1, prev_len,
+                                 update_desired_x=True)
+            else:
+                start = word_left_index(line, self.cursor_x)
+                self._clear_snippet_session()
+                self.save_history()
+                self.buffer.lines[self.cursor_y] = \
+                    line[:start] + line[self.cursor_x:]
+                self.move_cursor(self.cursor_y, start,
+                                 update_desired_x=True)
         else:
             if self.cursor_x >= len(line):
-                return
-            end = word_right_index(line, self.cursor_x)
-            if end == self.cursor_x:
-                end = self.cursor_x + 1
-            self._clear_snippet_session()
-            self.save_history()
-            self.buffer.lines[self.cursor_y] = \
-                line[:self.cursor_x] + line[end:]
+                if self.cursor_y + 1 >= len(self.buffer):
+                    return
+                # 行末では次行と結合する (Delete と同じ)
+                self._clear_snippet_session()
+                self.save_history()
+                self.buffer.lines[self.cursor_y] = \
+                    line + self.buffer.lines[self.cursor_y + 1]
+                del self.buffer.lines[self.cursor_y + 1]
+            else:
+                end = word_right_index(line, self.cursor_x)
+                if end == self.cursor_x:
+                    end = self.cursor_x + 1
+                self._clear_snippet_session()
+                self.save_history()
+                self.buffer.lines[self.cursor_y] = \
+                    line[:self.cursor_x] + line[end:]
         self.modified = True
         self._update_suggestions()
 
@@ -7964,8 +9123,7 @@ class Editor(EditorDrawMixin):
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
             return
-        if self.mark_pos:
-            self.perform_cut()
+        if self._delete_selection_plain():
             return
         line = self.buffer.lines[self.cursor_y]
         if self.cursor_x < len(line):
@@ -7979,6 +9137,7 @@ class Editor(EditorDrawMixin):
             self.save_history()
             self.buffer.lines[self.cursor_y] = \
                 line + self.buffer.lines[self.cursor_y + 1]
+            self._merge_line_endings(self.cursor_y, self.cursor_y + 1)
             del self.buffer.lines[self.cursor_y + 1]
             self.modified = True
         self._update_suggestions()
@@ -8004,32 +9163,39 @@ class Editor(EditorDrawMixin):
             elif self.cursor_y + 1 < len(self.buffer):
                 self.move_cursor(self.cursor_y + 1, 0,
                                  update_desired_x=True)
+        elif action in ("shift_page_up", "ctrl_shift_up"):
+            self.move_cursor(
+                self.cursor_y - self.get_edit_height(),
+                self.desired_x, x_is_display_column=True)
+        elif action in ("shift_page_down", "ctrl_shift_down"):
+            self.move_cursor(
+                self.cursor_y + self.get_edit_height(),
+                self.desired_x, x_is_display_column=True)
         elif action == "shift_up":
-            self.move_cursor(self.cursor_y - 1, self.desired_x)
+            self.move_cursor(self.cursor_y - 1, self.desired_x,
+                             x_is_display_column=True)
         elif action == "shift_down":
-            self.move_cursor(self.cursor_y + 1, self.desired_x)
+            self.move_cursor(self.cursor_y + 1, self.desired_x,
+                             x_is_display_column=True)
+        elif action == "shift_doc_home":
+            self.move_cursor(0, 0, update_desired_x=True)
+        elif action == "shift_doc_end":
+            last = len(self.buffer) - 1
+            self.move_cursor(last, len(self.buffer.lines[last]),
+                             update_desired_x=True)
+        elif action == "shift_home":
+            self.move_cursor(self.cursor_y, 0, update_desired_x=True)
+        elif action == "shift_end":
+            self.move_cursor(
+                self.cursor_y,
+                len(self.buffer.lines[self.cursor_y]),
+                update_desired_x=True)
         elif action in ("ctrl_shift_left", "alt_shift_left"):
-            line = self.buffer.lines[self.cursor_y]
-            if self.cursor_x > 0:
-                self.move_cursor(
-                    self.cursor_y,
-                    word_left_index(line, self.cursor_x),
-                    update_desired_x=True)
-            elif self.cursor_y > 0:
-                prev = self.buffer.lines[self.cursor_y - 1]
-                self.move_cursor(self.cursor_y - 1,
-                                 word_left_index(prev, len(prev)),
-                                 update_desired_x=True)
+            y, x = self._word_move_target(-1)
+            self.move_cursor(y, x, update_desired_x=True)
         elif action in ("ctrl_shift_right", "alt_shift_right"):
-            line = self.buffer.lines[self.cursor_y]
-            if self.cursor_x < len(line):
-                self.move_cursor(
-                    self.cursor_y,
-                    word_right_index(line, self.cursor_x),
-                    update_desired_x=True)
-            elif self.cursor_y + 1 < len(self.buffer):
-                self.move_cursor(self.cursor_y + 1, 0,
-                                 update_desired_x=True)
+            y, x = self._word_move_target(1)
+            self.move_cursor(y, x, update_desired_x=True)
 
     def _handle_editor_key_action(self, action):
         """本文向けの特殊キー操作を実行したら True。"""
@@ -8038,10 +9204,16 @@ class Editor(EditorDrawMixin):
         elif action in ("ctrl_right", "alt_right"):
             self._move_word(1)
         elif action in ("shift_left", "shift_right", "shift_up",
-                        "shift_down", "ctrl_shift_left",
+                        "shift_down", "shift_home", "shift_end",
+                        "ctrl_shift_home", "ctrl_shift_end",
+                        "ctrl_shift_left",
                         "ctrl_shift_right", "alt_shift_left",
-                        "alt_shift_right"):
-            self._shift_arrow_select(action)
+                        "alt_shift_right", "shift_page_up",
+                        "shift_page_down", "ctrl_shift_up",
+                        "ctrl_shift_down"):
+            self._shift_arrow_select(
+                {"ctrl_shift_home": "shift_doc_home",
+                 "ctrl_shift_end": "shift_doc_end"}.get(action, action))
         elif action == "delete":
             self._delete_char_forward()
         elif action in ("ctrl_delete", "alt_delete"):
@@ -8064,10 +9236,12 @@ class Editor(EditorDrawMixin):
                              update_desired_x=True)
         elif action == "up":
             self._invalidate_transient_state()
-            self.move_cursor(self.cursor_y - 1, self.desired_x)
+            self.move_cursor(self.cursor_y - 1, self.desired_x,
+                             x_is_display_column=True)
         elif action == "down":
             self._invalidate_transient_state()
-            self.move_cursor(self.cursor_y + 1, self.desired_x)
+            self.move_cursor(self.cursor_y + 1, self.desired_x,
+                             x_is_display_column=True)
         elif action == "home":
             self._invalidate_transient_state()
             self.move_cursor(self.cursor_y, 0, update_desired_x=True)
@@ -8077,14 +9251,14 @@ class Editor(EditorDrawMixin):
                 self.cursor_y,
                 len(self.buffer.lines[self.cursor_y]),
                 update_desired_x=True)
-        elif action == "page_up":
+        elif action in ("page_up", "ctrl_up", "ctrl_page_up"):
             self._invalidate_transient_state()
             self.move_cursor(self.cursor_y - self.get_edit_height(),
-                             self.cursor_x, update_desired_x=True)
-        elif action == "page_down":
+                             self.desired_x, x_is_display_column=True)
+        elif action in ("page_down", "ctrl_down", "ctrl_page_down"):
             self._invalidate_transient_state()
             self.move_cursor(self.cursor_y + self.get_edit_height(),
-                             self.cursor_x, update_desired_x=True)
+                             self.desired_x, x_is_display_column=True)
         elif action == "ctrl_home":
             self._invalidate_transient_state()
             self.move_cursor(0, 0, update_desired_x=True)
@@ -8096,6 +9270,103 @@ class Editor(EditorDrawMixin):
         else:
             return False
         return True
+
+    def _terminal_write(self, data):
+        """ターミナルへ送る。入力したらスクロールバック表示を戻す。"""
+        terminal = getattr(self, "terminal", None)
+        if terminal is None:
+            return False
+        scroll = getattr(terminal, "scroll_to_bottom", None)
+        if scroll is not None:
+            scroll()
+        return terminal.write_input(data)
+
+    def _process_terminal_input(self, key_code, char_input):
+        """ターミナルペインのキー入力。PgUp/PgDn はスクロールバック。"""
+        terminal = getattr(self, "terminal", None)
+        if terminal is None:
+            return
+        if key_code == KEY_ESC:
+            self.active_pane = 'editor'
+            return
+        if not terminal.is_alive():
+            terminal.restart()
+            return
+        action = self._special_key_action(key_code) \
+            if isinstance(key_code, int) and key_code >= 0 else None
+        if action in ("page_up", "shift_page_up", "ctrl_page_up") \
+                or key_code == curses.KEY_PPAGE:
+            scroll = getattr(terminal, "scroll_page", None)
+            if scroll is not None:
+                scroll(1)
+            return
+        if action in ("page_down", "shift_page_down", "ctrl_page_down") \
+                or key_code == curses.KEY_NPAGE:
+            scroll = getattr(terminal, "scroll_page", None)
+            if scroll is not None:
+                scroll(-1)
+            return
+        if action:
+            seq = {
+                "left": "\x1b[D", "right": "\x1b[C",
+                "up": "\x1b[A", "down": "\x1b[B",
+                "home": "\x1b[H", "end": "\x1b[F",
+                "delete": "\x1b[3~",
+                "shift_left": "\x1b[1;2D", "shift_right": "\x1b[1;2C",
+                "shift_up": "\x1b[1;2A", "shift_down": "\x1b[1;2B",
+                "shift_home": "\x1b[1;2H", "shift_end": "\x1b[1;2F",
+                "alt_left": "\x1b[1;3D", "alt_right": "\x1b[1;3C",
+                "alt_up": "\x1b[1;3A", "alt_down": "\x1b[1;3B",
+                "alt_shift_left": "\x1b[1;4D",
+                "alt_shift_right": "\x1b[1;4C",
+                "alt_shift_up": "\x1b[1;4A",
+                "alt_shift_down": "\x1b[1;4B",
+                "ctrl_left": "\x1b[1;5D", "ctrl_right": "\x1b[1;5C",
+                "ctrl_up": "\x1b[1;5A", "ctrl_down": "\x1b[1;5B",
+                "ctrl_home": "\x1b[1;5H", "ctrl_end": "\x1b[1;5F",
+                "ctrl_shift_left": "\x1b[1;6D",
+                "ctrl_shift_right": "\x1b[1;6C",
+                "ctrl_shift_up": "\x1b[1;6A",
+                "ctrl_shift_down": "\x1b[1;6B",
+                "ctrl_shift_home": "\x1b[1;6H",
+                "ctrl_shift_end": "\x1b[1;6F",
+                "alt_home": "\x1b[1;3H", "alt_end": "\x1b[1;3F",
+                "ctrl_delete": "\x1b[3;5~", "alt_delete": "\x1b[3;3~",
+            }.get(action)
+            if seq:
+                self._terminal_write(seq)
+            return
+        if char_input:
+            self._terminal_write(char_input)
+        elif key_code in (KEY_ENTER, KEY_RETURN):
+            self._terminal_write("\r")
+        elif key_code in (curses.KEY_BACKSPACE, KEY_BACKSPACE,
+                          KEY_BACKSPACE2):
+            self._terminal_write("\x7f")
+        elif key_code == KEY_TAB:
+            self._terminal_write("\t")
+        elif isinstance(key_code, int) and 0 <= key_code <= 31:
+            # Ctrl+\\ (28) / Ctrl+] (29) / Ctrl+^ (30) / Ctrl+_ (31)
+            # も含め制御キーをシェルへ転送する
+            # (Ctrl+N はグローバル切替として先に処理済み)
+            self._terminal_write(chr(key_code))
+        elif key_code == curses.KEY_UP:
+            self._terminal_write("\x1b[A")
+        elif key_code == curses.KEY_DOWN:
+            self._terminal_write("\x1b[B")
+        elif key_code == curses.KEY_RIGHT:
+            self._terminal_write("\x1b[C")
+        elif key_code == curses.KEY_LEFT:
+            self._terminal_write("\x1b[D")
+        elif key_code == curses.KEY_HOME:
+            self._terminal_write("\x1b[H")
+        elif key_code == curses.KEY_END:
+            self._terminal_write("\x1b[F")
+        elif key_code == curses.KEY_DC:
+            self._terminal_write("\x1b[3~")
+        elif curses.KEY_F1 <= key_code <= curses.KEY_F12:
+            self._terminal_write(
+                terminal_fkey_sequence(key_code - curses.KEY_F1 + 1))
 
     def _dispatch_alt_key(self, char):
         """Alt+文字を現在のフォーカス先へ振り分ける (本文へ入れない)。"""
@@ -8121,7 +9392,7 @@ class Editor(EditorDrawMixin):
                 manager.edit_buffer = buffer[:cursor] + buffer[end:]
             return True
         if self.active_pane == 'terminal':
-            self.terminal.write_input(
+            self._terminal_write(
                 "\x1b\x7f" if char == "backspace" else "\x1b" + char)
             return True
         if self.active_pane != 'editor':
@@ -8143,6 +9414,25 @@ class Editor(EditorDrawMixin):
     def _dispatch_csi_sequence(self, seq):
         """CSIシーケンスを現在のフォーカス先へ振り分ける。常に消費する。"""
         action = self._csi_action(seq)
+        if self.active_pane == 'terminal' and not (
+                getattr(self, "search_mode", False)):
+            if action == "shift_up":
+                self.active_pane = 'editor'
+                return True
+            if action in ("page_up", "shift_page_up", "ctrl_page_up",
+                          "page_down", "shift_page_down",
+                          "ctrl_page_down"):
+                self._process_terminal_input(
+                    curses.KEY_PPAGE if "up" in action
+                    else curses.KEY_NPAGE, None)
+                return True
+            # Ctrl+←/→等も含め、そのままシェルへ転送する
+            if getattr(self, "terminal", None) is not None \
+                    and not self.terminal.is_alive():
+                self.terminal.restart()
+                return True
+            self._terminal_write("\x1b" + seq)
+            return True
         if action is None:
             return True
         if getattr(self, "search_mode", False) \
@@ -8157,7 +9447,17 @@ class Editor(EditorDrawMixin):
                 and getattr(self.settings_manager, "edit_mode", False):
             code = {
                 "left": curses.KEY_LEFT, "right": curses.KEY_RIGHT,
+                "shift_left": curses.KEY_LEFT,
+                "shift_right": curses.KEY_RIGHT,
                 "home": curses.KEY_HOME, "end": curses.KEY_END,
+                "shift_home": curses.KEY_HOME,
+                "shift_end": curses.KEY_END,
+                "ctrl_home": curses.KEY_HOME,
+                "ctrl_end": curses.KEY_END,
+                "ctrl_shift_home": curses.KEY_HOME,
+                "ctrl_shift_end": curses.KEY_END,
+                "alt_home": curses.KEY_HOME,
+                "alt_end": curses.KEY_END,
                 "delete": getattr(curses, "KEY_DC", -999),
             }.get(action)
             if code is not None:
@@ -8262,14 +9562,17 @@ class Editor(EditorDrawMixin):
             body, indent=indent,
             tab_width=clamp_config_value("tab_width", tab_width),
             use_soft_tabs=bool(self.config.get("use_soft_tabs", True)))
-        self.save_history()
         prefix = line[:start_x]
         suffix = line[cursor_x:]
         new_lines = [prefix + expanded[0]] + expanded[1:]
         new_lines[-1] = new_lines[-1] + suffix
         base_y = self.cursor_y
-        self.buffer.lines[base_y:base_y + 1] = new_lines
-        self.modified = True
+        if new_lines != [line]:
+            self.save_history()
+            self.buffer.lines[base_y:base_y + 1] = new_lines
+            self.modified = True
+        # 空スニペット等で本文が変わらない場合は履歴も modified も
+        # 付けない (タブストップへの着地だけ行う)
         # タブストップを絶対位置に変換（1行目の列は prefix 分ずれる）
         absolute_groups = []
         for group in groups:
@@ -8329,6 +9632,8 @@ class Editor(EditorDrawMixin):
         if length != len(group.get("text", "")):
             group["text"] = self.buffer.lines[y][x:x + length]
         self._snippet_current = group
+        # タブストップ移動後に古い補完候補が残ると Enter を食う
+        self._clear_suggestions()
         self._snippet_land_y = y
         self._snippet_land_x = x
         self._snippet_land_line_len = len(self.buffer.lines[y])
@@ -8346,50 +9651,126 @@ class Editor(EditorDrawMixin):
         if not group or not group.get("positions"):
             return False
         y, x, length = group["positions"][0]
+        text = group.get("text", "")
         if not (0 <= y < len(self.buffer.lines)):
             return False
-        line = self.buffer.lines[y]
-        if not (0 <= x <= len(line)) or x + length > len(line):
+        parts = text.split("\n")
+        if y + len(parts) - 1 >= len(self.buffer.lines):
             return False
-        return line[x:x + length] == group.get("text", "")
+        if len(parts) == 1:
+            line = self.buffer.lines[y]
+            if not (0 <= x <= len(line)) or x + length > len(line):
+                return False
+            return line[x:x + length] == text
+        if not self.buffer.lines[y].endswith(parts[0]) \
+                or len(self.buffer.lines[y]) - len(parts[0]) != x:
+            return False
+        for i, part in enumerate(parts[1:-1], start=1):
+            if self.buffer.lines[y + i] != part:
+                return False
+        return self.buffer.lines[y + len(parts) - 1].startswith(parts[-1])
 
     def _snippet_apply_text(self, group, new_text):
         """グループの全出現 (ミラー含む) を new_text に置き換える。
 
         置換前に主出現の現在テキストを検証し、合わなければ何もせず
-        False を返す。位置ずれは残りのタブストップにも反映する。
+        False を返す。new_text に改行が含まれてもよく、位置ずれは
+        残りのタブストップにも反映する。
         """
         if not self._snippet_group_valid(group):
             return False
-        # 追跡中の全位置 (現在グループ + 未訪問グループ)
         tracked = []
         for g in [group] + list(self._snippet_tabstops):
             for pos in g["positions"]:
                 tracked.append(pos)
-        # 後ろの出現から置換すると前の出現の座標がずれない
         occurrences = sorted(group["positions"],
                              key=lambda p: (p[0], p[1]), reverse=True)
-        for y, x, length in occurrences:
+        old_parts = group.get("text", "").split("\n")
+        new_parts = new_text.split("\n")
+        for occ in occurrences:
+            y, x, length = occ
             if not (0 <= y < len(self.buffer.lines)):
                 continue
             line = self.buffer.lines[y]
             x = max(0, min(x, len(line)))
-            length = max(0, min(length, len(line) - x))
-            delta = len(new_text) - length
-            self.buffer.lines[y] = line[:x] + new_text + line[x + length:]
+            # 主出現以外は現在の行内容から旧テキスト長を取る
+            occ_old_len = length if len(old_parts) == 1 else None
+            if occ_old_len is None:
+                # 複数行の旧テキスト: 終端行・列を計算する
+                end_y = y + len(old_parts) - 1
+                end_x = len(old_parts[-1])
+            else:
+                end_y, end_x = y, x + occ_old_len
+            suffix = ""
+            if 0 <= end_y < len(self.buffer.lines):
+                suffix = self.buffer.lines[end_y][end_x:]
+            merged = [line[:x] + new_parts[0]] + new_parts[1:]
+            merged[-1] = merged[-1] + suffix
+            self.buffer.lines[y:end_y + 1] = merged
+            delta_lines = len(new_parts) - 1 - (end_y - y)
             for pos in tracked:
-                if pos[0] == y and pos[1] > x:
-                    pos[1] += delta
+                if pos is occ:
+                    continue
+                if pos[0] > end_y or (pos[0] == end_y
+                                      and pos[1] >= end_x
+                                      and not (pos[0] == y
+                                               and pos[1] == x)):
+                    if pos[0] == end_y:
+                        pos[1] = pos[1] - end_x + len(new_parts[-1]) \
+                            if len(new_parts) > 1 else \
+                            x + len(new_text) + (pos[1] - end_x)
+                        if len(new_parts) == 1 and end_y != y:
+                            pos[1] = x + len(new_text) + (pos[1] - end_x)
+                    pos[0] += delta_lines
                 elif pos[0] == y and pos[1] == x and pos[2] == 0 \
-                        and delta and pos not in group["positions"]:
+                        and pos not in group["positions"]:
                     # 同位置にある空の次タブストップは後ろへずらす
-                    pos[1] += delta
-        for pos in group["positions"]:
-            pos[2] = len(new_text)
+                    pos[0] = y + len(new_parts) - 1
+                    pos[1] = len(new_parts[-1]) if len(new_parts) > 1 \
+                        else x + len(new_text)
+            occ[0], occ[1] = y, x
+            occ[2] = len(new_parts[0])
         group["text"] = new_text
-        land_y = self._snippet_land_y
-        if land_y is not None and 0 <= land_y < len(self.buffer.lines):
+        land_y = group["positions"][0][0]
+        self._snippet_land_y = land_y
+        self._snippet_land_x = group["positions"][0][1]
+        if 0 <= land_y < len(self.buffer.lines):
             self._snippet_land_line_len = len(self.buffer.lines[land_y])
+        return True
+
+    def _snippet_replace_selection(self, new_text):
+        """スニペット選択中なら全出現を new_text に置換する。
+
+        Delete/貼り付け/Enter でも Backspace/文字入力と同じく
+        ミラー同期し、セッション (残りのタブストップ) を保つ。
+        選択状態でない・検証失敗なら False (検証失敗時は失効)。
+        """
+        group = self._snippet_current
+        if group is None or not self._snippet_selection:
+            return False
+        y, x, length = group["positions"][0] \
+            if group.get("positions") else (None, None, None)
+        if y is None or self.mark_pos != (y, x) \
+                or self.cursor_y != y \
+                or self.cursor_x != x + length \
+                or not self._snippet_group_valid(group):
+            self._clear_snippet_session()
+            return False
+        self.save_history()
+        if not self._snippet_apply_text(group, new_text):
+            self._clear_snippet_session()
+            return False
+        self.mark_pos = None
+        self._snippet_selection = False
+        parts = new_text.split("\n")
+        if len(parts) > 1:
+            self.move_cursor(y + len(parts) - 1, len(parts[-1]),
+                             update_desired_x=True)
+        else:
+            self.move_cursor(y, x + len(new_text),
+                             update_desired_x=True)
+        self.modified = True
+        self._update_suggestions()
         return True
 
     def _snippet_cursor_in_current(self):
@@ -8433,6 +9814,8 @@ class Editor(EditorDrawMixin):
             self.modified = True
             self._update_suggestions()
             return True
+        if "\n" in group.get("text", ""):
+            return False
         # 選択解除後の継続入力は、ミラーがある場合だけ同期する
         if len(group.get("positions", [])) > 1:
             current = self._snippet_cursor_in_current()
@@ -8480,6 +9863,8 @@ class Editor(EditorDrawMixin):
             self.modified = True
             self._update_suggestions()
             return True
+        if "\n" in group.get("text", ""):
+            return False
         if len(group.get("positions", [])) > 1:
             current = self._snippet_cursor_in_current()
             if current is None:
@@ -8621,6 +10006,7 @@ class Editor(EditorDrawMixin):
         self._update_and_save_user_config(
             {"show_minimap": bool(self.config["show_minimap"])})
         self.set_status(f"Minimap {'on' if self.config['show_minimap'] else 'off'}.", timeout=2)
+        self._ensure_cursor_visible()
 
     # --- Git blame ---
     def _command_blame(self, *args):
@@ -8676,7 +10062,7 @@ class Editor(EditorDrawMixin):
             blame_lines.append(
                 "(note: buffer has unsaved changes; "
                 "blame shows the saved file)")
-        blame_tab_name = f"blame://{os.path.abspath(self.filename)}"
+        blame_tab_name = f"blame://{os.path.realpath(self.filename)}"
         for i, tab in enumerate(self.tabs):
             if tab.filename == blame_tab_name:
                 # 再実行: 古いカーソル/スクロール/選択を持ち越さず、
@@ -8874,6 +10260,11 @@ class Editor(EditorDrawMixin):
         if getattr(self, "tabs", None) and self.search_mode:
             return None
         pane = getattr(self, "active_pane", "editor")
+        if pane == 'editor' and getattr(self, "vim_mode", False) \
+                and getattr(self, "vim_state", "insert") != 'insert' \
+                and key_code in (CTRL_V, CTRL_T):
+            # Vim normal では貼り付け/テンプレート挿入で本文を変えない
+            return None
         if key_code == CTRL_F and pane in (
                 'editor', 'explorer', 'full_screen_explorer'):
             return 'explorer'
@@ -8934,13 +10325,19 @@ class Editor(EditorDrawMixin):
                 except OSError:
                     pass
 
-            if self.show_terminal and self.terminal:
-                if self.terminal.read_output():
+            if self.terminal is not None and getattr(
+                    self.terminal, "master_fd", None) is not None:
+                # 隠している間も読み続ける (pty バッファが詰まって
+                # 大量出力するコマンドが止まるのを防ぐ)
+                if self.terminal.read_output() and self.show_terminal:
                     needs_redraw = True
 
             if needs_redraw:
                 self.stdscr.erase()
                 self.draw_ui()
+                # レイアウト変更後もカーソルがミニマップ/
+                # ファイラー上に残らないよう再クランプ
+                self._ensure_cursor_visible()
                 self.draw_content()
                 if self.active_pane in ('plugin_manager',
                                         'settings_manager',
@@ -8956,7 +10353,7 @@ class Editor(EditorDrawMixin):
             
             if self.active_pane == 'editor':
                 linenum_width = max(4, len(str(len(self.buffer)))) + 1
-                edit_y, edit_x, _, _ = self.get_edit_rect()
+                edit_y, edit_x, _, edit_w = self.get_edit_rect()
                 screen_y = self.cursor_y - self.scroll_offset + edit_y
                 
                 # カーソル表示位置の計算（横スクロール考慮）
@@ -8975,7 +10372,11 @@ class Editor(EditorDrawMixin):
                 
                 edit_height = self.get_edit_height()
                 if edit_y <= screen_y < edit_y + edit_height:
-                    try: self.stdscr.move(screen_y, min(screen_x, self.width - 1))
+                    try: self.stdscr.move(
+                        screen_y,
+                        max(edit_x, min(screen_x,
+                                        edit_x + edit_w - 1,
+                                        self.width - 1)))
                     except curses.error: pass
                 curses.curs_set(1)
             elif self.active_pane == 'explorer':
@@ -8997,8 +10398,10 @@ class Editor(EditorDrawMixin):
                 curses.curs_set(0)
 
             try:
-                if self.show_terminal:
-                    self.stdscr.timeout(50) 
+                if self.show_terminal or (
+                        self.terminal is not None and getattr(
+                            self.terminal, "master_fd", None) is not None):
+                    self.stdscr.timeout(50)
                 else:
                     self.stdscr.timeout(100)
                     
@@ -9068,7 +10471,17 @@ class Editor(EditorDrawMixin):
                         and self.settings_manager.edit_mode:
                     code = {
                         "left": curses.KEY_LEFT, "right": curses.KEY_RIGHT,
+                        "shift_left": curses.KEY_LEFT,
+                        "shift_right": curses.KEY_RIGHT,
                         "home": curses.KEY_HOME, "end": curses.KEY_END,
+                        "shift_home": curses.KEY_HOME,
+                        "shift_end": curses.KEY_END,
+                        "ctrl_home": curses.KEY_HOME,
+                        "ctrl_end": curses.KEY_END,
+                        "ctrl_shift_home": curses.KEY_HOME,
+                        "ctrl_shift_end": curses.KEY_END,
+                        "alt_home": curses.KEY_HOME,
+                        "alt_end": curses.KEY_END,
                         "delete": getattr(curses, "KEY_DC", -999),
                     }.get(special_action)
                     if code is not None:
@@ -9095,6 +10508,9 @@ class Editor(EditorDrawMixin):
                         pass
                     else:
                         self._handle_editor_key_action(special_action)
+                    continue
+                if self.active_pane == 'terminal':
+                    self._process_terminal_input(key_code, None)
                     continue
                 if self.active_pane in ('plugin_manager',
                                         'settings_manager',
@@ -9166,7 +10582,11 @@ class Editor(EditorDrawMixin):
             # --- Handle Settings Manager Input ---
             if self.active_pane == 'settings_manager':
                 if self.settings_manager.edit_mode:
-                    if key_code in (KEY_ENTER, KEY_RETURN, KEY_ESC, KEY_BACKSPACE, KEY_BACKSPACE2, curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_HOME, curses.KEY_END, CTRL_A, CTRL_E, getattr(curses, "KEY_DC", -999)) or (char_input and ord(char_input) >= 32):
+                    if key_code == CTRL_V:
+                        clip = self._get_system_clipboard()
+                        if clip:
+                            self.settings_manager.insert_edit_text(clip)
+                    elif key_code in (KEY_ENTER, KEY_RETURN, KEY_ESC, KEY_BACKSPACE, KEY_BACKSPACE2, curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_HOME, curses.KEY_END, CTRL_A, CTRL_E, CTRL_U, CTRL_K, CTRL_W, getattr(curses, "KEY_DC", -999)) or (char_input and ord(char_input) >= 32):
                        previous_session_mode = session_restore_mode(
                            self.config.get("session_restore", True))
                        res = self.settings_manager.handle_edit_input(key_code if key_code != -1 else ord(char_input))
@@ -9223,48 +10643,7 @@ class Editor(EditorDrawMixin):
                 continue
 
             if self.active_pane == 'terminal':
-                if key_code == KEY_ESC:
-                    self.active_pane = 'editor'
-                    continue
-                if self.terminal and not self.terminal.is_alive():
-                    self.terminal.restart()
-                    continue
-                if char_input:
-                    self.terminal.write_input(char_input)
-                elif key_code in (KEY_ENTER, KEY_RETURN):
-                    self.terminal.write_input("\r")
-                elif key_code in (curses.KEY_BACKSPACE, KEY_BACKSPACE,
-                                  KEY_BACKSPACE2):
-                    self.terminal.write_input("\x7f")
-                elif key_code == KEY_TAB:
-                    self.terminal.write_input("\t")
-                elif 1 <= key_code <= 26:
-                    # Ctrl+D/A/K/U/Z 等の制御キーをシェルへ転送
-                    # (Ctrl+N はグローバル切替として先に処理済み)
-                    self.terminal.write_input(chr(key_code))
-                elif key_code == 0:
-                    self.terminal.write_input("\x00")
-                elif key_code == curses.KEY_UP:
-                    self.terminal.write_input("\x1b[A")
-                elif key_code == curses.KEY_DOWN:
-                    self.terminal.write_input("\x1b[B")
-                elif key_code == curses.KEY_RIGHT:
-                    self.terminal.write_input("\x1b[C")
-                elif key_code == curses.KEY_LEFT:
-                    self.terminal.write_input("\x1b[D")
-                elif key_code == curses.KEY_HOME:
-                    self.terminal.write_input("\x1b[H")
-                elif key_code == curses.KEY_END:
-                    self.terminal.write_input("\x1b[F")
-                elif key_code == curses.KEY_DC:
-                    self.terminal.write_input("\x1b[3~")
-                elif key_code == curses.KEY_PPAGE:
-                    self.terminal.write_input("\x1b[5~")
-                elif key_code == curses.KEY_NPAGE:
-                    self.terminal.write_input("\x1b[6~")
-                elif curses.KEY_F1 <= key_code <= curses.KEY_F12:
-                    self.terminal.write_input(
-                        "\x1b[" + str(key_code - curses.KEY_F1 + 11) + "~")
+                self._process_terminal_input(key_code, char_input)
                 continue
 
             if self.vim_mode and self.vim_state == 'insert' and key_code == KEY_ESC:
@@ -9372,7 +10751,7 @@ class Editor(EditorDrawMixin):
                     continue
                 _sel = self.get_selection_range()
                 if _sel and _sel[0] != _sel[1]:
-                    self.perform_cut()
+                    self._delete_selection_plain()
                 elif (self.config.get("auto_close_brackets", True)
                         and 0 < self.cursor_x < len(self.buffer.lines[self.cursor_y])
                         and AUTO_CLOSE_PAIRS.get(self.buffer.lines[self.cursor_y][self.cursor_x - 1])
@@ -9395,6 +10774,8 @@ class Editor(EditorDrawMixin):
                     self.save_history()
                     prev_len = len(self.buffer.lines[self.cursor_y - 1])
                     self.buffer.lines[self.cursor_y - 1] += self.buffer.lines[self.cursor_y]
+                    self._merge_line_endings(self.cursor_y - 1,
+                                             self.cursor_y)
                     del self.buffer.lines[self.cursor_y]
                     self.move_cursor(self.cursor_y - 1, prev_len, update_desired_x=True)
                     self.modified = True

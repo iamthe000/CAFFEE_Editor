@@ -32,13 +32,13 @@ Homepage = "https://github.com/iamthe000/CAFFEE_Editor"
 [project.scripts]
 # コマンドラインエントリーポイントの定義
 # ユーザーが 'caffee' コマンドを実行したときに、
-# caffee パッケージ内の main.py ファイルの main() 関数が実行される
+# caffee.py の start_app() 関数が実行される
 caffee = "caffee:start_app"
 
 [tool.hatch.version]
 path = "caffee_constants.py"
 
 [tool.hatch.build.targets.wheel]
-include = ["/caffee.py", "/caffee_text.py", "/caffee_constants.py", "/caffee_draw.py", "/caffee_features.py"]
+include = ["/caffee.py", "/caffee_text.py", "/caffee_constants.py", "/caffee_draw.py", "/caffee_search.py", "/caffee_snippets.py", "/caffee_command.py", "/caffee_files.py", "/caffee_state.py", "/caffee_comments.py", "/caffee_tetris.py"]
 
 

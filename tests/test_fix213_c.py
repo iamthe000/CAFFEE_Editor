@@ -16,21 +16,27 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import caffee
-from caffee_features import (
+from caffee_draw import (
+    format_recent_label,
+    start_screen_layout,
+)
+from caffee_files import (
+    explorer_name_matches,
+    sort_explorer_items,
+)
+from caffee_search import (
     add_search_history,
     add_search_history_entry,
     compile_search_pattern,
-    explorer_name_matches,
-    expand_snippet,
-    format_recent_label,
     grep_search,
     load_search_history,
     load_search_history_entries,
     parse_grep_command,
+)
+from caffee_snippets import expand_snippet
+from caffee_state import (
     parse_pip_upgrade_result,
     should_check_update,
-    sort_explorer_items,
-    start_screen_layout,
 )
 
 

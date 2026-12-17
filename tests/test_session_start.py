@@ -2,7 +2,7 @@ import os
 import tempfile
 import unittest
 
-from caffee_features import (
+from caffee_state import (
     load_session,
     sanitize_config,
     save_session,

@@ -7,6 +7,8 @@ pip install nuitka
 sudo apt install patchelf
 cd CAFFEE_Editor
 python -m nuitka --standalone caffee.py
+# Build from the full source tree: caffee.py imports the caffee_*.py
+# modules, and Nuitka picks those up from the same directory.
 cd caffee.dist
 export LANG="C.UTF-8"
 ./caffee.bin
@@ -37,13 +39,12 @@ export LC_ALL="C.UTF-8"
 
 If the above does not solve the issue, or if you need a more portable binary, embed the locale configuration for `curses` directly into `caffee.py` before recompiling.
 
-Add the following two lines inside the definition of `main(stdscr):`, then compile again with Nuitka:
+Add the following two lines at the top of `main(stdscr, start_time)`, then compile again with Nuitka:
 
 ```python
-def main(stdscr):
+def main(stdscr, start_time):
     import locale  # added
     locale.setlocale(locale.LC_ALL, '')  # added
-    os.environ.setdefault('ESCDELAY', '25') 
     curses.raw()
     # ...
 ```

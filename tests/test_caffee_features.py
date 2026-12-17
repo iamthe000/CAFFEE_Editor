@@ -1,4 +1,4 @@
-"""caffee_features のテスト。"""
+"""旧 caffee_features から移した各モジュールのテスト。"""
 import os
 import sys
 import tempfile
@@ -6,20 +6,26 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from caffee_features import (
-    add_recent_file,
-    bracket_at_cursor,
+from caffee_draw import (
     count_characters,
     count_selection_characters,
-    duplicate_line,
-    find_matching_bracket,
+)
+from caffee_files import (
     fuzzy_filter,
     fuzzy_score,
     list_files_for_fuzzy,
+)
+from caffee_state import (
+    add_recent_file,
     load_recent_files,
     load_session,
-    move_line,
     save_session,
+)
+from caffee import (
+    bracket_at_cursor,
+    duplicate_line,
+    find_matching_bracket,
+    move_line,
 )
 
 

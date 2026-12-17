@@ -7,17 +7,23 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from caffee_features import (
-    UndoHistory,
+from caffee_files import (
     fuzzy_score,
     is_safe_child_name,
-    join_content,
+)
+from caffee_state import (
     load_session,
     sanitize_config,
     save_session,
+)
+from caffee_text import (
+    join_content,
     split_content,
 )
 from caffee_text import char_display_width, display_width_between
+from caffee import (
+    UndoHistory,
+)
 
 
 class TestUndoHistory(unittest.TestCase):
