@@ -12,15 +12,20 @@ from caffee_constants import DEFAULT_KEYBINDINGS, EDITOR_NAME, VERSION
 from caffee_features import (
     count_characters,
     count_selection_characters,
+    layout_tab_bar,
     minimap_rows,
     minimap_visible_range,
+    shorten_home_path,
+    syntax_display_name,
 )
 from caffee_text import (
     char_display_width,
     get_char_width,
     get_string_display_width,
+    slice_to_width,
     truncate_to_width,
     visible_tail,
+    visible_window,
 )
 
 
@@ -264,11 +269,11 @@ class EditorDrawMixin:
         search_label = f"Search {toggles} {count_label}: "
         replace_label = "Replace: "
 
-        def _draw_field(y, label, text, focused):
+        def _draw_field(y, label, text, focused, cursor=None):
             """ラベル+入力欄を描く。全角幅と長文の横スクロール対応。
 
-            カーソルは入力末尾にあり、収まらない場合は末尾側を
-            見せるよう横スクロールする (先頭に … を付ける)。
+            カーソル位置 (省略時は末尾) が見えるよう横スクロールし、
+            フォーカス中はカーソル位置に "_" を描く。
             """
             attr = curses.color_pair(19)
             self.safe_addstr(y, 0, " " * self.width, attr)
@@ -276,34 +281,82 @@ class EditorDrawMixin:
             self.safe_addstr(y, 0, label, attr)
             # カーソル "_" の1セルを残して入力欄に使える幅
             available = max(0, self.width - label_w - 1)
-            visible = visible_tail(text, available)
+            if cursor is None:
+                cursor = len(text)
+            cursor = max(0, min(cursor, len(text)))
+            visible, cursor_offset = visible_window(
+                text, cursor, available)
             self.safe_addstr(y, label_w, visible, attr)
             if focused:
-                cursor_x = label_w + get_string_display_width(visible)
+                cursor_x = label_w + cursor_offset
                 self.safe_addstr(
                     y, min(cursor_x, max(0, self.width - 1)), "_",
                     attr | curses.A_BLINK)
             return label_w + get_string_display_width(visible)
 
+        tab = getattr(self, "current_tab", None)
         _draw_field(start_y, search_label, self.search_query,
-                    self.search_input_focused == "search")
+                    self.search_input_focused == "search",
+                    cursor=getattr(tab, "search_cursor", None))
         replace_end = _draw_field(
             start_y + 1, replace_label, self.replace_query,
-            self.search_input_focused == "replace")
+            self.search_input_focused == "replace",
+            cursor=getattr(tab, "replace_cursor", None))
 
-        # キー案内（右端、幅が足りる場合のみ）
-        hint = "Enter:next ^P:prev ^R:regex ^S:case ^W:word ^A:all"
-        if self.width > len(hint) + replace_end + 2:
-            self.safe_addstr(start_y + 1, self.width - len(hint), hint,
-                             curses.color_pair(19))
+        # キー案内（右端、幅が足りる場合のみ。狭ければ短縮版）
+        hints = [
+            "Tab:field Enter/^N:next ^P:prev Up/Dn:history "
+            "^R:regex ^S:case ^W:word ^A:replace-all Esc:close",
+            "Tab:field Enter:next ^P:prev ^R/S/W:toggle ^A:all Esc:close",
+            "Tab Enter ^P ^A Esc",
+        ]
+        for hint in hints:
+            if self.width > len(hint) + replace_end + 2:
+                self.safe_addstr(start_y + 1, self.width - len(hint), hint,
+                                 curses.color_pair(19))
+                break
+
+    def _current_status_message(self):
+        """期限切れを処理した現在のステータスメッセージを返す。"""
+        if not getattr(self, "status_message", ""):
+            return ""
+        expire = getattr(self, "status_expire_time", None)
+        if expire and datetime.datetime.now() > expire:
+            self.status_message = ""
+            self.status_expire_time = None
+            return ""
+        return self.status_message
+
+    def _draw_pane_status_line(self, y=None):
+        """ペインに依らず最下行にステータス/プロンプト/確認を描く。
+
+        全画面ファイラーやマネージャー画面では通常のステータス行が
+        描かれず、プロンプトや確認 (y/n) が見えないまま入力待ちに
+        なっていた。どのペインでもこの行だけは必ず描く。
+        """
+        if y is None:
+            y = self.height - 1
+        if y < 0 or self.width <= 0:
+            return
+        msg = self._current_status_message()
+        self.safe_addstr(y, 0, " " * self.width, curses.color_pair(2))
+        if msg:
+            self.safe_addstr(
+                y, 0, truncate_to_width(msg, self.width),
+                curses.color_pair(2))
 
     def draw_ui(self):
-        # Plugin Manager Mode doesn't use standard UI
-        if self.active_pane in ('plugin_manager', 'settings_manager'):
+        # 全画面ペインでもステータス行 (プロンプト・確認含む) は描く。
+        # マネージャー画面は draw_content 側が画面を消すため、
+        # メインループが描画後に draw_ui を重ねて呼ぶ。
+        if self.active_pane in ('plugin_manager', 'settings_manager',
+                                'keybinding_settings'):
+            self._draw_pane_status_line()
             return
-            
+
         if self.active_pane == 'full_screen_explorer':
-            # This pane now uses the explorer's own draw method which includes headers/footers
+            self.draw_tab_bar()
+            self._draw_pane_status_line()
             return
 
         # --- Tab Bar Drawing ---
@@ -329,7 +382,8 @@ class EditorDrawMixin:
                 key_str = binding_info["key"]
                 label = binding_info["label"]
                 item_str = f"{key_str} {label}  "
-                if len(current_line_text) + len(item_str) > self.width:
+                if get_string_display_width(current_line_text) \
+                        + get_string_display_width(item_str) > self.width:
                     menu_lines.append(current_line_text)
                     current_line_text = item_str
                 else:
@@ -337,38 +391,45 @@ class EditorDrawMixin:
             if current_line_text:
                 menu_lines.append(current_line_text)
 
+            # 小さい端末ではフッターが画面を埋めないよう行数を制限する
+            # (タブバー/ヘッダー/ブレッドクラム/編集/ステータスを残す)
+            max_menu = max(0, self.height - 5)
+            if len(menu_lines) > max_menu:
+                menu_lines = menu_lines[:max_menu]
             self.menu_height = len(menu_lines)
-            
+
             for i, line in enumerate(reversed(menu_lines)):
                 y = self.height - 1 - i
-                self.safe_addstr(y, 0, line.ljust(self.width), curses.color_pair(1))
+                if y < 0:
+                    break
+                text = slice_to_width(line, self.width)
+                pad = max(0, self.width - get_string_display_width(text))
+                self.safe_addstr(y, 0, text + " " * pad,
+                                 curses.color_pair(1))
 
         mod_char = " *" if self.modified else ""
-        syntax_name = "Text"
-        if self.current_syntax_rules:
-            ext_list = self.current_syntax_rules.get("extensions", [])
-            if ext_list: syntax_name = ext_list[0].upper().replace(".", "")
+        syntax_name = syntax_display_name(
+            self.filename, self.current_syntax_rules)
+        if hasattr(self, "_refresh_git_branch"):
+            self._refresh_git_branch()
 
         focus_map = {'editor': 'EDT', 'explorer': 'EXP', 'terminal': 'TRM', 'full_screen_explorer': 'F-EXP'}
         focus_str = f"[{focus_map.get(self.active_pane, '---')}]"
 
         branch_info = f" ({self.git_branch})" if self.git_branch else ""
         header = f" {EDITOR_NAME} v{VERSION}{branch_info} | {self.filename or 'New Buffer'} {mod_char} | {syntax_name} | {focus_str} {mark_status}"
-        header = header.ljust(self.width)
-        self.safe_addstr(1, 0, header, curses.color_pair(1) | curses.A_BOLD)
+        header = slice_to_width(header, self.width)
+        header += " " * max(
+            0, self.width - get_string_display_width(header))
+        if self.height > 1:
+            self.safe_addstr(1, 0, header,
+                             curses.color_pair(1) | curses.A_BOLD)
         self.header_height = 1
         self.status_height = 1
 
         status_y = self.height - self.menu_height - 1
         
-        now = datetime.datetime.now()
-        display_msg = ""
-        if self.status_message:
-            if not self.status_expire_time or now <= self.status_expire_time:
-                display_msg = self.status_message
-            else:
-                self.status_message = ""
-                self.status_expire_time = None
+        display_msg = self._current_status_message()
         
         pos_info = f" {self.cursor_y + 1}:{self.cursor_x + 1} "
         if self.config.get("show_char_count", True):
@@ -384,43 +445,61 @@ class EditorDrawMixin:
         if self.vim_mode:
             vim_status_str = f" -- {self.vim_state.upper()} -- "
 
-        max_msg_len = self.width - len(pos_info) - len(vim_status_str) - 1
-        if len(display_msg) > max_msg_len:
-            display_msg = display_msg[:max_msg_len]
-            
+        status_y = max(0, min(status_y, self.height - 1)) \
+            if self.height > 0 else 0
+        pos_info = slice_to_width(pos_info, max(0, self.width))
+        vim_status_str = slice_to_width(
+            vim_status_str,
+            max(0, self.width - get_string_display_width(pos_info)))
+        max_msg_w = max(0, self.width
+                        - get_string_display_width(pos_info)
+                        - get_string_display_width(vim_status_str) - 1)
+        display_msg = slice_to_width(display_msg, max_msg_w)
+
         self.safe_addstr(status_y, 0, " " * self.width, curses.color_pair(2))
         self.safe_addstr(status_y, 0, display_msg, curses.color_pair(2))
-        
-        # Draw vim status then position
-        right_status_x = self.width - len(pos_info)
-        self.safe_addstr(status_y, right_status_x, pos_info, curses.color_pair(1))
-        
+
+        right_status_x = self.width - get_string_display_width(pos_info)
+        if right_status_x >= 0:
+            self.safe_addstr(status_y, right_status_x, pos_info,
+                             curses.color_pair(1))
         if vim_status_str:
-            right_status_x -= len(vim_status_str)
-            self.safe_addstr(status_y, right_status_x, vim_status_str, curses.color_pair(1))
+            vim_x = right_status_x - get_string_display_width(vim_status_str)
+            if vim_x >= 0:
+                self.safe_addstr(status_y, vim_x, vim_status_str,
+                                 curses.color_pair(1))
 
         if self.search_mode:
             self.draw_search_ui()
 
     def draw_tab_bar(self):
-        """Draws the tab bar at the top of the screen"""
+        """Draws the tab bar at the top of the screen.
+
+        全角ファイル名は表示幅で配置し、アクティブタブが画面外に
+        ならないよう横スクロールする。
+        """
+        if self.height <= 0 or self.width <= 0:
+            return
         self.safe_addstr(0, 0, " " * self.width, curses.color_pair(10))
-        current_x = 0
+        labels = []
         for i, tab in enumerate(self.tabs):
             name = os.path.basename(tab.filename) if tab.filename else "untitled"
             mod = "*" if tab.modified else ""
-
             git_mod = ""
-            if tab.git_status == 'M': git_mod = "~"
-            elif tab.git_status == 'A': git_mod = "+"
-
+            if tab.git_status == 'M':
+                git_mod = "~"
+            elif tab.git_status == 'A':
+                git_mod = "+"
             pin = "[P]" if getattr(tab, "pinned", False) else ""
-            display = f" {i+1}:{pin}{name}{mod}{git_mod} "
-            
-            pair = curses.color_pair(14) if i == self.active_tab_idx else curses.color_pair(15)
-            self.safe_addstr(0, current_x, display, pair)
-            current_x += len(display)
-            if current_x >= self.width: break
+            labels.append(f" {i+1}:{pin}{name}{mod}{git_mod} ")
+        items, offset = layout_tab_bar(
+            labels, self.width, self.active_tab_idx,
+            getattr(self, "_tab_bar_offset", 0))
+        self._tab_bar_offset = offset
+        for i, x, text in items:
+            pair = curses.color_pair(14) if i == self.active_tab_idx \
+                else curses.color_pair(15)
+            self.safe_addstr(0, x, text, pair)
 
     def draw_breadcrumb(self):
         """Draws the breadcrumb bar below the header"""
@@ -430,11 +509,9 @@ class EditorDrawMixin:
         breadcrumb_y = self.tab_bar_height + self.header_height
 
         path_str = self.filename or "untitled"
-        
-        # パスを読みやすくする
-        home = os.path.expanduser("~")
-        if self.filename and self.filename.startswith(home):
-            path_str = os.path.join("~", os.path.relpath(self.filename, home))
+        if self.filename and "://" not in self.filename:
+            # /home/user2 を ~/2 にしないよう境界を見て短縮する
+            path_str = shorten_home_path(self.filename)
 
         path_parts = path_str.split(os.sep)
         breadcrumb_text = " › ".join(path_parts)
@@ -462,8 +539,11 @@ class EditorDrawMixin:
             return
         edit_y, edit_x, edit_h, edit_w = self.get_edit_rect()
         map_x = max(0, self.width - width)
-        _mm_key = (id(self.buffer), len(self.buffer.lines),
-                   sum(map(len, self.buffer.lines)), edit_h, width)
+        # 同じ長さの編集 (1文字置換等) でも古くならないよう
+        # 行リストの version をキーにする
+        _mm_key = (id(self.buffer.lines),
+                   getattr(self.buffer.lines, "version", 0),
+                   len(self.buffer.lines), edit_h, width)
         if getattr(self, "_minimap_cache_key", None) == _mm_key:
             rows = list(self._minimap_cache_rows)
         else:
@@ -478,4 +558,5 @@ class EditorDrawMixin:
             y = edit_y + i
             in_view = vis_start <= i <= vis_end
             attr = curses.color_pair(3) | (curses.A_REVERSE if in_view else curses.A_DIM)
-            self.safe_addstr(y, map_x, "|" + rows[i].ljust(width - 1), attr)
+            self.safe_addstr(y, map_x,
+                             slice_to_width("|" + rows[i].ljust(width - 1), width), attr)

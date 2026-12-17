@@ -5,6 +5,7 @@
 Editor 本体 (caffee.py) から呼ばれるほか、tests/ から直接テストできる。
 """
 import contextlib
+import fnmatch
 import datetime
 import json
 import os
@@ -19,6 +20,8 @@ import sys
 import threading
 import time
 import unicodedata
+
+from caffee_text import get_string_display_width, slice_to_width
 
 # --- 括弧 ---
 BRACKET_PAIRS = {"(": ")", "[": "]", "{": "}"}
@@ -395,8 +398,11 @@ def save_session(path, tabs, active_idx):
     """開いているタブ (ファイル名とカーソル位置) を保存する。
 
     tabs は {"filename", "cursor_y", "cursor_x", "scroll_offset"} の
-    dict のリスト。ファイル名のないタブは保存しない。ファイル名は
-    絶対パスで保存する (次回起動時のカレントディレクトリに依存しない)。
+    dict のリスト。ファイル名のないタブは原則保存しないが、
+    ピン留めされた無名タブだけは本文 ("lines") ごと保存して
+    次回起動時に復元できるようにする (ピン留めしたのに消える
+    事故防止)。ファイル名は絶対パスで保存する (次回起動時の
+    カレントディレクトリに依存しない)。
     同じファイルの重複タブは先のものを残す。active タブが保存対象外
     (無名・疑似ファイル・重複) の場合は最も近い残存タブを active にする。
     """
@@ -408,21 +414,32 @@ def save_session(path, tabs, active_idx):
         if not isinstance(t, dict):
             continue
         fn = t.get("filename")
-        if not isinstance(fn, str) or not fn or "://" in fn:
+        pinned_unnamed = (
+            (not isinstance(fn, str) or not fn)
+            and bool(t.get("pinned", False)))
+        if not pinned_unnamed and (
+                not isinstance(fn, str) or not fn or "://" in fn):
             continue
-        abs_fn = os.path.abspath(fn)
-        if abs_fn in seen:
-            if i == active_idx:
-                forced_active = seen[abs_fn]
-            continue
-        seen[abs_fn] = len(kept)
-        entry = dict(t)
-        entry["filename"] = abs_fn
-        for key in ("cursor_y", "cursor_x", "scroll_offset"):
-            v = entry.get(key, 0)
+        if pinned_unnamed:
+            entry = {"filename": None, "pinned": True}
+            lines = t.get("lines")
+            entry["lines"] = [str(line) for line in lines] \
+                if isinstance(lines, list) and lines else [""]
+        else:
+            abs_fn = os.path.abspath(fn)
+            if abs_fn in seen:
+                if i == active_idx:
+                    forced_active = seen[abs_fn]
+                continue
+            seen[abs_fn] = len(kept)
+            entry = dict(t)
+            entry.pop("lines", None)
+            entry["filename"] = abs_fn
+            entry["pinned"] = bool(entry.get("pinned", False))
+        for key in ("cursor_y", "cursor_x", "scroll_offset", "col_offset"):
+            v = t.get(key, 0)
             entry[key] = max(0, v) if isinstance(v, int) \
                 and not isinstance(v, bool) else 0
-        entry["pinned"] = bool(entry.get("pinned", False))
         kept.append(entry)
         kept_orig.append(i)
     data = {"tabs": kept,
@@ -437,7 +454,8 @@ def load_session(path):
     存在しないファイルのタブは除外する。active タブが除外された場合は
     最も近い残存タブ (直後、なければ最後) を active にする。相対パスで
     保存された旧セッションは現在のカレントディレクトリ基準で解決し、
-    絶対パスに直して返す。
+    絶対パスに直して返す。ピン留め無名タブ (filename=None, lines付き)
+    はそのまま残す。
     """
     data = _load_json(path, None)
     if not isinstance(data, dict):
@@ -454,23 +472,31 @@ def load_session(path):
         if not isinstance(t, dict):
             continue
         fn = t.get("filename")
-        if not isinstance(fn, str) or not fn or "://" in fn:
-            continue
-        if not os.path.isfile(fn):
-            continue
-        abs_fn = os.path.abspath(fn)
-        if abs_fn in seen:
-            if i == orig_active:
-                forced_active = seen[abs_fn]
-            continue
-        seen[abs_fn] = len(tabs)
+        pinned_unnamed = (
+            (fn is None or fn == "")
+            and bool(t.get("pinned", False))
+            and isinstance(t.get("lines"), list))
+        if pinned_unnamed:
+            entry = {"filename": None, "pinned": True,
+                     "lines": [str(line) for line in t["lines"]] or [""]}
+        else:
+            if not isinstance(fn, str) or not fn or "://" in fn:
+                continue
+            if not os.path.isfile(fn):
+                continue
+            abs_fn = os.path.abspath(fn)
+            if abs_fn in seen:
+                if i == orig_active:
+                    forced_active = seen[abs_fn]
+                continue
+            seen[abs_fn] = len(tabs)
+            entry = {"filename": abs_fn,
+                     "pinned": bool(t.get("pinned", False))}
         # カーソル位置などが型違いでも落ちないよう正規化する
-        entry = {"filename": abs_fn}
-        for key in ("cursor_y", "cursor_x", "scroll_offset"):
+        for key in ("cursor_y", "cursor_x", "scroll_offset", "col_offset"):
             v = t.get(key, 0)
             entry[key] = max(0, v) if isinstance(v, int) \
                 and not isinstance(v, bool) else 0
-        entry["pinned"] = bool(t.get("pinned", False))
         tabs.append(entry)
         kept_orig.append(i)
     if not tabs:
@@ -498,6 +524,134 @@ def add_recent_file(path, filename, limit=20):
     recent = recent[:limit]
     _save_json(path, recent)
     return recent
+
+
+
+# --- スタート画面レイアウト / ファイラー補助 ---
+
+def start_screen_layout(height, width, recent_count=0, interactive=True,
+                        has_session=False, has_status=False,
+                        show_startup_time=False):
+    """スタート画面の行配置を返す (80x24 でも切れないように詰める)。
+
+    戻り値 dict: logo_y / logo_lines (描くロゴ行数、末尾側を優先) /
+    version_y / startup_y / menu_y / menu_lines / status_y /
+    recent_y / recent_visible / recent_width。-1 は描かない。
+    メニューは幅に収まるよう折り返し、最近ファイルは残り行数分だけ
+    出す (選べる番号と表示が食い違わないよう呼び出し側もこの件数で
+    切り取ること)。
+    """
+    height = max(1, int(height or 1))
+    width = max(1, int(width or 1))
+    if interactive:
+        items = ["[^F] File Explorer", "[^S] Settings", "[^P] Plugins"]
+        if has_session:
+            items.append("[^R] Restore Session")
+        items.append("[Any Key] Empty Buffer")
+        menu_lines = []
+        line = ""
+        for item in items:
+            cand = f"{line} {item}" if line else item
+            if len(cand) <= max(10, width - 2) or not line:
+                line = cand
+            else:
+                menu_lines.append(line)
+                line = item
+        if line:
+            menu_lines.append(line)
+    else:
+        menu_lines = []
+    recent_want = min(5, max(0, recent_count)) if interactive else 0
+
+    def _pack(logo_lines, recent_visible):
+        rows = 1  # タブバー
+        layout = {"logo_y": rows, "logo_lines": logo_lines}
+        rows += logo_lines
+        layout["version_y"] = rows + 1
+        rows = layout["version_y"] + 1
+        if show_startup_time:
+            layout["startup_y"] = rows
+            rows += 1
+        else:
+            layout["startup_y"] = -1
+        if menu_lines:
+            layout["menu_y"] = rows + 1
+            layout["menu_lines"] = menu_lines
+            rows = layout["menu_y"] + len(menu_lines)
+        else:
+            layout["menu_y"] = -1
+            layout["menu_lines"] = []
+            if not interactive:
+                layout["menu_y"] = rows + 1  # Press any key 行
+                rows = layout["menu_y"] + 1
+        if has_status and interactive:
+            layout["status_y"] = rows
+            rows += 1
+        else:
+            layout["status_y"] = -1
+        if recent_visible:
+            layout["recent_y"] = rows + 1
+            rows = layout["recent_y"] + 1 + recent_visible
+        else:
+            layout["recent_y"] = -1
+        layout["recent_visible"] = recent_visible
+        layout["recent_width"] = max(10, min(60, width - 2))
+        layout["total_rows"] = rows
+        return layout
+
+    for logo_lines in (9, 5, 0):
+        layout = _pack(logo_lines, recent_want)
+        if layout["total_rows"] <= height:
+            return layout
+    # それでも入らなければ最近ファイルを減らす (メニュー優先)
+    for recent_visible in range(recent_want - 1, -1, -1):
+        layout = _pack(0, recent_visible)
+        if layout["total_rows"] <= height:
+            return layout
+    return _pack(0, 0)
+
+
+def format_recent_label(index, path, width):
+    """最近ファイルの表示ラベル。長いパスは basename を残して省略する。"""
+    label = f"[{index + 1}] {path}"
+    if len(label) <= width:
+        return label
+    base = os.path.basename(str(path).rstrip("/")) or str(path)
+    short = f"[{index + 1}] .../{base}"
+    if len(short) <= width:
+        return short
+    return short[:max(0, width)]
+
+
+def explorer_name_matches(name, query):
+    """ファイラーの絞り込み判定。
+
+    ワイルドカード (* ? [..]) を含めば glob として全体一致、
+    含まなければ部分一致。どちらも大文字小文字を区別しない。
+    '.' 等の正規表現メタ文字はリテラルとして扱う。
+    """
+    if not query:
+        return True
+    if any(c in query for c in "*?["):
+        return fnmatch.fnmatchcase(name.lower(), query.lower())
+    return query.lower() in name.lower()
+
+
+def sort_explorer_items(items, sort_by="name", sort_order="asc"):
+    """ディレクトリ優先を保ったままソートする (降順でも dirs が先)。"""
+    reverse = sort_order == "desc"
+    # 同点時は名前順で安定させる
+    ordered = sorted(items, key=lambda f: f["name"].lower())
+    if sort_by == "mtime":
+        key = lambda f: f.get("mtime", 0)
+    elif sort_by == "size":
+        key = lambda f: f.get("size", 0) if not f.get("is_dir") else -1
+    else:
+        key = lambda f: f["name"].lower()
+    ordered.sort(key=key, reverse=reverse)
+    # 安定ソートでディレクトリを前へ (降順の反転を受けない)
+    ordered.sort(key=lambda f: not f.get("is_dir"))
+    return ordered
 
 
 # --- スニペット ---
@@ -869,13 +1023,43 @@ def find_snippet_trigger(line, cursor_x, triggers):
     return None
 
 
+# $$ / \$ はリテラルの $、${1|a,b|} は選択肢 (先頭が既定値)、
+# ${1:${2:x}} のような入れ子プレースホルダも1トークンとして読む
 _SNIPPET_TOKEN_RE = re.compile(
-    r"\$\$|\$\{(\d+)(?::((?:\\.|[^}])*))?\}|\$(\d+)")
+    r"\$\$|\\\$|\$\{(\d+)(?:\|((?:\\.|[^}])*)\|"
+    r"|:((?:\\.|\$\{[^}]*\}|[^}])*))?\}|\$(\d+)")
 
 
 def _unescape_snippet_default(text):
-    """${1:\\{\\}} のようなデフォルト値中のエスケープを戻す。"""
-    return re.sub(r"\\([{} \\$])", r"\1", text)
+    """${1:\\{\\}} のようなデフォルト値中のエスケープを戻す。
+
+    入れ子の ${2:x} はその既定値 x に平坦化する (内側のタブストップ
+    までは作らないが、記号がそのまま残るよりはましなため)。
+    """
+    text = re.sub(r"\$\{\d+(?::([^}]*))?\}",
+                  lambda m: m.group(1) or "", text)
+    return re.sub(r"\\([{} \\$|,])", r"\1", text)
+
+
+def _snippet_choice_default(text):
+    """${1|a,b,c|} の選択肢文字列から先頭の選択肢を取り出す。"""
+    parts = []
+    current = []
+    i = 0
+    while i < len(text or ""):
+        char = text[i]
+        if char == "\\" and i + 1 < len(text):
+            current.append(text[i + 1])
+            i += 2
+            continue
+        if char == ",":
+            parts.append("".join(current))
+            current = []
+        else:
+            current.append(char)
+        i += 1
+    parts.append("".join(current))
+    return parts[0] if parts else ""
 
 
 def _reindent_snippet_body(body, tab_width, use_soft_tabs):
@@ -935,11 +1119,14 @@ def expand_snippet_detailed(body, indent="", tab_width=None,
         for m in _SNIPPET_TOKEN_RE.finditer(raw_line):
             if m.start() > pos:
                 tokens.append(("text", raw_line[pos:m.start()]))
-            if m.group(0) == "$$":
+            if m.group(0) in ("$$", "\\$"):
                 tokens.append(("text", "$"))
             else:
-                number = int(m.group(1) or m.group(3))
-                default = _unescape_snippet_default(m.group(2) or "")
+                number = int(m.group(1) or m.group(4))
+                if m.group(2) is not None:
+                    default = _snippet_choice_default(m.group(2))
+                else:
+                    default = _unescape_snippet_default(m.group(3) or "")
                 tokens.append(("stop", number, default))
                 if default and not canonical.get(number):
                     canonical[number] = default
@@ -1005,8 +1192,9 @@ def minimap_rows(lines, height, width):
         if not segment or all(not line.strip() for line in segment):
             rows.append("")
             continue
-        max_len = max(len(line) for line in segment)
-        # 80文字で全幅になるようにスケール
+        # 全角は2セル分として数える (len だと全角行が半分の長さになる)
+        max_len = max(get_string_display_width(line) for line in segment)
+        # 80セルで全幅になるようにスケール
         filled = max(1, min(width, round(max_len / 80 * width)))
         rows.append("▮" * filled)
     return rows
@@ -1027,8 +1215,10 @@ def minimap_visible_range(total_lines, scroll_offset, edit_height, minimap_heigh
         end = min(total_lines - 1, scroll_offset + edit_height - 1)
         return (start, max(start, end))
     start = scroll_offset * minimap_height // total_lines
-    visible_end = min(total_lines, scroll_offset + edit_height)
-    end = visible_end * minimap_height // total_lines
+    # 表示最終行 (排他的終端-1) の行で決める。終端そのままだと
+    # 次のミニマップ行までハイライトして1行ずれる。
+    last_visible = min(total_lines - 1, scroll_offset + edit_height - 1)
+    end = last_visible * minimap_height // total_lines
     return (max(0, start), min(minimap_height - 1, max(start, end)))
 
 
@@ -1112,48 +1302,189 @@ def _is_cjk_char(char):
             or 0xFF66 <= code <= 0xFF9D)  # 半角カタカナ
 
 
+def _escape_edge_char(esc):
+    """\\d 等のエスケープが表す端の文字の代表を返す。
+
+    \\w \\d は単語文字、\\s は空白 (境界条件なし)、
+    \\W \\D \\S は何にでもなり得るので不明 (None)。
+    \\b \\B \\A \\Z はゼロ幅なので境界条件を足さない (None)。
+    """
+    if esc in "wd":
+        return "a"
+    if esc == "s":
+        return " "
+    if esc in "WDSbBAZz":
+        return None
+    if esc == "n":
+        return "\n"
+    if esc == "t":
+        return "\t"
+    if esc == "r":
+        return "\r"
+    return esc
+
+
+def _class_edge_char(class_body):
+    """[...] の中身から端の文字の代表を推定する。不明なら None。
+
+    単語文字を含み得るクラス ([a-z], [\\w-], [0-9] 等) は単語文字
+    として、記号だけのクラス ([+-]) はその記号として扱う。
+    否定クラス [^...] は何にでもなり得るので不明。
+    """
+    if not class_body or class_body.startswith("^"):
+        return None
+    body = class_body
+    if "\\w" in body or "\\d" in body:
+        return "a"
+    if "\\s" in body and len(body) == 2:
+        return " "
+    # 範囲 a-z / A-Z / 0-9 や英数字そのものがあれば単語文字
+    if re.search(r"[A-Za-z0-9]-[A-Za-z0-9]", body):
+        return "a"
+    plain = re.sub(r"\\.", "", body)
+    if any(c.isalnum() or c == "_" for c in plain):
+        return "a"
+    if plain:
+        return plain[0]
+    m = re.search(r"\\(.)", body)
+    return _escape_edge_char(m.group(1)) if m else None
+
+
+def _split_top_level_alternation(text):
+    """最上位の | で分割する (グループ/クラス/エスケープ内は除く)。"""
+    parts = []
+    depth = 0
+    in_class = False
+    current = []
+    i = 0
+    while i < len(text):
+        char = text[i]
+        if char == "\\" and i + 1 < len(text):
+            current.append(text[i:i + 2])
+            i += 2
+            continue
+        if in_class:
+            if char == "]":
+                in_class = False
+        elif char == "[":
+            in_class = True
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth = max(0, depth - 1)
+        elif char == "|" and depth == 0:
+            parts.append("".join(current))
+            current = []
+            i += 1
+            continue
+        current.append(char)
+        i += 1
+    parts.append("".join(current))
+    return parts
+
+
+def _edge_kind(edge_char):
+    if edge_char is None:
+        return None
+    if edge_char.isspace() or _is_cjk_char(edge_char):
+        return "none"
+    if edge_char == "_" or edge_char.isalnum():
+        return "word"
+    return ("symbol", edge_char)
+
+
 def _whole_word_edge_char(query, regex_mode, at_start):
     """クエリの端の文字を推定する。不明なら None (境界条件なし)。
 
-    正規表現では \\d 等は単語文字として、\\+ 等は記号として扱う。
-    量化子やグループで終わる場合は無理に推定しない。
+    正規表現では文字クラス・インライン フラグ・先読み/後読み・
+    選択肢 (foo|bar!) の端の種類が枝ごとに違う場合も扱う。
+    枝ごとに端の種類が食い違う場合は、片方の枝を誤って弾かない
+    よう境界条件なし (None) にする。
     """
     if not query:
         return None
     if not regex_mode:
         return query[0] if at_start else query[-1]
+    branches = _split_top_level_alternation(query)
+    if len(branches) > 1:
+        edges = [_whole_word_edge_char(b, True, at_start)
+                 for b in branches]
+        kinds = {_edge_kind(e) for e in edges}
+        if len(kinds) == 1 and None not in kinds:
+            return edges[0]
+        return None
     text = query
     if at_start:
-        while text.startswith("^"):
-            text = text[1:]
-        for prefix in ("(?:", "(?=", "(?!", "(?<=", "(?<!", "("):
+        # アンカーとインラインフラグ (?i) / (?i:...) を剥がす
+        while True:
+            if text.startswith("^"):
+                text = text[1:]
+                continue
+            m = re.match(r"\(\?[aiLmsux]*(?:-[aiLmsux]*)?([:)])", text)
+            if m:
+                if m.group(1) == ")":
+                    text = text[m.end():]
+                    continue
+                text = text[m.end():]
+                break
+            break
+        for prefix in ("(?:", "(?P<", "("):
             if text.startswith(prefix):
                 text = text[len(prefix):]
+                if prefix == "(?P<":
+                    close = text.find(">")
+                    if close == -1:
+                        return None
+                    text = text[close + 1:]
                 break
+        else:
+            if text.startswith(("(?=", "(?!", "(?<=", "(?<!")):
+                # 先読み/後読みで始まる場合は既に条件が付いている
+                return None
         if not text:
             return None
         if text[0] == "\\" and len(text) > 1:
-            esc = text[1]
-            return "a" if esc in "dwsDWSbB" else esc
-        if text[0] in ".[({|":
+            return _escape_edge_char(text[1])
+        if text[0] == "[":
+            close = text.find("]", 1)
+            if close == -1:
+                return None
+            return _class_edge_char(text[1:close])
+        if text[0] in ".({|*+?":
             return None
         return text[0]
+    # 末尾: 先読みで終わる場合は既に条件が付いている
+    if re.search(r"\(\?[=!][^()]*\)$", text):
+        return None
     while text.endswith("$") and not text.endswith("\\$"):
         text = text[:-1]
     # 末尾の量化子・グループ閉じは端の文字ではないので剥がす
-    # (\\+ のようなエスケープは除く)
     while text and ((text[-1] in "+*?"
                       and not text.endswith("\\" + text[-1]))
                      or text[-1] == ")"):
         text = text[:-1]
     if text.endswith("}") and "{" in text:
-        text = text[:text.rindex("{")]
+        # {m,n} 量化子。ただし \{ のようなリテラルは除く
+        open_idx = text.rindex("{")
+        if re.fullmatch(r"\{\d*(,\d*)?\}", text[open_idx:]):
+            text = text[:open_idx]
+            while text and text[-1] == ")":
+                text = text[:-1]
     if not text:
         return None
+    if text.endswith("]") and "[" in text:
+        open_idx = text.rindex("[")
+        # \] リテラルでないこと
+        if open_idx == 0 or text[open_idx - 1] != "\\":
+            return _class_edge_char(text[open_idx + 1:-1])
     if len(text) >= 2 and text[-2] == "\\":
-        esc = text[-1]
-        return "a" if esc in "dwsDWSbB" else esc
-    if text[-1] in ".]}|":
+        # 末尾文字の直前のバックスラッシュが奇数個ならエスケープ
+        prefix = text[:-1]
+        backslashes = len(prefix) - len(prefix.rstrip("\\"))
+        if backslashes % 2 == 1:
+            return _escape_edge_char(text[-1])
+        return "\\"
+    if text[-1] in ".}|":
         return None
     return text[-1]
 
@@ -1191,7 +1522,15 @@ def compile_search_pattern(query, regex_mode, case_sensitive=False,
         return None, f"query too long (max {SEARCH_MAX_QUERY_LENGTH} chars)"
     source = query if regex_mode else re.escape(query)
     if whole_word and query:
-        source = (_whole_word_assertion(
+        # (?i) 等の全体フラグは (?:...) で包むと先頭でなくなり
+        # エラーになるため、境界アサーションの外へ持ち上げる
+        flag_prefix = ""
+        if regex_mode:
+            m = re.match(r"(\(\?[aiLmsux]*(?:-[aiLmsux]*)?\))", source)
+            if m:
+                flag_prefix = m.group(1)
+                source = source[m.end():]
+        source = (flag_prefix + _whole_word_assertion(
                       _whole_word_edge_char(query, regex_mode, True), True)
                   + r"(?:" + source + r")"
                   + _whole_word_assertion(
@@ -1292,17 +1631,20 @@ def next_match_after_replace(results, threshold_y, threshold_x,
     return -1
 
 
-def parse_command_args(rest):
+def parse_command_args_detailed(rest):
     """検索系コマンドの引数を解釈する。(args, error) を返す。
 
     shlex と違いバックスラッシュを保持するので :find \\d+ が
     そのまま正規表現として渡る。空白を含む引数は '...' か "..."
     で囲む。二重引用符の中では \\" と \\\\ だけをエスケープとして
     扱い、\\d や \\n はそのまま残す。空の引数は "" で表せる。
+    戻り値の各要素は (文字列, 引用符で囲まれていたか)。
+    引用符付きの '-r' 等をフラグと区別するために使う。
     """
     args = []
     current = []
     started = False
+    quoted = False
     in_single = False
     in_double = False
     text = rest or ""
@@ -1324,15 +1666,18 @@ def parse_command_args(rest):
                 current.append(char)
         elif char in " \t":
             if started:
-                args.append("".join(current))
+                args.append(("".join(current), quoted))
                 current = []
                 started = False
+                quoted = False
         elif char == "'":
             in_single = True
             started = True
+            quoted = True
         elif char == '"':
             in_double = True
             started = True
+            quoted = True
         else:
             current.append(char)
             started = True
@@ -1340,8 +1685,14 @@ def parse_command_args(rest):
     if in_single or in_double:
         return [], "Unterminated quote in command arguments."
     if started:
-        args.append("".join(current))
+        args.append(("".join(current), quoted))
     return args, None
+
+
+def parse_command_args(rest):
+    """parse_command_args_detailed の文字列だけ版。"""
+    detailed, error = parse_command_args_detailed(rest)
+    return [text for text, _quoted in detailed], error
 
 
 # --- 検索履歴 ---
@@ -1349,29 +1700,91 @@ def parse_command_args(rest):
 SEARCH_HISTORY_LIMIT = 50
 
 
-def load_search_history(path):
-    """検索履歴（新しい順の文字列リスト）を返す。壊れていれば空。"""
+def normalize_search_history_entry(entry):
+    """履歴1件を {query, regex, case_sensitive, whole_word} に正規化。
+
+    旧形式 (文字列だけ) はトグル不明として None を入れる。
+    不正な要素は None を返す。
+    """
+    if isinstance(entry, str):
+        if not entry:
+            return None
+        return {"query": entry, "regex": None,
+                "case_sensitive": None, "whole_word": None}
+    if isinstance(entry, dict):
+        query = entry.get("query")
+        if not isinstance(query, str) or not query:
+            return None
+        def _flag(key):
+            value = entry.get(key)
+            return value if isinstance(value, bool) else None
+        return {"query": query, "regex": _flag("regex"),
+                "case_sensitive": _flag("case_sensitive"),
+                "whole_word": _flag("whole_word")}
+    return None
+
+
+def load_search_history_entries(path):
+    """検索履歴 (新しい順、トグル付き dict のリスト) を返す。"""
     data = _load_json(path, [])
     if not isinstance(data, list):
         return []
-    return [q for q in data if isinstance(q, str) and q][:SEARCH_HISTORY_LIMIT]
+    entries = []
+    seen = set()
+    for raw in data:
+        entry = normalize_search_history_entry(raw)
+        if entry is None or entry["query"] in seen:
+            continue
+        seen.add(entry["query"])
+        entries.append(entry)
+        if len(entries) >= SEARCH_HISTORY_LIMIT:
+            break
+    return entries
 
 
-def add_search_history(path, query, limit=SEARCH_HISTORY_LIMIT):
-    """検索語を履歴の先頭に追加して保存し、新しい履歴を返す。
+def load_search_history(path):
+    """検索履歴（新しい順の文字列リスト）を返す。壊れていれば空。"""
+    return [e["query"] for e in load_search_history_entries(path)]
 
-    空文字は追加しない。同じ語が既にあれば先頭へ繰り上げる。
-    前後の空白は検索語の一部なので strip せずそのまま保持する
-    (「 foo 」を呼び戻したときに別の検索にならないように)。
+
+def add_search_history_entry(path, query, regex=None,
+                             case_sensitive=None, whole_word=None,
+                             limit=SEARCH_HISTORY_LIMIT):
+    """検索語とトグル状態を履歴の先頭に追加して保存し、全件を返す。
+
+    同じ語が既にあれば先頭へ繰り上げ、トグルは新しい値で更新する
+    (None のトグルは既存値を保持)。前後の空白は保持する。
     """
-    history = load_search_history(path)
+    entries = load_search_history_entries(path)
     if not query:
-        return history
-    history = [q for q in history if q != query]
-    history.insert(0, query)
-    history = history[:limit]
-    _save_json(path, history)
-    return history
+        return entries
+    old = next((e for e in entries if e["query"] == query), None)
+    entries = [e for e in entries if e["query"] != query]
+    def _pick(value, key):
+        if isinstance(value, bool):
+            return value
+        return old[key] if old else None
+    entries.insert(0, {
+        "query": query,
+        "regex": _pick(regex, "regex"),
+        "case_sensitive": _pick(case_sensitive, "case_sensitive"),
+        "whole_word": _pick(whole_word, "whole_word"),
+    })
+    entries = entries[:limit]
+    _save_json(path, entries)
+    return entries
+
+
+def add_search_history(path, query, limit=SEARCH_HISTORY_LIMIT,
+                       regex=None, case_sensitive=None, whole_word=None):
+    """検索語を履歴の先頭に追加して保存し、新しい履歴 (文字列) を返す。
+
+    トグルを渡せば一緒に保存される (呼び戻し時に復元するため)。
+    """
+    entries = add_search_history_entry(
+        path, query, regex=regex, case_sensitive=case_sensitive,
+        whole_word=whole_word, limit=limit)
+    return [e["query"] for e in entries]
 
 
 # --- ファイル横断検索 (:grep) ---
@@ -1415,7 +1828,8 @@ def parse_grep_command(rest):
     戻り値: (options dict, error)。options は query / regex /
     case_sensitive / whole_word。デフォルトはリテラル・大文字小文字を
     区別しない。-r/--regex、-s/--case-sensitive、-w/--whole-word、
-    `--` 以降はそのまま検索語。バックスラッシュは保持する
+    `--` 以降はそのまま検索語。'-r' のように引用符で囲めば
+    フラグではなくリテラルの検索語になる。バックスラッシュは保持する
     (parse_command_args 参照) ので :grep -r \\d+ がそのまま使える。
     空白を含む検索語は引用符で囲むか、そのまま続けて書く
     (単語間の空白は1つに正規化される)。
@@ -1424,16 +1838,21 @@ def parse_grep_command(rest):
                "case_sensitive": False, "whole_word": False}
     if not (rest or "").strip():
         return options, "Usage: grep [-r] [-s] [-w] <query>"
-    parts, error = parse_command_args(rest)
+    detailed, error = parse_command_args_detailed(rest)
     if error:
         return options, error
     query_parts = []
     i = 0
-    while i < len(parts):
-        part = parts[i]
-        if part == "--" and not query_parts:
-            query_parts.extend(parts[i + 1:])
+    while i < len(detailed):
+        part, quoted = detailed[i]
+        # 引用符で囲んだ '-r' / '--' はフラグではなく検索語そのもの
+        if part == "--" and not quoted and not query_parts:
+            query_parts.extend(text for text, _q in detailed[i + 1:])
             break
+        if quoted and not query_parts:
+            query_parts.append(part)
+            i += 1
+            continue
         if query_parts:
             query_parts.append(part)
         elif part in ("-r", "--regex"):
@@ -1505,20 +1924,26 @@ def _grep_python(root, pattern, limit):
     results = []
     try:
         with search_time_limit(GREP_TIMEOUT_SEC):
+            # rg 経路 (--sort path) と順序・上限で切れる部分集合を
+            # 揃えるため、相対パス順に走査する (os.walk の順だと
+            # ルート直下のファイルがサブディレクトリより先になる)
+            rel_paths = []
             for dirpath, dirnames, filenames in os.walk(root):
                 dirnames[:] = sorted(
                     d for d in dirnames
                     if not d.startswith(".") and d not in _GREP_SKIP_DIRS
                     and not os.path.islink(os.path.join(dirpath, d)))
-                for name in sorted(filenames):
-                    rel = os.path.relpath(os.path.join(dirpath, name), root)
-                    lines = _read_grep_lines(root, rel)
-                    if lines is None:
-                        continue
-                    for lineno, line in enumerate(lines, 1):
-                        if _grep_line_matches(rel, lineno, line, pattern,
-                                              results, limit):
-                            return results, True, False
+                for name in filenames:
+                    rel_paths.append(os.path.relpath(
+                        os.path.join(dirpath, name), root))
+            for rel in sorted(rel_paths):
+                lines = _read_grep_lines(root, rel)
+                if lines is None:
+                    continue
+                for lineno, line in enumerate(lines, 1):
+                    if _grep_line_matches(rel, lineno, line, pattern,
+                                          results, limit):
+                        return results, True, False
     except SearchTimeout:
         return results, True, True
     return results, False, False
@@ -1563,12 +1988,17 @@ def _rg_compatible(query, regex):
     if not regex:
         return True
     for token in ("(?=", "(?!", "(?<=", "(?<!", "(?P=", "(?#", "(?>",
-                  r"\Z", r"\A"):
+                  "(?(", r"\Z", r"\A", r"\g<", r"\k<", r"\b{",
+                  "[[:"):
         if token in query:
             return False
     if re.search(r"\\[1-9]", query):
         return False
     if re.search(r"(?<!\\)(?:\+\+|\*\+|\?\+)", query):
+        return False
+    # Python の \\d \\w \\s は Unicode、rg も既定で Unicode だが、
+    # (?a) ASCII フラグや \\x.. の解釈差で候補を取りこぼし得る
+    if re.search(r"\(\?[aiLmsux]*a", query):
         return False
     return True
 
@@ -1736,17 +2166,36 @@ def parse_git_blame_porcelain(output):
                 current["author"] = value
             elif key == "author-time":
                 try:
-                    ts = int(value)
-                    current["date"] = datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
-                except (ValueError, OverflowError, OSError):
-                    current["date"] = ""
+                    current["author_time"] = int(value)
+                except ValueError:
+                    current["author_time"] = None
+            elif key == "author-tz":
+                current["author_tz"] = value
             elif len(key) >= 7 and all(c in "0123456789abcdef" for c in key):
                 current["hash"] = key[:7]
     lines = []
     for e in entries:
+        date = ""
+        ts = e.get("author_time")
+        if ts is not None:
+            # author-tz (+0900 等) の現地日付で表示する。実行環境の
+            # TZ で変換すると日付が1日ずれることがある。
+            tz = datetime.timezone.utc
+            m = re.match(r"^([+-])(\d{2})(\d{2})$",
+                         e.get("author_tz", "") or "")
+            if m:
+                sign = 1 if m.group(1) == "+" else -1
+                offset = datetime.timedelta(
+                    hours=int(m.group(2)), minutes=int(m.group(3)))
+                tz = datetime.timezone(sign * offset)
+            try:
+                date = datetime.datetime.fromtimestamp(
+                    ts, tz).strftime("%Y-%m-%d")
+            except (OverflowError, OSError, ValueError):
+                date = ""
         lines.append(
             f"{e.get('hash', '???????')} {e.get('author', '?')} "
-            f"{e.get('date', '')} | {e.get('content', '')}"
+            f"{date} | {e.get('content', '')}"
         )
     return lines
 # --- Undo/Redo 履歴 ---
@@ -1948,25 +2397,70 @@ def sanitize_config(user_config, defaults):
 
 # --- 改行の保持 ---
 
-def split_content(text):
-    """テキストを (行リスト, 改行コード, 末尾改行の有無) に分解する。"""
-    if "\r\n" in text:
-        newline = "\r\n"
-    elif "\r" in text:
-        newline = "\r"
+_NEWLINE_RE = re.compile(r"\r\n|\r|\n")
+
+
+def split_content_detailed(text):
+    """(行, 主改行, 末尾改行有無, 行ごとの改行リスト) に分解する。
+
+    分割するのは \r\n / \r / \n のみ。\f \v \u2028 \x85 等は
+    行内容として保持する (splitlines はこれらも改行にしてしまう)。
+    改行リストは各行の直後の改行 (最終行は末尾改行がなければ "")。
+    混在改行ファイルはこれを join_content に渡せば元のまま戻る。
+    """
+    parts = _NEWLINE_RE.split(text)
+    endings = _NEWLINE_RE.findall(text)
+    if endings:
+        # 最も多い改行を主改行にする (同数なら最初に現れたもの)
+        newline = max(dict.fromkeys(endings),
+                      key=lambda e: endings.count(e))
     else:
         newline = "\n"
-    final_newline = text.endswith(("\n", "\r"))
-    lines = text.splitlines()
-    return (lines if lines else [""]), newline, final_newline
-
-
-def join_content(lines, newline="\n", final_newline=True):
-    """行リストを改行コードと末尾改行を保って結合する。"""
-    text = newline.join(lines)
+    final_newline = bool(endings) and parts[-1] == ""
     if final_newline:
-        text += newline
-    return text
+        lines = parts[:-1]
+        line_endings = list(endings)
+    else:
+        lines = parts
+        line_endings = list(endings) + [""]
+    if not lines:
+        lines = [""]
+        line_endings = [""]
+    return lines, newline, final_newline, line_endings
+
+
+def split_content(text):
+    """テキストを (行リスト, 改行コード, 末尾改行の有無) に分解する。"""
+    lines, newline, final_newline, _ = split_content_detailed(text)
+    return lines, newline, final_newline
+
+
+def join_content(lines, newline="\n", final_newline=True,
+                 line_endings=None):
+    """行リストを改行コードと末尾改行を保って結合する。
+
+    line_endings (split_content_detailed の行ごと改行) があれば
+    混在改行をそのまま再現する。行数が変わって対応が崩れた分は
+    主改行で補う。
+    """
+    if not lines:
+        return newline if final_newline else ""
+    out = []
+    for i, line in enumerate(lines):
+        out.append(line)
+        if i < len(lines) - 1:
+            ending = None
+            if line_endings and i < len(line_endings):
+                ending = line_endings[i]
+            out.append(ending if ending in ("\n", "\r\n", "\r")
+                       else newline)
+    if final_newline:
+        ending = None
+        if line_endings and len(line_endings) >= len(lines):
+            ending = line_endings[len(lines) - 1]
+        out.append(ending if ending in ("\n", "\r\n", "\r")
+                   else newline)
+    return "".join(out)
 
 
 # --- パス検証 (エクスプローラー) ---
@@ -1992,7 +2486,8 @@ def is_safe_child_name(name):
 # --- アップデート確認 (PyPI) ---
 
 PYPI_JSON_URL = "https://pypi.org/pypi/caffee/json"
-UPDATE_CHECK_INTERVAL = 24 * 60 * 60  # 確認は1日1回まで
+UPDATE_CHECK_INTERVAL = 24 * 60 * 60  # 成功時の確認は1日1回まで
+UPDATE_RETRY_INTERVAL = 60 * 60  # 失敗時は1時間後に再確認する
 
 _PRE_LABELS = {
     "a": 0, "alpha": 0,
@@ -2117,11 +2612,23 @@ def update_available(current_version, latest_version):
     return lat_key > cur_key
 
 
-def should_check_update(last_checked, now, interval=UPDATE_CHECK_INTERVAL):
-    """前回確認から interval 秒以上経っていれば True。"""
-    if not isinstance(last_checked, (int, float)) or isinstance(last_checked, bool):
-        return True
-    if last_checked != last_checked or last_checked > now:
+def should_check_update(last_checked, now, interval=UPDATE_CHECK_INTERVAL,
+                        last_failed=None,
+                        retry_interval=UPDATE_RETRY_INTERVAL):
+    """前回確認から interval 秒以上経っていれば True。
+
+    前回が失敗 (last_failed が last_checked 以降) なら、成功時より
+    短い retry_interval で再確認する。オフラインで起動した日は
+    翌日まで確認できない、という状態を避けるため。
+    """
+    def _valid(value):
+        return (isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and value == value and value <= now)
+    if _valid(last_failed) and (not _valid(last_checked)
+                                or last_failed >= last_checked):
+        return now - last_failed >= retry_interval
+    if not _valid(last_checked):
         return True
     return now - last_checked >= interval
 
@@ -2132,11 +2639,20 @@ def load_update_state(path):
     return data if isinstance(data, dict) else {}
 
 
-def save_update_state(path, last_checked, latest_version):
-    return _save_json(path, {
+def save_update_state(path, last_checked, latest_version, last_failed=None):
+    state = {
         "last_checked": last_checked,
         "latest_version": latest_version,
-    })
+    }
+    if last_failed is not None:
+        state["last_failed"] = last_failed
+    return _save_json(path, state)
+
+
+def update_check_failed_message():
+    """アップデート確認に失敗したときの通知文。"""
+    return ("Update check failed (offline?). "
+            "Will retry in about an hour.")
 
 
 def fetch_latest_stable_version(url=PYPI_JSON_URL, timeout=3, opener=None):
@@ -2195,6 +2711,14 @@ def parse_pip_upgrade_result(returncode, stdout, stderr):
         if "already satisfied" in (stdout or ""):
             return True, "caffee is already up to date."
         return True, "Upgrade finished. Please restart CAFFEE."
+    combined = f"{stdout or ''}\n{stderr or ''}"
+    if "externally-managed-environment" in combined:
+        # PEP 668: システム Python への pip install が禁止されている
+        return False, (
+            "Upgrade blocked by PEP 668 (externally managed Python). "
+            "Use pipx: 'pipx upgrade caffee' (or 'pipx install caffee'), "
+            "or install into a venv: 'python3 -m venv ~/.venv/caffee && "
+            "~/.venv/caffee/bin/pip install caffee'.")
     lines = [line.strip() for line in (stderr or "").splitlines()
              if line.strip()]
     errors = [l for l in lines if "ERROR" in l or "error:" in l]
@@ -2305,7 +2829,8 @@ class TetrisGame:
     def rotate(self):
         if self.game_over or self.piece == "O":
             return False
-        rotated = [(dy, -dx) for dx, dy in self.cells]
+        # y軸下向き画面での時計回り: (x, y) -> (-y, x)
+        rotated = [(-dy, dx) for dx, dy in self.cells]
         # 簡易ウォールキック: その場 → 左右1 → 左右2 の順に試す
         for kick in (0, -1, 1, -2, 2):
             if not self._collides(rotated, self.x + kick, self.y):
@@ -2426,32 +2951,43 @@ def complete_word(word, candidates, state=None, reverse=False):
         "candidates": cands, "index": None, "last_word": new_word}
 
 
+def _display_width(text):
+    """全角=2 の表示幅 (caffee_text.get_string_display_width と同じ規則)。"""
+    width = 0
+    for char in text:
+        if unicodedata.combining(char) or unicodedata.category(char) in (
+                "Mn", "Me", "Cf", "Cc"):
+            continue
+        width += 2 if unicodedata.east_asian_width(char) in ("F", "W") else 1
+    return width
+
+
 def format_completion_hint(candidates, index=None, max_width=80):
     """候補一覧をステータスバー表示用に整形する。
 
-    選択中の候補は [候補] と括る。max_width に収まらない場合は
-    選択中を中心に前後を切り取り、省略記号を付ける。
+    選択中の候補は [候補] と括る。max_width (表示幅。全角=2) に
+    収まらない場合は選択中を中心に前後を切り取り、省略記号を付ける。
     """
     if not candidates:
         return ""
     parts = [
         f"[{c}]" if i == index else c for i, c in enumerate(candidates)]
     text = " ".join(parts)
-    if len(text) <= max_width:
+    if _display_width(text) <= max_width:
         return text
     center = index if index is not None else 0
     # 選択中を含む範囲を、幅に収まるまで広げる
     lo = hi = center
-    width = len(parts[center])
+    width = _display_width(parts[center])
     while True:
         grew = False
-        if hi + 1 < len(parts) and width + 1 + len(parts[hi + 1]) <= max_width - 4:
+        if hi + 1 < len(parts) and width + 1 + _display_width(parts[hi + 1]) <= max_width - 4:
             hi += 1
-            width += 1 + len(parts[hi])
+            width += 1 + _display_width(parts[hi])
             grew = True
-        if lo - 1 >= 0 and width + 1 + len(parts[lo - 1]) <= max_width - 4:
+        if lo - 1 >= 0 and width + 1 + _display_width(parts[lo - 1]) <= max_width - 4:
             lo -= 1
-            width += 1 + len(parts[lo])
+            width += 1 + _display_width(parts[lo])
             grew = True
         if not grew:
             break
@@ -2467,18 +3003,48 @@ def path_completion_candidates(partial, base_dir=None):
     """パス断片に対する補完候補 (partial と同じ接頭辞を持つ完全なパス)。
 
     ディレクトリには末尾に / を付ける。隠しファイルは断片が
-    ドットで始まる時だけ含める。
+    ドットで始まる時だけ含める。"/" から始まる絶対パスと
+    "~" / "~/..." / "~user/..." も補完でき、候補は入力した
+    接頭辞 ("/" や "~/") を保った形で返す。
     """
     base_dir = base_dir or os.getcwd()
-    partial = os.path.expanduser(partial) if partial.startswith("~") else partial
-    dir_part, _, name_part = partial.rpartition("/")
-    if dir_part:
-        list_dir = dir_part if os.path.isabs(dir_part) \
-            else os.path.join(base_dir, dir_part)
-        prefix = dir_part + "/"
+    if partial == "~":
+        return ["~/"] if os.path.isdir(os.path.expanduser("~")) else []
+    if partial.startswith("~") and "/" not in partial:
+        # ~user の途中: ユーザー名を補完する
+        try:
+            import pwd
+            names = [entry.pw_name for entry in pwd.getpwall()]
+        except Exception:
+            names = []
+        return sorted("~" + name + "/" for name in names
+                      if ("~" + name).startswith(partial))
+    # 表示用の接頭辞と、実際に列挙するディレクトリを分ける
+    if partial.startswith("~/") or (
+            partial.startswith("~") and "/" in partial):
+        head, _, rest = partial.partition("/")
+        home = os.path.expanduser(head)
+        if home == head:  # 展開できない ~user
+            return []
+        dir_part, _, name_part = rest.rpartition("/")
+        if dir_part:
+            list_dir = os.path.join(home, dir_part)
+            prefix = head + "/" + dir_part + "/"
+        else:
+            list_dir = home
+            prefix = head + "/"
+    elif partial.startswith("/"):
+        dir_part, _, name_part = partial.rpartition("/")
+        list_dir = dir_part or "/"
+        prefix = (dir_part + "/") if dir_part else "/"
     else:
-        list_dir = base_dir
-        prefix = ""
+        dir_part, _, name_part = partial.rpartition("/")
+        if dir_part:
+            list_dir = os.path.join(base_dir, dir_part)
+            prefix = dir_part + "/"
+        else:
+            list_dir = base_dir
+            prefix = ""
     try:
         entries = os.listdir(list_dir)
     except OSError:
@@ -2493,4 +3059,373 @@ def path_completion_candidates(partial, base_dir=None):
         if os.path.isdir(os.path.join(list_dir, entry)):
             candidate += "/"
         results.append(candidate)
+    if name_part in (".", "..") and not dir_part:
+        # "." -> "./"、".." -> "../" へ進めるようにする
+        results.append(name_part + "/")
     return sorted(results)
+
+
+# --- 単語移動 (Ctrl+←/→, Alt+b/f, Alt+Backspace 用) ---
+
+def _char_class(char):
+    if char.isspace():
+        return "space"
+    if char == "_" or char.isalnum():
+        return "word"
+    return "punct"
+
+
+def word_left_index(text, index):
+    """index から左の単語先頭位置を返す (行内)。"""
+    i = max(0, min(index, len(text)))
+    while i > 0 and _char_class(text[i - 1]) == "space":
+        i -= 1
+    if i == 0:
+        return 0
+    cls = _char_class(text[i - 1])
+    while i > 0 and _char_class(text[i - 1]) == cls:
+        i -= 1
+    return i
+
+
+def word_right_index(text, index):
+    """index から右の単語先頭 (なければ行末) 位置を返す (行内)。"""
+    i = max(0, min(index, len(text)))
+    if i < len(text) and _char_class(text[i]) != "space":
+        cls = _char_class(text[i])
+        while i < len(text) and _char_class(text[i]) == cls:
+            i += 1
+    while i < len(text) and _char_class(text[i]) == "space":
+        i += 1
+    return i
+
+# --- コメント削除 (:delcomm) ---
+
+def comment_syntax_for_rules(rules):
+    """シンタックスルールから (行コメント, ブロックコメント, 文字列引用符)
+    を取り出す。コメント概念がなければ None。
+
+    ルールに明示フィールド (line_comments / block_comments /
+    no_comments) があればそれを使い、なければ従来の comments 正規表現と
+    line_comment から推定する。Markdown の引用 (^>.*) のような
+    「コメントではないハイライト」はコメントとして扱わない。
+    """
+    if not rules or rules.get("no_comments"):
+        return None
+    if "line_comments" in rules or "block_comments" in rules:
+        line_tokens = [t for t in rules.get("line_comments", []) if t]
+        blocks = [(a, b) for a, b in rules.get("block_comments", [])
+                  if a and b]
+        if not line_tokens and not blocks:
+            return None
+        quotes = rules.get("string_quotes", ("'", '"', "`"))
+        return line_tokens, blocks, tuple(quotes)
+    line_tokens = []
+    if rules.get("line_comment"):
+        line_tokens.append(rules["line_comment"])
+    blocks = []
+    pattern = rules.get("comments") or ""
+    for start, end in (("/*", "*/"), ("<!--", "-->"),
+                       ("--[[", "]]"), ("{-", "-}")):
+        if re.escape(start) in pattern or start in pattern:
+            blocks.append((start, end))
+    # php の # のような併用行コメント
+    if "#.*" in pattern and "#" not in line_tokens and line_tokens:
+        line_tokens.append("#")
+    if not line_tokens and not blocks:
+        return None
+    return line_tokens, blocks, ("'", '"', "`")
+
+
+def delete_comments(lines, rules):
+    """コメントを削除した (新しい行リスト, 変更行数) を返す。
+
+    文字列リテラル内のコメント記号は消さない。コメント概念のない
+    言語 (Markdown/JSON 等) では None を返す。行末空白は変更しない:
+    コメント部分だけを取り除き、それ以外の文字はそのまま残す。
+    行全体がコメントの行は行ごと削除する。
+    """
+    syntax = comment_syntax_for_rules(rules)
+    if syntax is None:
+        return None
+    line_tokens, blocks, quotes = syntax
+    # 長いトークンを優先 (--[[ を -- より先に判定する等)
+    line_tokens = sorted(line_tokens, key=len, reverse=True)
+    blocks = sorted(blocks, key=lambda b: len(b[0]), reverse=True)
+    triple = [q * 3 for q in quotes if q in ("'", '"')]
+
+    out_lines = []
+    changed = 0
+    in_block = None       # ブロックコメントの終了トークン
+    in_string = None      # 複数行文字列の終了引用符 (三重/バッククォート)
+    for line in lines:
+        result = []
+        i = 0
+        removed_comment = False
+        kept_code = False
+        while i < len(line):
+            if in_block:
+                end = line.find(in_block, i)
+                if end == -1:
+                    i = len(line)
+                    break
+                i = end + len(in_block)
+                in_block = None
+                removed_comment = True
+                continue
+            if in_string:
+                end = line.find(in_string, i)
+                if end == -1:
+                    result.append(line[i:])
+                    kept_code = True
+                    i = len(line)
+                    break
+                result.append(line[i:end + len(in_string)])
+                kept_code = True
+                i = end + len(in_string)
+                in_string = None
+                continue
+            # ブロックコメント開始 (行コメントより先に判定)
+            block = next((b for b in blocks
+                          if line.startswith(b[0], i)), None)
+            if block:
+                removed_comment = True
+                end = line.find(block[1], i + len(block[0]))
+                if end == -1:
+                    in_block = block[1]
+                    i = len(line)
+                    break
+                i = end + len(block[1])
+                continue
+            # 行コメント開始
+            token = next((t for t in line_tokens
+                          if line.startswith(t, i)), None)
+            if token:
+                # URL の // や除算と紛らわしい場合の最低限の回避:
+                # 直前が ':' の // (https://) はコメントにしない
+                if token == "//" and i > 0 and line[i - 1] == ":":
+                    result.append(line[i])
+                    kept_code = True
+                    i += 1
+                    continue
+                removed_comment = True
+                i = len(line)
+                break
+            char = line[i]
+            # 文字列開始
+            quote = None
+            for q in triple:
+                if line.startswith(q, i):
+                    quote = q
+                    break
+            if quote is None and char in quotes:
+                # アポストロフィ (don't) を文字列開始と誤認しない:
+                # 単一引用符の直前が英数字なら文字として扱う
+                if not (char == "'" and i > 0
+                        and (line[i - 1].isalnum()
+                             or line[i - 1] == "_")):
+                    quote = char
+            if quote:
+                # Python の raw 文字列 r"..." ではエスケープが効かない
+                raw = i > 0 and line[i - 1] in "rR" and (
+                    i < 2 or not (line[i - 2].isalnum()
+                                  or line[i - 2] == "_"))
+                j = i + len(quote)
+                closed = False
+                while j < len(line):
+                    if not raw and line[j] == "\\":
+                        j += 2
+                        continue
+                    if line.startswith(quote, j):
+                        closed = True
+                        break
+                    j += 1
+                if closed:
+                    result.append(line[i:j + len(quote)])
+                    kept_code = True
+                    i = j + len(quote)
+                elif len(quote) == 3 or quote == "`":
+                    # 複数行文字列として次行へ持ち越す
+                    result.append(line[i:])
+                    kept_code = True
+                    in_string = quote
+                    i = len(line)
+                else:
+                    # 閉じていない通常文字列は行末まで文字列とみなす
+                    result.append(line[i:])
+                    kept_code = True
+                    i = len(line)
+                continue
+            result.append(char)
+            if not char.isspace():
+                kept_code = True
+            i += 1
+        new_line = "".join(result)
+        if removed_comment:
+            changed += 1
+            if not kept_code and line.strip():
+                # 行全体がコメントだった行は削除する。
+                # ただしブロックコメントの途中行もここに含まれる。
+                continue
+        out_lines.append(new_line)
+    if not out_lines:
+        out_lines = [""]
+    return out_lines, changed
+
+
+# --- タブバー配置 ---
+
+def layout_tab_bar(labels, width, active_idx, offset=0):
+    """タブバーの (index, x, 表示文字列) リストと新しい offset を返す。
+
+    全角ファイル名は表示幅で数え (len だと重なる)、アクティブタブが
+    画面外なら offset をずらして必ず見えるようにする。
+    """
+    if width <= 0 or not labels:
+        return [], 0
+    widths = [get_string_display_width(label) for label in labels]
+    total = sum(widths)
+    active_idx = max(0, min(active_idx, len(labels) - 1))
+    offset = max(0, min(offset, max(0, total - width)))
+    active_start = sum(widths[:active_idx])
+    active_end = active_start + widths[active_idx]
+    if active_start < offset:
+        offset = active_start
+    elif active_end > offset + width:
+        offset = active_end - width
+    offset = max(0, min(offset, max(0, total - width)))
+    # offset がタブの途中なら、そのタブの先頭まで戻す
+    pos = 0
+    for w in widths:
+        if pos <= offset < pos + w:
+            offset = pos
+            break
+        pos += w
+    items = []
+    pos = 0
+    for i, (label, w) in enumerate(zip(labels, widths)):
+        if pos + w > offset and pos < offset + width:
+            x = pos - offset
+            text = slice_to_width(label, width - x)
+            if text:
+                items.append((i, x, text))
+        pos += w
+    return items, offset
+
+
+# --- 言語表示名 / ブレッドクラム / パス ---
+
+def syntax_display_name(filename, rules):
+    """ヘッダーに出す言語名。JSON を JS、Makefile を MK と出さない。"""
+    if filename:
+        base = os.path.basename(filename)
+        if base in ("Makefile", "makefile", "GNUmakefile"):
+            return "Make"
+        ext = os.path.splitext(base)[1].lower()
+        special = {".json": "JSON", ".mk": "Make", ".md": "Markdown",
+                   ".markdown": "Markdown"}
+        if ext in special:
+            return special[ext]
+        if rules:
+            if rules.get("display_name"):
+                return rules["display_name"]
+            if ext and ext in rules.get("extensions", []):
+                return ext[1:].upper()
+    if rules:
+        if rules.get("display_name"):
+            return rules["display_name"]
+        ext_list = rules.get("extensions", [])
+        if ext_list:
+            return ext_list[0].upper().replace(".", "")
+        if rules.get("language_name"):
+            return rules["language_name"]
+    return "Text"
+
+
+_GENERIC_SYMBOL_PATTERNS = (
+    r"^\s*(?:async\s+def|def|class)\s+([A-Za-z_]\w*)",
+    r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)",
+    r"^\s*func\s+(?:\([^)]+\)\s+)?([A-Za-z_]\w*)",
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\*?\s+([A-Za-z_$][\w$]*)",
+    r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>",
+    r"^\s*(?:export\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)",
+    r"^\s*([A-Za-z_][\w-]*)\s*\(\)\s*\{",          # shell 関数
+    r"^#{1,6}\s+(.+?)\s*$",                        # Markdown 見出し
+)
+
+
+def find_current_symbol(lines, cursor_y, pattern_str=None):
+    """カーソルが属する関数/クラス/見出し名を返す。
+
+    関数を抜けて字下げが戻った行では、その関数名を返さない。
+    ルールの symbol_pattern で見つからなければ汎用パターンも試す
+    (async def、矢印関数、shell 関数、見出し等)。
+    """
+    if not lines:
+        return None
+    cursor_y = max(0, min(cursor_y, len(lines) - 1))
+    patterns = []
+    if pattern_str:
+        try:
+            patterns.append(re.compile(pattern_str))
+        except re.error:
+            pass
+    patterns.extend(re.compile(p) for p in _GENERIC_SYMBOL_PATTERNS)
+    cursor_line = lines[cursor_y]
+    cursor_indent = len(cursor_line) - len(cursor_line.lstrip())
+    for i in range(cursor_y, -1, -1):
+        line = lines[i]
+        for pattern in patterns:
+            match = pattern.search(line)
+            if not match:
+                continue
+            groups = [g for g in match.groups() if g]
+            if not groups:
+                continue
+            if i == cursor_y:
+                return groups[-1]
+            indent = len(line) - len(line.lstrip())
+            # 見出しは字下げでスコープが切れない
+            if line.lstrip().startswith("#") and pattern_str is None:
+                return groups[-1]
+            if cursor_line.strip() and cursor_indent <= indent:
+                # 関数/クラスを抜けた位置。外側の候補を探し続ける。
+                break
+            return groups[-1]
+    return None
+
+
+def shorten_home_path(path, home=None):
+    """ホーム配下のパスだけを ~/... に短縮する (前方一致の誤爆防止)。"""
+    if not path:
+        return path
+    home = home or os.path.expanduser("~")
+    if not home or home == os.sep:
+        return path
+    path_abs = os.path.abspath(path)
+    home_abs = os.path.abspath(home)
+    if path_abs == home_abs:
+        return "~"
+    if path_abs.startswith(home_abs + os.sep):
+        return os.path.join("~", os.path.relpath(path_abs, home_abs))
+    return path
+
+
+def unique_backup_name(filename, timestamp, existing=()):
+    """衝突しないバックアップ名を作る。
+
+    パス区切りを _ に潰すだけだと /a/b_c と /a_b/c が衝突するので
+    絶対パスのハッシュを付け、既存名と重なれば連番を足す。
+    """
+    import hashlib
+    abs_path = os.path.abspath(filename)
+    digest = hashlib.sha1(abs_path.encode("utf-8")).hexdigest()[:8]
+    safe = filename.replace(os.path.sep, "_").replace(":", "_")
+    base = f"{safe}.{digest}.{timestamp}"
+    name = base + ".bak"
+    taken = set(existing)
+    counter = 1
+    while name in taken:
+        counter += 1
+        name = f"{base}.{counter}.bak"
+    return name

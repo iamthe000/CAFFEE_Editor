@@ -22,11 +22,14 @@ def truncate_to_display_width(s, max_width, tab_width=4):
         return ""
     col = 0
     out = []
-    for char in s:
-        w = char_display_width(char, col, tab_width)
+    for cluster in grapheme_clusters(s):
+        if cluster == "\t":
+            w = char_display_width(cluster, col, tab_width)
+        else:
+            w = cluster_display_width(cluster)
         if col + w > max_width:
             break
-        out.append(char)
+        out.append(cluster)
         col += w
     return "".join(out)
 
@@ -39,9 +42,69 @@ def get_char_width(char):
         return 0
     return 2 if unicodedata.east_asian_width(char) in ('F', 'W') else 1
 
+_SKIN_TONES = {chr(c) for c in range(0x1F3FB, 0x1F400)}
+_ZWJ = "\u200d"
+_VS16 = "\ufe0f"
+
+
+def _is_regional_indicator(char):
+    return "\U0001f1e6" <= char <= "\U0001f1ff"
+
+
+def grapheme_clusters(s):
+    """表示幅計算用の簡易クラスタ分割。
+
+    ZWJ 絵文字 (家族・職業など)、肌色修飾子、国旗 (地域表示子ペア)、
+    VS16、結合文字を1クラスタにまとめる。完全な UAX #29 ではないが、
+    端末で1セル/2セルに描かれる絵文字シーケンスを分断しない。
+    """
+    clusters = []
+    i = 0
+    while i < len(s):
+        start = i
+        if _is_regional_indicator(s[i]) and i + 1 < len(s) \
+                and _is_regional_indicator(s[i + 1]):
+            i += 2
+        else:
+            i += 1
+        # 結合文字・VS・肌色修飾子・キーキャップを取り込む
+        while i < len(s) and (
+                unicodedata.combining(s[i])
+                or unicodedata.category(s[i]) in ("Mn", "Me")
+                or s[i] in _SKIN_TONES):
+            i += 1
+        # ZWJ でつながる後続クラスタも同じ表示単位
+        while i + 1 < len(s) and s[i] == _ZWJ:
+            i += 2
+            while i < len(s) and (
+                    unicodedata.combining(s[i])
+                    or unicodedata.category(s[i]) in ("Mn", "Me")
+                    or s[i] in _SKIN_TONES):
+                i += 1
+        clusters.append(s[start:i])
+    return clusters
+
+
+def cluster_display_width(cluster):
+    """1クラスタの表示幅。ZWJ/国旗/VS16 絵文字は2セル。"""
+    if not cluster:
+        return 0
+    if _ZWJ in cluster:
+        # どれか1つでも絵文字/全角なら全体で2セル
+        return 2 if any(get_char_width(c) == 2 or ord(c) >= 0x2000
+                        for c in cluster if c != _ZWJ) else 1
+    if len(cluster) >= 2 and _is_regional_indicator(cluster[0]):
+        return 2
+    if _VS16 in cluster:
+        return 2
+    # 肌色修飾子は基底文字に吸収される
+    return sum(get_char_width(c) for c in cluster
+               if c not in _SKIN_TONES)
+
+
 def get_string_display_width(s):
-    """文字列の合計表示幅を計算する"""
-    return sum(get_char_width(c) for c in s)
+    """文字列の合計表示幅を計算する (絵文字シーケンス対応)。"""
+    return sum(cluster_display_width(c) for c in grapheme_clusters(s))
 
 def truncate_to_width(s, max_width):
     """文字列を指定された表示幅に切り詰める"""
@@ -54,12 +117,12 @@ def truncate_to_width(s, max_width):
 
     current_width = 0
     end_pos = 0
-    for char in s:
-        char_w = get_char_width(char)
+    for cluster in grapheme_clusters(s):
+        char_w = cluster_display_width(cluster)
         if current_width + char_w > max_width:
             break
         current_width += char_w
-        end_pos += 1
+        end_pos += len(cluster)
     return s[:end_pos] + "…"
 
 def slice_to_width(s, max_width):
@@ -68,12 +131,12 @@ def slice_to_width(s, max_width):
         return ""
     current_width = 0
     end_pos = 0
-    for char in s:
-        char_w = get_char_width(char)
+    for cluster in grapheme_clusters(s):
+        char_w = cluster_display_width(cluster)
         if current_width + char_w > max_width:
             break
         current_width += char_w
-        end_pos += 1
+        end_pos += len(cluster)
     return s[:end_pos]
 
 
@@ -93,12 +156,14 @@ def visible_tail(s, max_width):
     budget = max_width - 1  # 「…」の分
     current_width = 0
     start_pos = len(s)
-    for i in range(len(s) - 1, -1, -1):
-        char_w = get_char_width(s[i])
+    pos = len(s)
+    for cluster in reversed(grapheme_clusters(s)):
+        pos -= len(cluster)
+        char_w = cluster_display_width(cluster)
         if current_width + char_w > budget:
             break
         current_width += char_w
-        start_pos = i
+        start_pos = pos
     return "…" + s[start_pos:]
 
 
@@ -214,14 +279,104 @@ def char_display_width(char, col=0, tab_width=4):
     return get_char_width(char)
 
 def display_width_between(line, start, end, tab_width=4, max_width=None):
-    """line[start:end] の表示幅 (タブは行頭基準のタブストップで計算)。"""
+    """line[start:end] の表示幅 (タブは行頭基準のタブストップで計算)。
+
+    絵文字クラスタは全体で数える。start/end がクラスタ内部を指す
+    場合は、そのクラスタ分を近似として含める。
+    """
     col = 0
     width = 0
-    for i, char in enumerate(line[:end]):
-        w = char_display_width(char, col, tab_width)
-        if i >= start:
+    pos = 0
+    for cluster in grapheme_clusters(line[:end]):
+        if cluster == "\t":
+            w = char_display_width(cluster, col, tab_width)
+        else:
+            w = cluster_display_width(cluster)
+        if pos + len(cluster) > start:
             width += w
             if max_width is not None and width > max_width:
                 return width
         col += w
+        pos += len(cluster)
     return width
+
+
+def visible_window(s, cursor, max_width):
+    """カーソル位置が見えるよう横スクロールした表示文字列を返す。
+
+    戻り値: (表示文字列, カーソルの表示列オフセット)。
+    表示文字列の表示幅は max_width 以内、カーソル列も
+    max_width 以内 (末尾カーソル用の1セルを含む想定で
+    呼び出し側が幅を確保する)。切れた側には「…」を付ける。
+    """
+    cursor = max(0, min(cursor, len(s)))
+    if max_width <= 0:
+        return "", 0
+    if get_string_display_width(s) <= max_width:
+        return s, get_string_display_width(s[:cursor])
+    if max_width == 1:
+        return "…", 0
+    # カーソルより前を最大で窓の 2/3 まで見せ、残りを後ろに回す。
+    # 後ろが短ければ前をさらに広げる。
+    budget = max_width
+    start = cursor
+    width = 0
+    front_budget = max(1, budget * 2 // 3)
+    while start > 0:
+        w = get_char_width(s[start - 1])
+        if width + w > front_budget:
+            break
+        width += w
+        start -= 1
+    end = cursor
+    while end < len(s):
+        w = get_char_width(s[end])
+        if width + w > budget:
+            break
+        width += w
+        end += 1
+    while start > 0:
+        w = get_char_width(s[start - 1])
+        if width + w > budget:
+            break
+        width += w
+        start -= 1
+    visible = s[start:end]
+    cursor_offset = get_string_display_width(s[start:cursor])
+    if start > 0:
+        # 先頭1セルを省略記号に置き換える (幅は増やさない)
+        visible = "…" + visible[1:] if visible else "…"
+        if cursor > start:
+            cursor_offset -= get_char_width(s[start]) - 1
+        cursor_offset = max(1, cursor_offset) if cursor > start else 1
+    if end < len(s):
+        if get_string_display_width(visible) >= budget:
+            visible = slice_to_width(visible, budget - 1) + "…"
+        else:
+            visible = visible + "…"
+    return visible, min(cursor_offset, max_width)
+
+def display_column_to_index(line, column, tab_width=4):
+    """表示列 column に最も近い文字インデックスを返す。
+
+    全角文字の途中 (左半分) を指す場合はその文字の前、右半分以降は
+    その文字の後ろに寄せる。desired_x (表示列) からカーソル位置を
+    決めるために使う。
+    """
+    if column <= 0:
+        return 0
+    col = 0
+    pos = 0
+    for cluster in grapheme_clusters(line):
+        if cluster == "\t":
+            w = char_display_width(cluster, col, tab_width)
+        else:
+            w = cluster_display_width(cluster)
+        if col + w > column:
+            # クラスタ内部: 半分未満なら前、以上なら後ろ
+            if column - col >= (w + 1) // 2 and w > 1:
+                return pos + len(cluster)
+            return pos
+        col += w
+        pos += len(cluster)
+    return len(line)

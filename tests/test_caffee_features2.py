@@ -54,7 +54,7 @@ class TestMinimap(unittest.TestCase):
         self.assertEqual(minimap_rows(["a"], 5, 0), [])
 
     def test_visible_range(self):
-        self.assertEqual(minimap_visible_range(100, 0, 20, 50), (0, 10))
+        self.assertEqual(minimap_visible_range(100, 0, 20, 50), (0, 9))
         start, end = minimap_visible_range(100, 80, 20, 50)
         self.assertEqual((start, end), (40, 49))
         self.assertEqual(minimap_visible_range(0, 0, 20, 50), (0, 0))

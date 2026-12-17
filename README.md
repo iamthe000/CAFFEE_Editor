@@ -25,7 +25,7 @@ caffee            # start with the start screen
 caffee file.py    # or open a file directly
 ```
 
-To update: `pip install caffee --upgrade`. CAFFEE also checks PyPI once a day in the background and shows a notice in the status bar when a newer stable release is out; `:upgrade` then updates it via pip. It stays quiet when you're offline. Set `check_updates` to `false` if you don't want this.
+To update: `pip install caffee --upgrade`. CAFFEE also checks PyPI once a day in the background and shows a notice in the status bar when a newer stable release is out; `:upgrade` then updates it via pip. If the check fails (e.g. you're offline) it says so in the status bar and retries in about an hour instead of waiting a full day. On PEP 668 systems where pip refuses to install into the system Python, `:upgrade` explains the pipx/venv alternatives. Set `check_updates` to `false` if you don't want this.
 
 Startup is a bit slow because it's Python. If that bothers you, compiling with Nuitka helps a lot — see [Nuitka_Step.md](Nuitka_Step.md).
 
@@ -35,10 +35,10 @@ The basics are covered: tabs, syntax highlighting (Python, JS/TS, C/C++, Go, Rus
 
 A few things worth knowing about:
 
-- **File explorer and terminal** — `Ctrl+F` and `Ctrl+N` toggle them. `Esc` or `Shift+↑` takes you back to the editor. The explorer has sorting, wildcard search, and a full-screen mode.
-- **Search** — `Ctrl+W` opens the search UI. All matches are highlighted with a `(current/total)` count; `Enter`/`Ctrl+N` and `Ctrl+P` move between matches, `↑`/`↓` recalls history (kept across sessions). Toggles inside the UI: `Ctrl+R` regex/literal, `Ctrl+S` case-sensitive, `Ctrl+W` whole-word. Whole-word also works for Japanese text and things like `C++` or `-foo`. Replacement supports `\1` backreferences; in regex mode `\n` in the replacement splits the line, in literal mode it stays as two characters. `Ctrl+A` replaces all after showing the count. Search works in read-only tabs and Vim normal mode too (replacing doesn't, in read-only tabs). Patterns that would hang the editor, like `(a+)+$`, are cut off by a time limit instead of freezing everything. Matches are capped at 10,000 in the UI.
-- **Project grep** — `:grep [-r] [-s] [-w] <query>` searches the current directory tree and jumps to the match you pick. Literal and case-insensitive by default. It uses ripgrep to find candidate lines when available and falls back to a Python scan; either way the final matching is done with the Python pattern, so both paths give the same results. `.env*` files, binaries, hidden files, symlinks, `node_modules`, and files over 1MB are skipped. `.gitignore` is not respected. Results cap at 500 matches.
-- **Snippets** — type a trigger word and press Tab (or use `:snippet`). `$1`/`$0` are tabstops, repeated tabstops are mirrored while you type, `$$` gives a literal `$`. There are 186 built-in triggers across 16 languages (listed below), and you can add your own in the `snippets` config. Comment snippets like `todo` adapt to each language's comment syntax.
+- **File explorer and terminal** — `Ctrl+F` and `Ctrl+N` toggle them. `Esc` or `Shift+↑` takes you back to the editor. The explorer has sorting (directories stay first even in descending order), glob wildcard search (`*.py`; no wildcard means substring), `PgUp`/`PgDn`/`Home`/`End`, `Backspace`/`←`/`-` for the parent directory, automatic refresh when the directory changes, and a full-screen mode. Broken symlinks are shown and can be deleted with `d`.
+- **Search** — `Ctrl+W` opens the search UI. All matches are highlighted with a `(current/total)` count; `Enter`/`Ctrl+N` and `Ctrl+P` move between matches, `↑`/`↓` recalls history including the regex/case/whole-word toggles it was recorded with (kept across sessions). Toggles inside the UI: `Ctrl+R` regex/literal, `Ctrl+S` case-sensitive, `Ctrl+W` whole-word. Whole-word also works for Japanese text and things like `C++` or `-foo`. Replacement supports `\1` backreferences; in regex mode `\n` in the replacement splits the line, in literal mode it stays as two characters. `Ctrl+A` replaces all after a confirmation that shows the count, the mode, and `'old' -> 'new'`. Search works in read-only tabs and Vim normal mode too (replacing doesn't, in read-only tabs). Patterns that would hang the editor, like `(a+)+$`, are cut off by a time limit instead of freezing everything. Matches are capped at 10,000 in the UI.
+- **Project grep** — `:grep [-r] [-s] [-w] <query>` searches the current directory tree and jumps to the match you pick. Literal and case-insensitive by default. It uses ripgrep to find candidate lines when available and falls back to a Python scan; either way the final matching and file filtering are done with the Python pattern in path order, so both paths agree (regex dialects that could differ are scanned in Python from the start). Quote a flag-like query to search it literally: `:grep '-r'`. `.env*` files, binaries, hidden files, symlinks, `node_modules`, and files over 1MB are skipped. `.gitignore` is not respected. Results cap at 500 matches.
+- **Snippets** — type a trigger word and press Tab (or use `:snippet`). `$1`/`$0` are tabstops, repeated tabstops are mirrored while you type, `$$` and `\$` give a literal `$`, and `${1|a,b|}` choices expand to the first option. There are 186 built-in triggers across 16 languages (listed below), and you can add your own in the `snippets` config. Comment snippets like `todo` adapt to each language's comment syntax.
 - **Git** — the branch name and file status (`~` modified, `+` new) show in the UI, `Ctrl+D` shows a diff of the current file, and `:blame` opens per-line blame in a read-only tab.
 - **Session restore** — the start screen offers `[^R] Restore Session` to reopen last time's tabs, cursor positions, and pinned tabs (`:restore` does the same from inside the editor). Restoring merges into your current tabs instead of replacing them, so unsaved work isn't thrown away. `session_restore` in the config: `true` (default, offer it on the start screen), `"auto"` (restore on startup when no file is given), `false` (don't save or restore).
 - **Open a whole directory** — `:openall` opens every file in the current directory as a tab (`:openall <dir>` for another directory, `-r` to recurse). Hidden files, `.env*`, binaries, symlinks, and files over 1MB are skipped, as are `node_modules` and similar when recursing. Files already open aren't duplicated, and it asks first when there are more than 50. In the file explorer, `A` opens everything in the selected directory.
@@ -113,7 +113,8 @@ The breadcrumb bar shows the file path and the function/class you're in. If you 
 | `close` | `q` | Close the tab |
 | `quit` | `qa` | Exit (asks about unsaved files) |
 | `new` | | New empty tab |
-| `set <key> <val>` | | Change a setting, e.g. `set tab_width 2`. `set <key>` shows the current value |
+| `set <key> <val>` | | Change a setting, e.g. `set tab_width 2` or `set colors.header_bg RED`. `set <key>` shows the current value |
+| `reload` | | Reload setting.json |
 | `find [query]` | | Search. Backslashes are kept (`find \d+`); quote queries with spaces |
 | `replace [old [new]]` | | Open the replace UI. Omitting `<new>` clears the old replacement; `replace <old> ""` deletes |
 | `replaceall <old> <new>` | | Replace all, with a confirmation. `<new>` is required (`""` deletes). No arguments = use the search UI state |
@@ -181,17 +182,17 @@ Settings live in `~/.caffee_setting/setting.json`. Edit it directly, or use the 
 
 Options you'll most likely touch:
 
-- `session_restore` — `true` (offer on the start screen), `"auto"`, or `false`
+- `session_restore` — `true` (offer on the start screen), `"auto"`, or `false`; in the settings manager, Space cycles manual/auto/off
 - `show_minimap` / `minimap_width` — minimap on/off and width (minimum 2)
 - `snippets` — `{"common": {trigger: body}, "<language>": {...}}`; language entries win over common ones
 - `vim_mode` — modal editing; `:set vim_mode true` applies immediately
 - `autosave` / `autosave_interval` — off by default, interval in seconds
 - `auto_close_brackets`, `enable_predictive_text`, `auto_indent` — the usual editing helpers
-- `check_updates` — the daily PyPI check
+- `check_updates` — the PyPI check (daily on success; failures are reported and retried after about an hour)
 - `keep_search_highlight` — leave match highlights up after closing search
 - `explorer_show_details` — file size and date in the explorer
 - `displayed_keybindings` — which keys show in the footer bar
-- `colors` — UI colors
+- `colors` — UI colors; change one with `:set colors.header_bg RED` (the settings manager has no colors entry), then save with Settings `^O` or edit setting.json
 
 Numeric values are clamped to sane ranges, so a typo won't break startup.
 

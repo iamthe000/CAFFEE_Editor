@@ -277,7 +277,7 @@ class TestMinimapFeatures(unittest.TestCase):
         self.assertEqual(minimap_visible_range(3, 0, 20, 20), (0, 2))
 
     def test_visible_range_proportional(self):
-        self.assertEqual(minimap_visible_range(100, 0, 20, 50), (0, 10))
+        self.assertEqual(minimap_visible_range(100, 0, 20, 50), (0, 9))
         start, end = minimap_visible_range(100, 80, 20, 50)
         self.assertLessEqual(start, end)
         self.assertLessEqual(end, 49)
