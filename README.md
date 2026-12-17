@@ -78,14 +78,14 @@
 - **Plugin System** - Extend functionality with custom Python scripts.
 - **Atomic File Saving** - Safe file operations with automatic backup creation.
 - **Undo/Redo** - Comprehensive history management with configurable limits.
-- **Session Restore** - The start screen offers `[^R] Restore Session` to reopen the tabs, cursor positions, and pinned state from your last session. `session_restore`: `true` (default) saves the session and offers restore on the start screen, `"auto"` restores automatically on startup, `false` disables saving and restoring.
+- **Session Restore** - The start screen offers `[^R] Restore Session` to reopen the tabs, cursor positions, and pinned state from your last session (`:restore` does the same from the editor). Restoring merges into your current tabs, so unsaved tabs are kept and already-open files are not duplicated. Until you restore or start working (open/edit a file), session saving is paused so the previous session is not overwritten. `session_restore`: `true` (default) saves the session and offers restore on the start screen, `"auto"` restores automatically on startup when no file is given (with a file argument, use `:restore`), `false` disables saving and restoring (also via `:set session_restore auto`).
 - **Recent Files** - Shown on the start screen (number keys to open), or via the `:recent` command.
 - **Line Duplicate/Move** - `Alt+Up/Down` moves a line, `Alt+Shift+Up/Down` duplicates it (`:dup` / `:moveup` / `:movedown` also work).
 - **Character Count** - Total and selected character counts in the status bar.
 - **Autosave** - Periodically saves modified tabs (`autosave` / `autosave_interval`, off by default).
 - **Bracket Support** - Auto-closing brackets/quotes and matching-bracket highlighting.
 - **Fuzzy File Open** - Open files by fuzzy name search with `:ff`.
-- **Snippets** - Expand trigger words with Tab (or `:snippet`), with `$1`/`$0` tabstops. Customizable via the `snippets` config. Built-in triggers by language:
+- **Snippets** - Expand trigger words with Tab (or `:snippet`), with `$1`/`$0` tabstops. Repeated tabstops are mirrored (editing the `for` loop variable updates every occurrence), `$$` inserts a literal `$`, and hyphenated custom triggers (e.g. `my-snip`) work. Snippet expansion takes priority over predictive text on Tab, and triggers do not expand in the middle of a word. The common comment snippets (`todo`, etc.) use each language's comment syntax (`//`, `/* */`, `<!-- -->`, `--`, `#`). Customizable via the `snippets` config (`{"common": {"my-snip": "hello $0"}, "python": {...}}`). Built-in triggers by language:
   - **common**: `todo`, `fixme`, `note`, `hack`, `license`, `date`, `sep`
   - **python**: `def`, `class`, `ifmain`, `for`, `try`, `while`, `with`, `imp`, `from`, `print`, `lambda`, `listcomp`, `dictcomp`, `dataclass`, `property`, `if`, `elif`, `main`
   - **javascript**: `func`, `arrow`, `clog`, `for`, `forof`, `foreach`, `if`, `try`, `class`, `imp`, `exp`, `async`, `fetch`, `addevent`, `qs`, `qsa`, `promise`, `map`
@@ -100,14 +100,16 @@
   - **java**: `main`, `class`, `method`, `for`, `foreach`, `if`, `try`, `sout`, `scanner`, `arraylist`
   - **rust**: `main`, `func`, `for`, `if`, `match`, `struct`, `impl`, `println`, `let`, `letmut`
   - **ruby**: `def`, `class`, `if`, `each`, `puts`, `require`, `begin`, `attr`
-- **Minimap** - Overview of the whole buffer on the right edge (`show_minimap`, toggle with `:minimap`).
+  - **markdown**: `link`, `img`, `code`, `table`, `h1`, `quote`, `task`, `bold`
+  - **makefile**: `all`, `target`, `phony`, `var`, `clean`, `test`
+- **Minimap** - Overview of the whole buffer on the right edge (`show_minimap`, toggle with `:minimap`; the toggle is saved to `setting.json`).
 - **Tab Pinning/Reordering** - `:pin` to pin a tab (asks before closing), `:tabmove <position>` / `:moveleft` / `:moveright` to reorder.
 - **Regex Search** - Toggle regex/literal in the search UI with `Ctrl+R`; replacements support `\1` backreferences.
 - **Search Highlight & Count** - All matches are highlighted (current match in a different color) with a `(current/total)` count in the search UI. `Enter`/`Ctrl+N` jumps to the next match, `Ctrl+P` to the previous (wraps around). `↑`/`↓` recalls search history (kept across sessions). Closing search clears the highlight unless `keep_search_highlight` is set.
 - **Search Toggles** - In the search UI: `Ctrl+R` regex/literal, `Ctrl+S` case-sensitive, `Ctrl+W` whole-word. Replacing one by one is `Enter` in the replace field; `Ctrl+A` replaces all after a confirmation showing the match count (`:replaceall <old> <new>` also works).
-- **Project Grep** - `:grep [-r] [-s] [-w] <query>` searches the current directory tree and jumps to the chosen match. Literal and case-insensitive by default; `-r` regex, `-s` case-sensitive, `-w` whole-word. Uses ripgrep when available (respects `.gitignore`), otherwise a Python scan. `.env*` files, binaries, hidden directories, and files over 1MB are excluded; results are capped at 500.
+- **Project Grep** - `:grep [-r] [-s] [-w] <query>` searches the current directory tree and jumps to the chosen match. Literal and case-insensitive by default; `-r` regex, `-s` case-sensitive, `-w` whole-word. Uses ripgrep when available, otherwise a Python scan (same policy: hidden files included, `.gitignore` not respected). `.env*` files, `.git/`, binaries, and files over 1MB are excluded; results are capped at 500.
 - **Git Blame** - `:blame` shows per-line last change (hash, author, date) in a read-only tab.
-- **Update Check** - On startup, checks PyPI in the background (at most once a day) and shows a status-bar notice when a newer stable release is available; run `:upgrade` (Ctrl+P) to update via pip. Silent when offline; disable with the `check_updates` config.
+- **Update Check** - On startup, checks PyPI in the background (at most once a day) and shows a status-bar notice when a newer stable release is available; run `:upgrade` (Ctrl+P) to update via pip (not available in the standalone binary). In replace text, `\n` inserts a line break and `\t` a tab. Silent when offline; disable with the `check_updates` config.
 
 ---
 
@@ -199,7 +201,10 @@ Press `Ctrl+P` to enter Command Mode, then type a command and press Enter.
 | `close` | `q` | Close the current tab. |
 | `quit` | `qa` | Exit the editor (prompts for unsaved files). |
 | `new` | | Create a new empty tab. |
-| `set <key> <val>` | | Change a setting (e.g., `set tab_width 2`). |
+| `set <key> <val>` | | Change a setting (e.g., `set tab_width 2`, `set vim_mode true`, `set session_restore auto`). `set <key>` shows the current value. |
+| `snippet [name]` | | Expand a snippet (list if no name). |
+| `minimap` | | Toggle the minimap (saved to `setting.json`). |
+| `restore` | | Restore the previous session, merging into current tabs. |
 | `undo` | | Undo the last action. |
 | `redo` | | Redo the last undone action. |
 | `goto <line>` | | Jump to the specified line number. |
@@ -236,6 +241,12 @@ User settings are stored in `~/.caffee_setting/setting.json`. You can edit this 
   "auto_indent": true,
   "backup_count": 5,
   "enable_predictive_text": true,
+  "session_restore": true,
+  "show_minimap": false,
+  "snippets": {
+    "common": {"my-snip": "hello $0"},
+    "python": {"def": "def ${1:name}(${2:args}):\n    $0"}
+  },
   
   "templates": {
     "python": "def main():\\n    print(\"Hello, world!\")\\n\\nif __name__ == \"__main__\":\\n    main()",
@@ -262,6 +273,10 @@ User settings are stored in `~/.caffee_setting/setting.json`. You can edit this 
 ### Key Configuration Options
 - **`auto_indent`**: Enable/disable automatic indentation.
 - **`enable_predictive_text`**: Enable/disable auto-completion suggestions.
+- **`session_restore`**: `true` (offer restore on the start screen), `"auto"` (restore on startup), or `false` (no saving/restoring).
+- **`show_minimap` / `minimap_width`**: Minimap visibility (toggled with `:minimap`, saved) and width (minimum 2).
+- **`snippets`**: Custom snippets as `{"common": {trigger: body}, "<language>": {...}}`; language entries override common ones.
+- **`vim_mode`**: Modal editing; `:set vim_mode true` applies immediately. Numeric settings are clamped to safe ranges.
 - **`explorer_show_details`**: Show file size and modification date in the explorer.
 - **`displayed_keybindings`**: Customize which keybindings appear in the footer bar.
 - **`colors`**: Comprehensive color customization for all UI elements.

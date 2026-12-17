@@ -80,14 +80,14 @@
 - **プラグインシステム** - カスタムPythonスクリプトによる機能拡張。
 - **アトミックなファイル保存** - 自動バックアップ作成を伴う安全なファイル保存。
 - **Undo/Redo** - 設定可能な制限付きの包括的な履歴管理。
-- **セッション復元** - スタート画面の `[^R] Restore Session` で前回のタブ・カーソル位置・ピン状態を復元。`session_restore`: `true` (デフォルト) は保存してスタート画面で選択復元、`"auto"` は起動時に自動復元、`false` は保存も復元もしない。
+- **セッション復元** - スタート画面の `[^R] Restore Session` で前回のタブ・カーソル位置・ピン状態を復元（エディタ内では `:restore`）。復元は現在のタブへマージされるため、未保存タブは残り、開いているファイルは重複しない。復元するか、ファイルを開く/編集するまではセッション保存を止めて前回セッションを上書きしない。`session_restore`: `true` (デフォルト) は保存してスタート画面で選択復元、`"auto"` はファイル指定なしの起動時に自動復元（ファイル指定時は `:restore`）、`false` は保存も復元もしない（`:set session_restore auto` でも変更可）。
 - **最近開いたファイル** - スタート画面に履歴を表示し、数字キーで開ける。`:recent` コマンドでも選択可能。
 - **行の複製・移動** - `Alt+↑/↓` で行を移動、`Alt+Shift+↑/↓` で複製 (`:dup` / `:moveup` / `:movedown` も可)。
 - **文字数カウント** - ステータスバーに総文字数と選択範囲の文字数を表示。
 - **自動保存** - 一定間隔で変更のあるタブを保存 (`autosave` / `autosave_interval`、デフォルトOFF)。
 - **括弧サポート** - 括弧・クォートの自動クローズと、対応する括弧のハイライト。
 - **ファジーファイルオープン** - `:ff` でファイル名のあいまい検索から開く。
-- **スニペット** - トリガー語＋Tabで展開（`:snippet` でも可）。`$1`/`$0` タブストップ対応。configの `snippets` でカスタム定義可能。言語別の組み込みトリガー:
+- **スニペット** - トリガー語＋Tabで展開（`:snippet` でも可）。`$1`/`$0` タブストップ対応で、同じ番号の出現はミラー同期する（`for` のループ変数を編集すると全出現が変わる）。`$$` はリテラルの `$`、ハイフン入りトリガー（`my-snip` 等）も可。Tabでは予測テキストよりスニペット展開を優先し、単語の途中では展開しない。commonのコメント系スニペット（`todo` 等）は言語のコメント記法（`//`、`/* */`、`<!-- -->`、`--`、`#`）に合わせて展開される。configの `snippets`（`{"common": {"my-snip": "hello $0"}, "python": {...}}`）でカスタム定義可能。言語別の組み込みトリガー:
   - **common**: `todo`, `fixme`, `note`, `hack`, `license`, `date`, `sep`
   - **python**: `def`, `class`, `ifmain`, `for`, `try`, `while`, `with`, `imp`, `from`, `print`, `lambda`, `listcomp`, `dictcomp`, `dataclass`, `property`, `if`, `elif`, `main`
   - **javascript**: `func`, `arrow`, `clog`, `for`, `forof`, `foreach`, `if`, `try`, `class`, `imp`, `exp`, `async`, `fetch`, `addevent`, `qs`, `qsa`, `promise`, `map`
@@ -102,12 +102,14 @@
   - **java**: `main`, `class`, `method`, `for`, `foreach`, `if`, `try`, `sout`, `scanner`, `arraylist`
   - **rust**: `main`, `func`, `for`, `if`, `match`, `struct`, `impl`, `println`, `let`, `letmut`
   - **ruby**: `def`, `class`, `if`, `each`, `puts`, `require`, `begin`, `attr`
-- **ミニマップ** - 右端に全体の縮小表示（`show_minimap`、`:minimap` で切替）。
+  - **markdown**: `link`, `img`, `code`, `table`, `h1`, `quote`, `task`, `bold`
+  - **makefile**: `all`, `target`, `phony`, `var`, `clean`, `test`
+- **ミニマップ** - 右端に全体の縮小表示（`show_minimap`、`:minimap` で切替。切替は `setting.json` に保存される）。
 - **タブのピン留め・並び替え** - `:pin` でピン留め（閉じる際に確認）、`:tabmove <位置>` / `:moveleft` / `:moveright` で並び替え。
 - **正規表現検索** - 検索UIで `Ctrl+R` により正規表現/リテラルを切替。置換では `\1` 等の後方参照に対応。
 - **検索ハイライトと件数** - 全マッチをハイライト（現在のマッチは別色）し、検索UIに `(現在/総件数)` を表示。`Enter`/`Ctrl+N` で次のマッチ、`Ctrl+P` で前のマッチへジャンプ（回り込み）。`↑`/`↓` で検索履歴を呼び出し（セッションをまたいで保持）。検索を閉じるとハイライトは解除される（`keep_search_highlight` 設定で保持可能）。
 - **検索トグル** - 検索UIで `Ctrl+R` 正規表現/リテラル、`Ctrl+S` 大文字小文字区別、`Ctrl+W` 単語単位。1件ずつの置換は置換フィールドで `Enter`、一括置換は件数確認付きの `Ctrl+A`（`:replaceall <旧> <新>` でも可）。
-- **ファイル横断検索** - `:grep [-r] [-s] [-w] <語>` でカレントディレクトリ以下を検索し、選んだマッチへジャンプ。デフォルトはリテラル・大文字小文字を区別しない。`-r` 正規表現、`-s` 大文字小文字区別、`-w` 単語単位。ripgrep があれば使用（`.gitignore` 尊重）、なければ Python 走査。`.env*`・バイナリ・隠しディレクトリ・1MB超ファイルは除外、結果は500件まで。
+- **ファイル横断検索** - `:grep [-r] [-s] [-w] <語>` でカレントディレクトリ以下を検索し、選んだマッチへジャンプ。デフォルトはリテラル・大文字小文字を区別しない。`-r` 正規表現、`-s` 大文字小文字区別、`-w` 単語単位。ripgrep があれば使用、なければ Python 走査（方針は共通: 隠しファイル含む、`.gitignore` は尊重しない）。`.env*`・`.git/`・バイナリ・1MB超ファイルは除外、結果は500件まで。
 - **Git blame** - `:blame` で行ごとの最終変更（ハッシュ・作者・日付）を読み取り専用タブに表示。
 - **アップデート確認** - 起動時にバックグラウンドでPyPIを確認し（1日1回まで）、新しい正式版があればステータスバーに通知し、`:upgrade`（Ctrl+P）でpip経由の更新が可能。オフライン時は無言。configの `check_updates` で無効化可能。
 
@@ -201,7 +203,10 @@ pip install caffee --upgrade
 | `close` | `q` | 現在のタブを閉じる。 |
 | `quit` | `qa` | エディタを終了する（未保存のファイルは確認）。 |
 | `new` | | 新しい空のタブを作成する。 |
-| `set <key> <val>` | | 設定を変更する (例: `set tab_width 2`)。 |
+| `set <key> <val>` | | 設定を変更する (例: `set tab_width 2`、`set vim_mode true`、`set session_restore auto`)。`set <key>` で現在値を表示。 |
+| `snippet [name]` | | スニペットを展開する（名前なしで一覧）。 |
+| `minimap` | | ミニマップを切り替える（`setting.json` に保存）。 |
+| `restore` | | 前回セッションを現在のタブへマージ復元する。 |
 | `undo` | | 最後の操作を取り消す。 |
 | `redo` | | 取り消した操作をやり直す。 |
 | `goto <line>` | | 指定した行番号にジャンプする。 |
@@ -237,6 +242,12 @@ pip install caffee --upgrade
   "auto_indent": true,
   "backup_count": 5,
   "enable_predictive_text": true,
+  "session_restore": true,
+  "show_minimap": false,
+  "snippets": {
+    "common": {"my-snip": "hello $0"},
+    "python": {"def": "def ${1:name}(${2:args}):\n    $0"}
+  },
   
   "templates": {
     "python": "def main():\\n    print(\"Hello, world!\")\\n\\nif __name__ == \"__main__\":\\n    main()",
@@ -263,6 +274,10 @@ pip install caffee --upgrade
 ### 主な設定オプション
 - **`auto_indent`**: 自動インデントの有効/無効。
 - **`enable_predictive_text`**: 自動補完候補の有効/無効。
+- **`session_restore`**: `true`（スタート画面で選択復元）、`"auto"`（起動時に自動復元）、`false`（保存も復元もしない）。
+- **`show_minimap` / `minimap_width`**: ミニマップの表示（`:minimap` で切替・保存）と幅（最小2）。
+- **`snippets`**: `{"common": {トリガー: 本文}, "<言語>": {...}}` 形式のカスタムスニペット。言語固有が common を上書きする。
+- **`vim_mode`**: モーダル編集。`:set vim_mode true` で即時反映される。数値設定は安全な範囲にクランプされる。
 - **`explorer_show_details`**: エクスプローラーでファイルサイズと更新日時を表示。
 - **`displayed_keybindings`**: フッターバーに表示するキーバインドをカスタマイズ。
 - **`colors`**: すべてのUI要素の包括的な色カスタマイズ。

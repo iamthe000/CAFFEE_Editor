@@ -85,9 +85,12 @@ class EditorDrawMixin:
                         pass
         sel_range = self.get_selection_range()
         search_by_line = {}
+        _vis_lo = self.scroll_offset
+        _vis_hi = self.scroll_offset + edit_h
         for idx, (res_y, s0, e0) in enumerate(getattr(self, "search_results", []) or []):
-            search_by_line.setdefault(res_y, []).append(
-                (s0, e0, idx == self.active_search_idx))
+            if _vis_lo <= res_y < _vis_hi:
+                search_by_line.setdefault(res_y, []).append(
+                    (s0, e0, idx == self.active_search_idx))
         tab_width = self.config.get("tab_width", 4)
         if not isinstance(tab_width, int) or tab_width < 1:
             tab_width = 4
@@ -123,7 +126,9 @@ class EditorDrawMixin:
                 display_line = line[col_offset : col_offset + max_content_width]
 
                 # --- シンタックスハイライト (全体に対して計算し、表示時にシフト) ---
-                line_attrs = [ATTR_NORMAL] * len(line)
+                # 属性は表示範囲分だけ確保する (長い行の全走査回避)
+                _attr_len = min(len(line), col_offset + max_content_width + 2)
+                line_attrs = [ATTR_NORMAL] * _attr_len
 
                 if is_diff_view:
                     if line.startswith('+'):
@@ -135,7 +140,7 @@ class EditorDrawMixin:
                         line_attrs = [ATTR_STRING] * len(line)
 
                 for pattern, pat_attr in syntax_patterns:
-                    for match in pattern.finditer(line):
+                    for match in pattern.finditer(line[:_attr_len]):
                         for j in range(match.start(), min(match.end(), len(line_attrs))):
                             line_attrs[j] = pat_attr
 
@@ -163,9 +168,14 @@ class EditorDrawMixin:
                 run_attr = None
 
                 def flush_run():
+                    nonlocal run_attr, run_x
                     if run_text:
                         self.safe_addstr(draw_y, run_x, "".join(run_text), run_attr)
                         run_text.clear()
+                    # 次のrunは新しい位置・属性で始める (タブ後の
+                    # 文字が古いrun_xに上書きされる回帰の防止)
+                    run_attr = None
+                    run_x = current_screen_x
 
                 tab_width = self.config.get("tab_width", 4)
                 if not isinstance(tab_width, int) or tab_width < 1:
@@ -245,19 +255,24 @@ class EditorDrawMixin:
         search_label = f"Search {toggles} {count_label}: "
         replace_label = "Replace: "
 
-        # 検索ボックス
-        self.safe_addstr(start_y, 0, " " * self.width, curses.color_pair(19))
-        self.safe_addstr(start_y, 0, search_label, curses.color_pair(19))
-        self.safe_addstr(start_y, len(search_label), self.search_query, curses.color_pair(19))
-        if self.search_input_focused == "search":
-            self.safe_addstr(start_y, len(search_label) + len(self.search_query), "_", curses.color_pair(19) | curses.A_BLINK)
-
-        # 置換ボックス
-        self.safe_addstr(start_y + 1, 0, " " * self.width, curses.color_pair(19))
-        self.safe_addstr(start_y + 1, 0, replace_label, curses.color_pair(19))
-        self.safe_addstr(start_y + 1, len(replace_label), self.replace_query, curses.color_pair(19))
-        if self.search_input_focused == "replace":
-            self.safe_addstr(start_y + 1, len(replace_label) + len(self.replace_query), "_", curses.color_pair(19) | curses.A_BLINK)
+        from caffee_text import get_string_display_width as _dw
+        def _field(y, label, text, focused):
+            self.safe_addstr(y, 0, " " * self.width, curses.color_pair(19))
+            self.safe_addstr(y, 0, label, curses.color_pair(19))
+            avail = max(1, self.width - _dw(label) - 1)
+            # 長文は末尾が見えるよう横スクロールする
+            shown = text
+            while shown and _dw(shown) > avail:
+                shown = shown[1:]
+            self.safe_addstr(y, _dw(label), shown, curses.color_pair(19))
+            if focused:
+                self.safe_addstr(
+                    y, _dw(label) + _dw(shown), "_",
+                    curses.color_pair(19) | curses.A_BLINK)
+        _field(start_y, search_label, self.search_query,
+               self.search_input_focused == "search")
+        _field(start_y + 1, replace_label, self.replace_query,
+               self.search_input_focused == "replace")
 
         # キー案内（右端、幅が足りる場合のみ）
         hint = "Enter:next ^P:prev ^R:regex ^S:case ^W:word ^A:all"
@@ -419,13 +434,27 @@ class EditorDrawMixin:
         self.safe_addstr(breadcrumb_y, 0, f" {truncate_to_width(breadcrumb_text, self.width - 2)}", breadcrumb_attr)
 
     def _draw_minimap(self):
-        """右端にバッファ全体の縮小表示を描く。"""
+        """右端にバッファ全体の縮小表示を描く。
+
+        エクスプローラー/ターミナルにフォーカス中も描く (編集領域の
+        右に空白帯が残らないように)。全画面ペインでは
+        _minimap_width() が 0 を返すので描かない。
+        """
         width = self._minimap_width()
-        if width <= 0 or self.active_pane != 'editor':
+        if width < 2:
             return
         edit_y, edit_x, edit_h, edit_w = self.get_edit_rect()
-        map_x = self.width - width
-        rows = minimap_rows(self.buffer.lines, edit_h, width - 1)
+        map_x = max(0, self.width - width)
+        _mm_key = (id(self.buffer), len(self.buffer.lines),
+                   sum(map(len, self.buffer.lines)), edit_h, width)
+        if getattr(self, "_minimap_cache_key", None) == _mm_key:
+            rows = list(self._minimap_cache_rows)
+        else:
+            rows = minimap_rows(self.buffer.lines, edit_h, width - 1)
+            self._minimap_cache_key = _mm_key
+            self._minimap_cache_rows = list(rows)
+        if len(rows) < edit_h:
+            rows = rows + [""] * (edit_h - len(rows))
         vis_start, vis_end = minimap_visible_range(
             len(self.buffer.lines), self.scroll_offset, edit_h, edit_h)
         for i in range(edit_h):

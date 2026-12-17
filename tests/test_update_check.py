@@ -152,8 +152,8 @@ class TestUpgradeCommand(unittest.TestCase):
     def test_build_command(self):
         self.assertEqual(
             build_upgrade_command("/usr/bin/python3"),
-            ["/usr/bin/python3", "-m", "pip", "install",
-             "--upgrade", "caffee"])
+            ["/usr/bin/python3", "-m", "pip", "install", "--no-input",
+             "--disable-pip-version-check", "--upgrade", "caffee"])
 
     def test_build_command_defaults_to_sys_executable(self):
         self.assertEqual(build_upgrade_command()[0], sys.executable)

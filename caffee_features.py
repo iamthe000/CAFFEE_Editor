@@ -202,14 +202,14 @@ def _load_json(path, default):
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # JSON破損・不正UTF-8含む
         return default
 
 
 def _save_json(path, data):
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
+        tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
         os.replace(tmp, path)
@@ -240,29 +240,91 @@ def session_restore_mode(value):
     return "manual"
 
 
+def normalize_session_restore_value(value):
+    """session_restore を保存用の正規形 (True / "auto" / False) にする。
+
+    sanitize_config・:set・設定画面で同じ正規化を使うための共通処理。
+    解釈できない値は None を返す (呼び出し側でデフォルト/エラーにする)。
+    """
+    if value is True:
+        return True
+    if value is False:
+        return False
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v == "auto":
+            return "auto"
+        if v in ("manual", "true", "on", "yes", "1"):
+            return True
+        if v in ("off", "false", "no", "0", "none"):
+            return False
+    return None
+
+
+def _nearest_kept_index(kept_orig_indices, orig_active):
+    """除外された active の代わりに、最も近い残存タブの位置を返す。
+
+    kept_orig_indices は残ったタブの元インデックスのリスト。
+    active 自身が残っていればそれ、なければ直後の残存タブ、
+    それもなければ最後の残存タブを選ぶ。
+    """
+    if not kept_orig_indices:
+        return 0
+    if not isinstance(orig_active, int) or isinstance(orig_active, bool):
+        orig_active = 0
+    for pos, orig in enumerate(kept_orig_indices):
+        if orig >= orig_active:
+            return pos
+    return len(kept_orig_indices) - 1
+
+
 def save_session(path, tabs, active_idx):
     """開いているタブ (ファイル名とカーソル位置) を保存する。
 
     tabs は {"filename", "cursor_y", "cursor_x", "scroll_offset"} の
-    dict のリスト。ファイル名のないタブは保存しない。
+    dict のリスト。ファイル名のないタブは保存しない。ファイル名は
+    絶対パスで保存する (次回起動時のカレントディレクトリに依存しない)。
+    同じファイルの重複タブは先のものを残す。active タブが保存対象外
+    (無名・疑似ファイル・重複) の場合は最も近い残存タブを active にする。
     """
     kept = []
-    new_active = 0
+    kept_orig = []
+    seen = {}
+    forced_active = None
     for i, t in enumerate(tabs):
-        fn = t.get("filename")
-        if not fn or "://" in fn:
+        if not isinstance(t, dict):
             continue
-        if i == active_idx:
-            new_active = len(kept)
-        kept.append(t)
-    data = {"tabs": kept, "active_idx": new_active}
+        fn = t.get("filename")
+        if not isinstance(fn, str) or not fn or "://" in fn:
+            continue
+        abs_fn = os.path.abspath(fn)
+        if abs_fn in seen:
+            if i == active_idx:
+                forced_active = seen[abs_fn]
+            continue
+        seen[abs_fn] = len(kept)
+        entry = dict(t)
+        entry["filename"] = abs_fn
+        for key in ("cursor_y", "cursor_x", "scroll_offset"):
+            v = entry.get(key, 0)
+            entry[key] = max(0, v) if isinstance(v, int) \
+                and not isinstance(v, bool) else 0
+        entry["pinned"] = bool(entry.get("pinned", False))
+        kept.append(entry)
+        kept_orig.append(i)
+    data = {"tabs": kept,
+            "active_idx": forced_active if forced_active is not None
+            else _nearest_kept_index(kept_orig, active_idx)}
     return _save_json(path, data)
 
 
 def load_session(path):
     """保存されたセッションを返す。なければ None。
 
-    存在しないファイルのタブは除外する。
+    存在しないファイルのタブは除外する。active タブが除外された場合は
+    最も近い残存タブ (直後、なければ最後) を active にする。相対パスで
+    保存された旧セッションは現在のカレントディレクトリ基準で解決し、
+    絶対パスに直して返す。
     """
     data = _load_json(path, None)
     if not isinstance(data, dict):
@@ -271,7 +333,9 @@ def load_session(path):
     if not isinstance(raw, list):
         return None
     tabs = []
-    active = 0
+    kept_orig = []
+    seen = {}
+    forced_active = None
     orig_active = data.get("active_idx", 0)
     for i, t in enumerate(raw):
         if not isinstance(t, dict):
@@ -281,19 +345,25 @@ def load_session(path):
             continue
         if not os.path.isfile(fn):
             continue
-        if i == orig_active:
-            active = len(tabs)
+        abs_fn = os.path.abspath(fn)
+        if abs_fn in seen:
+            if i == orig_active:
+                forced_active = seen[abs_fn]
+            continue
+        seen[abs_fn] = len(tabs)
         # カーソル位置などが型違いでも落ちないよう正規化する
-        entry = {"filename": fn}
+        entry = {"filename": abs_fn}
         for key in ("cursor_y", "cursor_x", "scroll_offset"):
             v = t.get(key, 0)
-            entry[key] = v if isinstance(v, int) and not isinstance(v, bool) else 0
+            entry[key] = max(0, v) if isinstance(v, int) \
+                and not isinstance(v, bool) else 0
         entry["pinned"] = bool(t.get("pinned", False))
         tabs.append(entry)
+        kept_orig.append(i)
     if not tabs:
         return None
-    if not (0 <= active < len(tabs)):
-        active = 0
+    active = forced_active if forced_active is not None \
+        else _nearest_kept_index(kept_orig, orig_active)
     return {"tabs": tabs, "active_idx": active}
 
 
@@ -427,7 +497,7 @@ DEFAULT_SNIPPETS = {
         "echo": "echo $0;",
         "vardump": "var_dump($0);",
         "method": "public function ${1:name}(${2:args}) {\n    $0\n}",
-        "array": "$${1:arr} = [\n    ${2:key} => $0,\n];",
+        "array": "$$${1:arr} = [\n    ${2:key} => $0,\n];",
         "pdo": "$pdo = new PDO(\"mysql:host=${1:localhost};dbname=${2:db};charset=utf8mb4\", ${3:$user}, ${4:$pass});\n$0",
         "php": "<?php\n$0",
     },
@@ -506,7 +576,7 @@ DEFAULT_SNIPPETS = {
         "match": "match ${1:value} {\n    ${2:pattern} => $0,\n    _ => {}\n}",
         "struct": "struct ${1:Name} {\n    ${2:field}: ${3:String},\n}$0",
         "impl": "impl ${1:Name} {\n    fn ${2:new}() -> Self {\n        $0\n    }\n}",
-        "println": "println!(\"${1:{}}\", $0);",
+        "println": "println!(\"${1:\\{\\}}\", $0);",
         "let": "let ${1:name} = $0;",
         "letmut": "let mut ${1:name} = $0;",
     },
@@ -520,72 +590,282 @@ DEFAULT_SNIPPETS = {
         "begin": "begin\n  $1\nrescue ${2:StandardError} => e\n  $0\nend",
         "attr": "attr_accessor :${1:name}$0",
     },
+    "markdown": {
+        "link": "[${1:text}](${2:url})$0",
+        "img": "![${1:alt}](${2:src})$0",
+        "code": "```${1:lang}\n$0\n```",
+        "table": "| ${1:head} | ${2:head} |\n| --- | --- |\n| $0 |  |",
+        "h1": "# ${1:title}\n\n$0",
+        "quote": "> $0",
+        "task": "- [ ] $0",
+        "bold": "**${1:text}**$0",
+    },
+    "makefile": {
+        "all": "all: ${1:target}\n$0",
+        "target": "${1:target}:\n\t$0",
+        "phony": ".PHONY: ${1:all}\n$0",
+        "var": "${1:CC} = ${2:gcc}$0",
+        "clean": "clean:\n\trm -f ${1:*.o}$0",
+        "test": "test:\n\t${1:pytest}$0",
+    },
 }
 
 # 拡張子 -> スニペットの言語キー
 SNIPPET_LANGUAGE_BY_EXT = {
-    ".py": "python",
-    ".js": "javascript", ".mjs": "javascript", ".ts": "javascript",
-    ".jsx": "javascript", ".tsx": "javascript", ".cjs": "javascript",
+    ".py": "python", ".pyi": "python", ".pyw": "python",
+    ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".ts": "javascript", ".mts": "javascript", ".cts": "javascript",
+    ".jsx": "javascript", ".tsx": "javascript",
     ".go": "go",
     ".rs": "rust",
     ".c": "c", ".h": "c",
-    ".cpp": "cpp", ".cc": "cpp", ".hpp": "cpp",
+    ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp", ".hpp": "cpp",
+    ".hh": "cpp", ".hxx": "cpp",
     ".java": "java",
     ".rb": "ruby",
     ".php": "php",
     ".lua": "lua",
     ".sh": "shell", ".bash": "shell", ".zsh": "shell",
-    ".html": "html", ".htm": "html",
-    ".css": "css", ".scss": "css",
+    ".html": "html", ".htm": "html", ".vue": "html",
+    ".css": "css", ".scss": "css", ".sass": "css", ".less": "css",
+    ".md": "markdown", ".markdown": "markdown",
+    ".mk": "makefile",
 }
+
+# 拡張子を持たないファイル名 -> スニペットの言語キー
+SNIPPET_LANGUAGE_BY_FILENAME = {
+    "Makefile": "makefile",
+    "makefile": "makefile",
+    "GNUmakefile": "makefile",
+    ".bashrc": "shell",
+    ".zshrc": "shell",
+    ".bash_profile": "shell",
+    ".zprofile": "shell",
+}
+
+
+def snippet_language_for_filename(filename):
+    """ファイル名からスニペットの言語キーを返す。判定できなければ None。"""
+    if not filename or not isinstance(filename, str):
+        return None
+    base = os.path.basename(filename)
+    if base in SNIPPET_LANGUAGE_BY_FILENAME:
+        return SNIPPET_LANGUAGE_BY_FILENAME[base]
+    ext = os.path.splitext(base)[1].lower()
+    return SNIPPET_LANGUAGE_BY_EXT.get(ext)
+
+
+# common スニペット (# コメント) を言語のコメント記法に合わせるための表。
+# JS/CSS/HTML 等で "# TODO" をそのまま挿入すると構文エラーになるため、
+# get_snippets() が言語に応じて変換する。値が None の言語は # のまま。
+_SNIPPET_COMMENT_STYLE = {
+    "javascript": ("// ", ""),
+    "go": ("// ", ""),
+    "php": ("// ", ""),
+    "c": ("// ", ""),
+    "cpp": ("// ", ""),
+    "java": ("// ", ""),
+    "rust": ("// ", ""),
+    "lua": ("-- ", ""),
+    "css": ("/* ", " */"),
+    "html": ("<!-- ", " -->"),
+    "markdown": ("<!-- ", " -->"),
+}
+
+
+def _common_snippets_for_language(language):
+    """common スニペットを language のコメント記法に変換して返す。"""
+    common = dict(DEFAULT_SNIPPETS.get("common", {}))
+    style = _SNIPPET_COMMENT_STYLE.get(language)
+    if not style:
+        return common
+    prefix, suffix = style
+    converted = {}
+    for trigger, body in common.items():
+        lines = []
+        for line in body.split("\n"):
+            if line.startswith("# "):
+                lines.append(prefix + line[2:] + suffix)
+            elif line.startswith("#"):
+                lines.append(prefix + line[1:].lstrip() + suffix)
+            else:
+                lines.append(line)
+        converted[trigger] = "\n".join(lines)
+    return converted
 
 
 def get_snippets(config_snippets, language=None):
     """デフォルトとユーザー設定をマージしたスニペット辞書を返す。
 
     config_snippets は {"common": {トリガー: 本文}, "python": {...}} 形式。
-    言語固有のものが common を上書きする。
+    言語固有のものが common を上書きする。common のコメント系スニペット
+    (todo 等) は言語のコメント記法に変換される。型の合わないユーザー
+    定義 (文字列でないトリガー/本文) は無視する。
     """
-    merged = dict(DEFAULT_SNIPPETS.get("common", {}))
+    merged = _common_snippets_for_language(language)
     if language:
         merged.update(DEFAULT_SNIPPETS.get(language, {}))
     if isinstance(config_snippets, dict):
-        common = config_snippets.get("common")
-        if isinstance(common, dict):
-            merged.update(common)
-        if language:
-            lang = config_snippets.get(language)
-            if isinstance(lang, dict):
-                merged.update(lang)
+        for section in ("common", language):
+            if not section:
+                continue
+            entries = config_snippets.get(section)
+            if isinstance(entries, dict):
+                for trigger, body in entries.items():
+                    if isinstance(trigger, str) and trigger \
+                            and isinstance(body, str):
+                        merged[trigger] = body
     return merged
 
 
-def expand_snippet(body, indent=""):
+# トリガーの直前にあると「単語の途中」とみなして展開しない文字。
+# 例: xdef (識別子の一部) / obj.def (メンバー) / my-def (ハイフン語の一部)
+#     #todo (コメント記号直後) / <div (タグ名) / :hover (擬似クラス)
+_SNIPPET_GUARD_BEFORE = set("._-#$</:@\\")
+# トリガーの直後にあると単語の途中とみなす文字 (def|x, def-x, def.x)
+_SNIPPET_GUARD_AFTER = set("_-.")
+
+
+def find_snippet_trigger(line, cursor_x, triggers):
+    """カーソル直前のスニペットトリガーを探す。
+
+    戻り値は (トリガー, 開始列) または None。ハイフン入りのトリガー
+    (my-snip 等) に対応し、単語の途中では展開しない。
+    """
+    if not isinstance(line, str) or not triggers:
+        return None
+    cursor_x = max(0, min(cursor_x, len(line)))
+    if cursor_x < len(line):
+        nxt = line[cursor_x]
+        if nxt.isalnum() or nxt in _SNIPPET_GUARD_AFTER:
+            return None
+    before = line[:cursor_x]
+    # 長いトリガーを優先する (my-snip と snip の両方がある場合など)
+    candidates = sorted(
+        (t for t in triggers if isinstance(t, str) and t),
+        key=len, reverse=True)
+    for trigger in candidates:
+        if not before.endswith(trigger):
+            continue
+        start_x = cursor_x - len(trigger)
+        if start_x > 0:
+            prev = line[start_x - 1]
+            if prev.isalnum() or prev in _SNIPPET_GUARD_BEFORE:
+                continue
+        return trigger, start_x
+    return None
+
+
+_SNIPPET_TOKEN_RE = re.compile(
+    r"\$\$|\$\{(\d+)(?::((?:\\.|[^}])*))?\}|\$(\d+)")
+
+
+def _unescape_snippet_default(text):
+    """${1:\\{\\}} のようなデフォルト値中のエスケープを戻す。"""
+    return re.sub(r"\\([{} \\$])", r"\1", text)
+
+
+def _reindent_snippet_body(body, tab_width, use_soft_tabs):
+    """スニペット本文のインデント単位を設定のタブ幅に合わせる。
+
+    本文中の行頭スペースの最小単位 (2 or 4 等) を1レベルとみなし、
+    tab_width スペース (use_soft_tabs=False ならタブ1文字) に置き換える。
+    """
+    counts = []
+    for line in body.split("\n"):
+        stripped = line.lstrip(" ")
+        if stripped and len(line) > len(stripped):
+            counts.append(len(line) - len(stripped))
+    if not counts:
+        return body
+    source_unit = min(counts)
+    if source_unit > 4:
+        source_unit = 4
+    if use_soft_tabs:
+        width = tab_width if isinstance(tab_width, int) \
+            and not isinstance(tab_width, bool) else 4
+        unit = " " * max(1, min(width, 16))
+    else:
+        unit = "\t"
+    out_lines = []
+    for line in body.split("\n"):
+        stripped = line.lstrip(" ")
+        indent_len = len(line) - len(stripped)
+        if indent_len and stripped:
+            levels, rest = divmod(indent_len, source_unit)
+            line = unit * levels + " " * rest + stripped
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def expand_snippet_detailed(body, indent="", tab_width=None,
+                            use_soft_tabs=True):
+    """スニペット本文を展開し、ミラー付きタブストップ群も返す。
+
+    戻り値は (行リスト, グループリスト)。グループは
+    {"number": 番号, "positions": [(行オフセット, 列, 長さ), ...],
+     "text": デフォルト文字列} で、同じ番号の出現 (ミラー) を全て含む。
+    順序は $1, $2, ..., $0。$$ はリテラルの $ になる。
+    tab_width を渡すと本文のインデント単位を設定に合わせる
+    (use_soft_tabs=False ならタブ)。2行目以降には indent を付ける。
+    """
+    if not isinstance(body, str):
+        return [""], []
+    if tab_width is not None or not use_soft_tabs:
+        body = _reindent_snippet_body(body, tab_width, use_soft_tabs)
+    # 1周目: 番号ごとの正規デフォルト (最初に現れた空でないもの) を決める
+    canonical = {}
+    parsed_lines = []
+    for raw_line in body.split("\n"):
+        tokens = []
+        pos = 0
+        for m in _SNIPPET_TOKEN_RE.finditer(raw_line):
+            if m.start() > pos:
+                tokens.append(("text", raw_line[pos:m.start()]))
+            if m.group(0) == "$$":
+                tokens.append(("text", "$"))
+            else:
+                number = int(m.group(1) or m.group(3))
+                default = _unescape_snippet_default(m.group(2) or "")
+                tokens.append(("stop", number, default))
+                if default and not canonical.get(number):
+                    canonical[number] = default
+            pos = m.end()
+        if pos < len(raw_line):
+            tokens.append(("text", raw_line[pos:]))
+        parsed_lines.append(tokens)
+    # 2周目: 行を組み立て、出現位置を全て記録する
+    groups = {}
+    lines = []
+    for dy, tokens in enumerate(parsed_lines):
+        out = indent if dy > 0 else ""
+        for token in tokens:
+            if token[0] == "text":
+                out += token[1]
+            else:
+                _, number, _default = token
+                text = canonical.get(number, "")
+                group = groups.setdefault(
+                    number, {"number": number, "positions": [], "text": text})
+                group["positions"].append((dy, len(out), len(text)))
+                out += text
+        lines.append(out)
+    ordered = [groups[n] for n in sorted(groups, key=lambda n: (n == 0, n))]
+    return lines, ordered
+
+
+def expand_snippet(body, indent="", tab_width=None, use_soft_tabs=True):
     """スニペット本文を展開する。
 
     $1..$9 / ${1:デフォルト} / $0 のタブストップを処理し、
     (行リスト, タブストップ位置リスト) を返す。位置は (行オフセット,
-    列, デフォルト文字列の長さ) で、$1, $2, ..., $0 の順。2行目以降には indent を付ける。
+    列, デフォルト文字列の長さ) で、$1, $2, ..., $0 の順 (ミラーの
+    2つ目以降の出現は含まない)。2行目以降には indent を付ける。
     """
-    tabstops = {}  # 番号 -> (dy, dx)
-    lines = []
-    for dy, raw_line in enumerate(body.split("\n")):
-        prefix = indent if dy > 0 else ""
-        out = prefix
-        pos = 0
-        for m in re.finditer(r"\$\{(\d+)(?::([^}]*))?\}|\$(\d+)", raw_line):
-            out += raw_line[pos:m.start()]
-            number = int(m.group(1) or m.group(3))
-            default = m.group(2) or ""
-            if number not in tabstops:
-                tabstops[number] = (dy, len(out), len(default))
-            out += default
-            pos = m.end()
-        out += raw_line[pos:]
-        lines.append(out)
-    ordered = [tabstops[n] for n in sorted(tabstops, key=lambda n: (n == 0, n))]
-    return lines, ordered
+    lines, groups = expand_snippet_detailed(
+        body, indent=indent, tab_width=tab_width,
+        use_soft_tabs=use_soft_tabs)
+    return lines, [group["positions"][0] for group in groups]
 
 
 # --- ミニマップ ---
@@ -601,9 +881,14 @@ def minimap_rows(lines, height, width):
     total = len(lines)
     rows = []
     for r in range(height):
-        start = r * total // height
-        end = max(start + 1, (r + 1) * total // height)
-        segment = lines[start:end]
+        if total <= height:
+            # 行数が表示高さ以下なら1行=1行で対応させ、残りは空白にする
+            # (1行ファイルで全行が同じ内容で埋まるのを防ぐ)
+            segment = lines[r:r + 1] if r < total else []
+        else:
+            start = r * total // height
+            end = max(start + 1, (r + 1) * total // height)
+            segment = lines[start:end]
         if not segment or all(not line.strip() for line in segment):
             rows.append("")
             continue
@@ -615,11 +900,22 @@ def minimap_rows(lines, height, width):
 
 
 def minimap_visible_range(total_lines, scroll_offset, edit_height, minimap_height):
-    """ミニマップ上で現在の表示範囲に対応する行範囲 (start, end) を返す。"""
+    """ミニマップ上で現在の表示範囲に対応する行範囲 (start, end) を返す。
+
+    minimap_rows と同じ対応付けにする: 行数がミニマップ高さ以下なら
+    1行=1行、それ以外は比例配分。スクロール位置は範囲内にクランプする。
+    """
     if total_lines <= 0 or minimap_height <= 0:
         return (0, 0)
+    scroll_offset = max(0, min(scroll_offset, total_lines - 1))
+    edit_height = max(1, edit_height)
+    if total_lines <= minimap_height:
+        start = scroll_offset
+        end = min(total_lines - 1, scroll_offset + edit_height - 1)
+        return (start, max(start, end))
     start = scroll_offset * minimap_height // total_lines
-    end = (scroll_offset + edit_height) * minimap_height // total_lines
+    visible_end = min(total_lines, scroll_offset + edit_height)
+    end = visible_end * minimap_height // total_lines
     return (max(0, start), min(minimap_height - 1, max(start, end)))
 
 
@@ -649,9 +945,15 @@ def compile_search_pattern(query, regex_mode, case_sensitive=False,
     case_sensitive が False なら大文字小文字を区別しない（従来動作）。
     whole_word が True なら単語境界で囲む。
     """
+    if regex_mode and re.search(r"\([^)]*[+*][^)]*\)[+*]", query):
+        # (a+)+ のような入れ子量指定子は壊滅的バックトラッキングを
+        # 起こし得るので受け付けない
+        return None, "Pattern too complex (nested quantifier)"
     source = query if regex_mode else re.escape(query)
     if whole_word:
-        source = r"\b(?:" + source + r")\b"
+        # \b は日本語・記号終わり (猫 / C++ / -foo) で効かないため
+        # 前後が単語文字でないことを直接要求する
+        source = r"(?<!\w)(?:" + source + r")(?!\w)"
     flags = 0 if case_sensitive else re.IGNORECASE
     try:
         return re.compile(source, flags), None
@@ -659,12 +961,23 @@ def compile_search_pattern(query, regex_mode, case_sensitive=False,
         return None, str(e)
 
 
-def find_all_matches(lines, pattern):
-    """lines 中の全マッチを (y, start, end) のリストで返す。"""
+SEARCH_RESULT_LIMIT = 10000
+SEARCH_MAX_LINE_LENGTH = 20000
+
+
+def find_all_matches(lines, pattern, limit=SEARCH_RESULT_LIMIT):
+    """lines 中の全マッチを (y, start, end) のリストで返す。
+
+    件数は limit で打ち切り、極端に長い行は先頭
+    SEARCH_MAX_LINE_LENGTH 文字までを対象にする (フリーズ防止)。
+    """
     results = []
     for y, line in enumerate(lines):
-        for match in pattern.finditer(line):
+        target = line[:SEARCH_MAX_LINE_LENGTH]
+        for match in pattern.finditer(target):
             results.append((y, match.start(), match.end()))
+            if len(results) >= limit:
+                return results
     return results
 
 
@@ -696,9 +1009,9 @@ def add_search_history(path, query, limit=SEARCH_HISTORY_LIMIT):
     空文字は追加しない。同じ語が既にあれば先頭へ繰り上げる。
     """
     history = load_search_history(path)
-    query = (query or "").strip()
-    if not query:
+    if not query or not query.strip():
         return history
+    # 前後の空白も検索語の一部として保持する
     history = [q for q in history if q != query]
     history.insert(0, query)
     history = history[:limit]
@@ -731,7 +1044,11 @@ def parse_grep_command(rest):
     if not rest:
         return options, "Usage: grep [-r] [-s] [-w] <query>"
     try:
-        parts = shlex.split(rest)
+        # posix=False で \d 等のバックスラッシュを保持し、
+        # 囲み引用符だけ後で外す
+        parts = [p[1:-1] if len(p) >= 2 and p[0] == p[-1]
+                 and p[0] in ("'", '"') else p
+                 for p in shlex.split(rest, posix=False)]
     except ValueError:
         parts = rest.split()
     query_parts = []
@@ -824,15 +1141,25 @@ def parse_rg_output(output):
             continue
         if path.startswith("./"):
             path = path[2:]
-        results.append((path, lineno, col, parts[2]))
+        # rg の列はバイト位置。文字位置へ変換する (日本語行のずれ防止)
+        text = parts[2]
+        col = len(text.encode("utf-8", "replace")[:col]
+                  .decode("utf-8", "ignore"))
+        results.append((path, lineno, col, text))
     return results
 
 
 def _grep_rg(root, options, limit):
     """ripgrep で grep する。失敗時は None（フォールバック用）。"""
+    # Python走査と方針を揃える: 隠しファイルも対象、.gitignore は
+    # 尊重しない、.git 配下と .env 系は除外
     cmd = ["rg", "--no-heading", "--line-number", "--column", "--null",
            "--color=never", "--max-filesize", "1M",
-           "--glob", "!.env", "--glob", "!.env.*"]
+           "--hidden", "--no-ignore",
+           "--glob", "!.env", "--glob", "!.env.*",
+           "--glob", "!.git/**", "--glob", "!__pycache__/**",
+           "--glob", "!node_modules/**", "--glob", "!.venv/**",
+           "--glob", "!venv/**"]
     if not options["regex"]:
         cmd.append("--fixed-strings")
     if not options["case_sensitive"]:
@@ -898,9 +1225,11 @@ def expand_replacement(match, template, regex_mode):
     不正な後方参照の場合は (None, エラー文字列) を返す。
     """
     if not regex_mode:
-        return template, None
+        return template.replace("\\n", "\n").replace("\\t", "\t"), None
     try:
-        return match.expand(template), None
+        # \n / \t は改行・タブとして解釈する (呼び出し側で複数行化)
+        expanded = match.expand(template)
+        return expanded.replace("\\n", "\n").replace("\\t", "\t"), None
     except Exception as e:  # re.error / IndexError 等
         return None, str(e)
 
@@ -949,9 +1278,22 @@ class UndoHistory:
     """
 
     def __init__(self, limit=50):
-        self.limit = max(1, limit) if isinstance(limit, int) else 50
+        self._limit = 50
+        self.limit = limit
         self._undo = []
         self._redo = []
+
+    @property
+    def limit(self):
+        return self._limit
+
+    @limit.setter
+    def limit(self, value):
+        # 0・負数・巨大値・bool でも履歴が壊れないようクランプする
+        if isinstance(value, int) and not isinstance(value, bool):
+            self._limit = max(1, min(value, 10000))
+        else:
+            self._limit = 50
 
     @staticmethod
     def _snap(lines, cursor_y, cursor_x):
@@ -997,10 +1339,43 @@ class UndoHistory:
 
 # --- 設定の検証 ---
 
+# 数値設定の許容範囲 (最小, 最大)。範囲外は端にクランプする。
+# history_limit=0/負数で履歴が壊れたり、tab_width=0 で描画が
+# 破綻したり、minimap_width=1 でミニマップ描画が落ちたりしないため。
+CONFIG_RANGES = {
+    "tab_width": (1, 16),
+    "history_limit": (1, 10000),
+    "backup_count": (0, 100),
+    "splash_duration": (0, 10000),
+    "explorer_width": (10, 200),
+    "terminal_height": (1, 100),
+    "autosave_interval": (1, 3600),
+    "minimap_width": (2, 50),
+}
+
+# 文字列設定の許容値。範囲外はデフォルトに戻す。
+CONFIG_ENUMS = {
+    "explorer_icon_theme": ("emoji", "nerd_font"),
+}
+
+
+def clamp_config_value(key, value):
+    """数値設定を CONFIG_RANGES の範囲にクランプして返す。"""
+    bounds = CONFIG_RANGES.get(key)
+    if bounds and isinstance(value, (int, float)) \
+            and not isinstance(value, bool):
+        low, high = bounds
+        return max(low, min(value, high))
+    return value
+
+
 def sanitize_config(user_config, defaults):
     """ユーザー設定をデフォルトの型に合わせて検証し、安全な dict を返す。
 
     型が合わない値はデフォルトに戻す。数値文字列 ("4") は数値へ変換する。
+    数値は CONFIG_RANGES にクランプする。snippets は
+    {言語: {トリガー: 本文}} の2段 dict として検証する (1段 dict として
+    扱うとユーザー定義スニペットが全て消えてしまう)。
     defaults にないキーはそのまま残す (プラグイン設定など)。
     """
     import copy as _copy
@@ -1013,38 +1388,67 @@ def sanitize_config(user_config, defaults):
             continue
         default = defaults[key]
         if key == "session_restore":
-            # bool に加えて "auto" 等の文字列も受ける
-            if isinstance(value, bool):
-                result[key] = value
-            elif isinstance(value, str) and value.strip().lower() in (
-                    "auto", "manual", "off", "true", "false"):
-                result[key] = value.strip().lower()
+            # bool に加えて "auto" 等の文字列も受け、正規形に揃える
+            normalized = normalize_session_restore_value(value)
+            if normalized is not None:
+                result[key] = normalized
+        elif key == "snippets":
+            if isinstance(value, dict):
+                cleaned = {}
+                for language, entries in value.items():
+                    if not (isinstance(language, str) and language
+                            and isinstance(entries, dict)):
+                        continue
+                    cleaned[language] = {
+                        trigger: body
+                        for trigger, body in entries.items()
+                        if isinstance(trigger, str) and trigger
+                        and isinstance(body, str)
+                    }
+                result[key] = cleaned
         elif isinstance(default, bool):
             if isinstance(value, bool):
                 result[key] = value
-            elif isinstance(value, str) and value.lower() in ("true", "false", "1", "0", "yes", "no"):
-                result[key] = value.lower() in ("true", "1", "yes")
+            elif isinstance(value, str) and value.strip().lower() in (
+                    "true", "false", "1", "0", "yes", "no", "on", "off"):
+                result[key] = value.strip().lower() in (
+                    "true", "1", "yes", "on")
         elif isinstance(default, int):
+            parsed = None
             if isinstance(value, bool):
-                pass
+                parsed = None
             elif isinstance(value, int):
-                result[key] = value
+                parsed = value
             elif isinstance(value, str):
                 try:
-                    result[key] = int(value)
+                    parsed = int(value.strip())
                 except ValueError:
-                    pass
+                    parsed = None
+            if parsed is not None:
+                result[key] = clamp_config_value(key, parsed)
         elif isinstance(default, float):
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
-                result[key] = float(value)
+            parsed = None
+            if isinstance(value, (int, float)) \
+                    and not isinstance(value, bool):
+                parsed = float(value)
             elif isinstance(value, str):
                 try:
-                    result[key] = float(value)
+                    parsed = float(value.strip())
                 except ValueError:
-                    pass
+                    parsed = None
+            if parsed is not None:
+                result[key] = clamp_config_value(key, parsed)
         elif isinstance(default, str):
             if isinstance(value, str):
-                result[key] = value
+                if key in CONFIG_ENUMS \
+                        and value not in CONFIG_ENUMS[key]:
+                    pass  # デフォルトのまま
+                elif key == "backup_subdir" \
+                        and not is_safe_child_name(value):
+                    # 設定ディレクトリの外へバックアップを書かない
+                    pass
+                else:
+                    result[key] = value
         elif isinstance(default, list):
             if isinstance(value, list):
                 result[key] = [v for v in value if isinstance(v, str)]
@@ -1052,7 +1456,7 @@ def sanitize_config(user_config, defaults):
             if isinstance(value, dict):
                 merged = _copy.deepcopy(default)
                 for k, v in value.items():
-                    if isinstance(v, str):
+                    if isinstance(k, str) and isinstance(v, str):
                         merged[k] = v
                 result[key] = merged
         else:
@@ -1235,6 +1639,8 @@ def should_check_update(last_checked, now, interval=UPDATE_CHECK_INTERVAL):
     """前回確認から interval 秒以上経っていれば True。"""
     if not isinstance(last_checked, (int, float)) or isinstance(last_checked, bool):
         return True
+    if last_checked != last_checked or last_checked > now:
+        return True  # NaN・未来時刻のキャッシュは無効扱い
     return now - last_checked >= interval
 
 
@@ -1287,7 +1693,19 @@ def build_upgrade_command(executable=None):
     プレリリースは含めない (beta 利用者が正式版へ移る想定)。
     """
     return [executable or sys.executable, "-m", "pip", "install",
+            "--no-input", "--disable-pip-version-check",
             "--upgrade", "caffee"]
+
+
+def is_frozen_executable():
+    """Nuitka/PyInstaller 等の単体バイナリ実行かどうか。
+
+    True の場合 sys.executable はエディタ自身なので、
+    `-m pip` を実行すると自分自身が再起動してしまう。
+    """
+    return bool(getattr(sys, "frozen", False)
+                or "__compiled__" in globals()
+                or os.environ.get("NUITKA_ONEFILE_PARENT"))
 
 
 def parse_pip_upgrade_result(returncode, stdout, stderr):
@@ -1302,7 +1720,10 @@ def parse_pip_upgrade_result(returncode, stdout, stderr):
         return True, "Upgrade finished. Please restart CAFFEE."
     lines = [line.strip() for line in (stderr or "").splitlines()
              if line.strip()]
-    detail = lines[-1] if lines else f"pip exited with code {returncode}"
+    # 最終行はヒント行のことが多いので ERROR 行を優先する
+    errors = [l for l in lines if "ERROR" in l or "error:" in l]
+    detail = (errors[0] if errors else
+              lines[-1] if lines else f"pip exited with code {returncode}")
     if len(detail) > 120:
         detail = detail[:117] + "..."
     return False, f"Upgrade failed: {detail}"
