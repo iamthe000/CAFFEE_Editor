@@ -267,7 +267,7 @@ Where things go:
 - Code that's tightly tied to editor state — tabs, buffers, key handling, commands — lives in the main body, `caffee.py`.
 - Stateless logic that can be tested without a screen goes in a module named after its job. Keep the modules coarse: a handful of purpose-sized files, not one file per feature, and not a catch-all either.
 
-Current layout (12 modules):
+Current layout (11 modules):
 
 | File | What's in it |
 |------|--------------|
@@ -282,7 +282,6 @@ Current layout (12 modules):
 | `caffee_command.py` | Command argument parsing and Tab completion |
 | `caffee_tetris.py` | Board logic for the hidden mini-game |
 | `caffee_constants.py` | Version and shared constants (also where the packaging reads the version from) |
-| `caffee_features.py` | Compatibility re-exports for old plugins only; no implementation lives here, and it's scheduled for removal in 3.0 |
 
 Distribution is via pip; that's the main route. Copying by hand works too, but you need all the `caffee_*.py` files next to `caffee.py`, not just the one file.
 

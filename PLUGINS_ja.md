@@ -115,7 +115,7 @@ def init(editor):
 | 描画まわりの計算 | `caffee_draw` |
 | 括弧対応・行操作・`UndoHistory` | `caffee`（本体） |
 
-旧い `from caffee_features import DEFAULT_SNIPPETS` のような書き方は、互換用の再エクスポートで今も動きます。ただしこれは移行期間用で、3.0 で削除する予定です。新しく書くプラグインは移行先から直接 import してください。
+`caffee_features` は 2.13.3 で廃止しました。旧い `from caffee_features import DEFAULT_SNIPPETS` のような書き方はもう動きません（破壊的変更です）。上の対応表の移行先から直接 import してください。
 
 ---
 
