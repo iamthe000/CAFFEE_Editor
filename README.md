@@ -285,7 +285,7 @@ Current layout (11 modules):
 
 Distribution is via pip; that's the main route. Copying by hand works too, but you need all the `caffee_*.py` files next to `caffee.py`, not just the one file.
 
-Tests live in `tests/` (634 at the time of writing). Bug fixes come with a regression test. Run them with `python -m unittest discover -s tests`.
+Tests live in `tests/` (636 at the time of writing). Bug fixes come with a regression test. Run them with `python -m unittest discover -s tests`.
 
 Branch flow: work PRs go to `develop`, and releases are a separate PR from `develop` to `main` (a tag on `main` triggers the PyPI publish). Large features grow on a long-lived beta branch first — small fixes keep landing on `develop` meanwhile and get taken into the beta periodically, and the beta merges back into `develop` once it stabilises.
 

@@ -285,7 +285,7 @@ ENDIF
 
 配布はpipが主です。手動でコピーする場合は `caffee.py` だけでなく `caffee_*.py` 全部を同じ場所に置いてください。
 
-テストは `tests/` にあります（執筆時点で634件）。バグ修正には回帰テストを付けます。実行は `python -m unittest discover -s tests`。
+テストは `tests/` にあります（執筆時点で636件）。バグ修正には回帰テストを付けます。実行は `python -m unittest discover -s tests`。
 
 ブランチ運用: 作業PRは `develop` 宛て、リリースは `develop` から `main` への別PRです（`main` にタグを打つとPyPIへ自動で出ます）。大きな機能は長期のbetaブランチで育てます。その間も細かい修正は `develop` に入れ、定期的にbetaへ取り込み、安定したらbetaを `develop` に合流させます。
 
