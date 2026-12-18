@@ -3905,6 +3905,11 @@ class Editor(EditorDrawMixin):
                     curses.init_pair(22 + i, COLOR_MAP.get("BLACK"),
                                      COLOR_MAP.get(name))
 
+                # スタート画面用: 背景は端末デフォルト (-1) に固定し、
+                # 透過端末でロゴ周りだけ黒矩形にならないようにする。
+                # 行番号ペア (3) は linenum_bg の設定次第で背景色が付く。
+                curses.init_pair(29, self._get_color(c["linenum_text"]), -1)
+
             except curses.error:
                 pass
 
@@ -4542,8 +4547,8 @@ class Editor(EditorDrawMixin):
         y = self.height // 2
         x = self.width // 2 - len(message) // 2
         try:
-            # Use color pair 3 (linenum_text) for visibility
-            self.safe_addstr(y, x, message, curses.color_pair(3))
+            # 背景透過のペア29 (前景はlinenum_text) で描く
+            self.safe_addstr(y, x, message, curses.color_pair(29))
             self.stdscr.refresh()
             if delay_seconds > 0:
                 time.sleep(delay_seconds)
@@ -7218,7 +7223,7 @@ class Editor(EditorDrawMixin):
     def show_start_screen(self, duration_ms=None, interactive=False):
         self.stdscr.clear()
         self.draw_tab_bar()
-        logo_attr = curses.color_pair(3) | curses.A_BOLD
+        logo_attr = curses.color_pair(29) | curses.A_BOLD
 
         logo = [
             "                                         　    ) (",
@@ -7266,28 +7271,28 @@ class Editor(EditorDrawMixin):
                 self.safe_addstr(
                     _y("menu_y") + i,
                     max(0, mx - get_string_display_width(menu_line) // 2),
-                    menu_line, curses.color_pair(3))
+                    menu_line, curses.color_pair(29))
             if layout["status_y"] >= 0 and self.status_message:
                 msg = truncate_to_width(self.status_message,
                                         max(10, self.width - 2))
                 self.safe_addstr(
                     _y("status_y"),
                     max(0, mx - get_string_display_width(msg) // 2),
-                    msg, curses.color_pair(3) | curses.A_BOLD)
+                    msg, curses.color_pair(29) | curses.A_BOLD)
             visible = recent[:layout["recent_visible"]]
             if visible and layout["recent_y"] >= 0:
                 recent_x = max(0, mx - layout["recent_width"] // 2)
                 self.safe_addstr(_y("recent_y"), recent_x, "Recent files:",
-                                 curses.color_pair(3) | curses.A_BOLD)
+                                 curses.color_pair(29) | curses.A_BOLD)
                 for i, path in enumerate(visible):
                     label = format_recent_label(
                         i, path, layout["recent_width"])
                     self.safe_addstr(_y("recent_y") + 1 + i, recent_x,
-                                     label, curses.color_pair(3))
+                                     label, curses.color_pair(29))
         elif not duration_ms:
             self.safe_addstr(_y("menu_y"), max(0, mx - 15),
                              "Press any key to brew...",
-                             curses.A_DIM | curses.color_pair(3))
+                             curses.A_DIM | curses.color_pair(29))
 
         self.stdscr.refresh()
 
@@ -9785,7 +9790,7 @@ class Editor(EditorDrawMixin):
                     break
                 attr = curses.color_pair(1) | curses.A_REVERSE if idx == selected else curses.color_pair(1)
                 self.safe_addstr(3 + i, 2, f" {items[idx]} ", attr)
-            self.safe_addstr(self.height - 1, 2, "[Up/Down] Select  [Enter] Open  [Esc] Cancel", curses.color_pair(3))
+            self.safe_addstr(self.height - 1, 2, "[Up/Down] Select  [Enter] Open  [Esc] Cancel", curses.color_pair(29))
             self.stdscr.refresh()
             try:
                 ch = self._get_ch()
@@ -9823,7 +9828,7 @@ class Editor(EditorDrawMixin):
                     break
                 attr = curses.color_pair(1) | curses.A_REVERSE if idx == selected else curses.color_pair(1)
                 self.safe_addstr(3 + i, 2, f" {matches[idx]} ", attr)
-            self.safe_addstr(self.height - 1, 2, "[Type] Filter  [Up/Down] Select  [Enter] Open  [Esc] Cancel", curses.color_pair(3))
+            self.safe_addstr(self.height - 1, 2, "[Type] Filter  [Up/Down] Select  [Enter] Open  [Esc] Cancel", curses.color_pair(29))
             try:
                 self.stdscr.move(1, 2 + len("Fuzzy open: ") + len(query))
             except curses.error:
@@ -11178,11 +11183,11 @@ class Editor(EditorDrawMixin):
         ]
         for i, (label, value) in enumerate(panel):
             self.safe_addstr(origin_y + 1 + i * 2, panel_x, label,
-                             curses.color_pair(3))
+                             curses.color_pair(29))
             self.safe_addstr(origin_y + 2 + i * 2, panel_x, value,
                              curses.A_BOLD)
         next_y = origin_y + 8
-        self.safe_addstr(next_y, panel_x, "NEXT", curses.color_pair(3))
+        self.safe_addstr(next_y, panel_x, "NEXT", curses.color_pair(29))
         next_id = TETRIS_PIECE_IDS[game.next_piece]
         for dx, dy in TETRIS_SHAPES[game.next_piece]:
             self.safe_addstr(next_y + 2 + dy, panel_x + 2 + dx * 2, "  ",
