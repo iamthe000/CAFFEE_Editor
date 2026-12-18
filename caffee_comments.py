@@ -272,6 +272,133 @@ def _scan_js_regex(line, i):
     return None
 
 
+_DELIMITER_PAIRS = {"(": ")", "[": "]", "{": "}", "<": ">"}
+
+
+def _quoted_frame(open_delim, interp=False, regex=False,
+                  second_part=False, end_delim=None):
+    """quote演算子・sigil・正規表現リテラル用のフレームを作る。
+
+    open_delim が括弧系なら入れ子を数え、それ以外は同じ文字が
+    終端になる。end_delim を渡すと三重引用符 sigil のような
+    複数文字の終端にできる。second_part は Perl の s/// / tr///
+    の後半 (置換側) が続くことを表す。
+    """
+    if end_delim is None:
+        end_delim = _DELIMITER_PAIRS.get(open_delim, open_delim)
+    return {
+        "type": "quoted",
+        "open_delim": open_delim if open_delim in _DELIMITER_PAIRS
+        and end_delim == _DELIMITER_PAIRS[open_delim] else None,
+        "end_delim": end_delim,
+        "depth": 0,
+        "escape": True,
+        "interp": bool(interp),
+        "regex": bool(regex),
+        "in_class": False,
+        "class_first": False,
+        "brace_depth": 0,
+        "second_part": bool(second_part),
+        "can_span": True,
+    }
+
+
+def _term_position(prev_char, prev_word, keywords=()):
+    """直前のトークンから見て項 (リテラル) が来得る位置か。"""
+    if prev_word in keywords:
+        return True
+    if prev_char is None:
+        return True
+    return prev_char in "(,=:[!&|?{};+-*%<>^~"
+
+
+_RUBY_REGEX_KEYWORDS = {
+    "return", "if", "unless", "while", "until", "when", "and", "or",
+    "not", "then", "do", "elsif", "case", "in", "yield", "raise",
+    "puts", "print", "p",
+}
+
+_PERL_REGEX_KEYWORDS = {
+    "return", "if", "unless", "while", "until", "split", "grep",
+    "map", "sort", "print", "say", "printf", "and", "or", "not",
+    "elsif", "when", "given",
+}
+
+
+def _parse_quote_operator(line, i, lang, prev_char, prev_word):
+    """line[i:] の quote演算子/sigil を解釈する。
+
+    戻り値は (終端位置, フレーム) または None。Ruby の
+    %w[]/%q{}/%r{}、Perl の q{}/qq{}/qw()/qr//s///、Elixir の
+    ~s()/~w[]/~r// 等の中にある # をコメントと誤認しないため。
+    判定できない形 (剰余演算子と紛らわしい % 等) は None を返し、
+    通常走査に任せる。
+    """
+    rest = line[i:]
+    space_before = i == 0 or line[i - 1].isspace()
+    if lang == "ruby":
+        m = re.match(r"%([wWiIqQrsx])([^A-Za-z0-9\s])", rest)
+        if m:
+            # a%w[b] のようにオペランドに密着した % は剰余の可能性が
+            # 高い。空白を挟む場合はメソッド引数の %w[] として守る
+            # (剰余だったとしても終端の後ろのコメントは消える)。
+            if not space_before and prev_char is not None and (
+                    prev_char.isalnum() or prev_char in "_$)]}'\"`"):
+                return None
+            kind = m.group(1)
+            return i + m.end(), _quoted_frame(
+                m.group(2), interp=kind in "WIQrx",
+                regex=(kind == "r"))
+        m = re.match(r"%([^A-Za-z0-9\s%])", rest)
+        if m and _term_position(prev_char, prev_word,
+                                _RUBY_REGEX_KEYWORDS):
+            # %(...) は二重引用符相当の文字列
+            return i + m.end(), _quoted_frame(m.group(1), interp=True)
+        return None
+    if lang == "perl":
+        if i > 0 and (line[i - 1].isalnum() or line[i - 1] in "_$@%&"):
+            return None
+        if line[:i].endswith("->"):
+            return None
+        m = re.match(r"(qq|qw|qr|qx|q|m|s|tr|y)([^A-Za-z0-9\s])", rest)
+        if not m:
+            return None
+        op, delim = m.group(1), m.group(2)
+        before = line[:i].rstrip()
+        if before.endswith("{") and len(before) >= 2 and (
+                before[-2].isalnum() or before[-2] in "_$@%)]}") \
+                and delim in "})]=,":
+            # $h{q} / $h{q=>1} の q はハッシュキーの裸語で、
+            # quote演算子ではない
+            return None
+        if delim == "=" and op in ("m", "s", "y", "tr"):
+            # =~ の = を区切り子と誤認しない
+            return None
+        # オペランドの直後に密着する単文字演算子は、変数・裸語との
+        # 除算等の可能性が高いので触らない (例: $a s/b/ は不正だが
+        # foo(s/2) のような形)。=~ の後ろ等は prev_char が演算子。
+        if op in ("m", "s", "y") and not space_before \
+                and prev_char is not None and (
+                    prev_char.isalnum() or prev_char in "_$)]}"):
+            return None
+        return i + m.end(), _quoted_frame(
+            delim, interp=False,  # Perl の補間は $var 形式で #{ ではない
+            regex=op in ("qr", "m", "s"),
+            second_part=op in ("s", "tr", "y"))
+    if lang == "elixir":
+        m = re.match(r"~([A-Za-z])(\"\"\"|'''|[\(\[\{<\|/\"'])", rest)
+        if not m:
+            return None
+        letter, delim = m.group(1), m.group(2)
+        interp = letter.islower()
+        if len(delim) == 3:
+            return i + m.end(), _quoted_frame(
+                delim, interp=interp, end_delim=delim)
+        return i + m.end(), _quoted_frame(
+            delim, interp=interp, regex=(letter in "rR"))
+    return None
+
+
 def delete_comments(lines, rules):
     """コメントを削除した (新しい行リスト, 変更行数) を返す。
 
@@ -315,6 +442,9 @@ def delete_comments(lines, rules):
     prev_word_boundary = True
     make_depth = 0          # Makefile の $(...) / ${...} の深さ
     shell_arith_depth = 0   # shell の $((...)) の深さ
+    php_mode = False        # PHP: <?php ... ?> の中か (外は HTML)
+    php_html_tag = False    # PHP の HTML 部分でタグ <...> の中か
+    php_attr_quote = None   # 属性値の中で PHP に入った場合の引用符
 
     def note_copied(text):
         nonlocal prev_char, prev_word, prev_word_boundary
@@ -464,12 +594,134 @@ def delete_comments(lines, rules):
                         i += 1
                     kept_code = True
                     continue
+                if frame.get("php_attr"):
+                    # 属性値の中でも <?php は PHP として解釈される
+                    opening = None
+                    if line.startswith("<?php", i) and (
+                            i + 5 >= len(line)
+                            or line[i + 5].isspace()):
+                        opening = "<?php"
+                    elif line.startswith("<?=", i):
+                        opening = "<?="
+                    if opening:
+                        result.append(opening)
+                        note_copied(opening)
+                        kept_code = True
+                        php_attr_quote = quote
+                        php_mode = True
+                        prev_char = None
+                        prev_word = ""
+                        stack.pop()
+                        i += len(opening)
+                        continue
                 if line.startswith(quote, i):
                     result.append(quote)
                     note_copied(quote)
                     kept_code = True
                     i += len(quote)
                     stack.pop()
+                    continue
+                result.append(line[i])
+                note_copied(line[i])
+                if not line[i].isspace():
+                    kept_code = True
+                i += 1
+                continue
+            if frame is not None and frame["type"] == "quoted" \
+                    and frame["brace_depth"] == 0:
+                # quote演算子/sigil/正規表現リテラルのテキスト部分。
+                # 中の # 等はコメントではない。
+                if frame.get("escape_next"):
+                    result.append(line[i])
+                    note_copied(line[i])
+                    kept_code = True
+                    frame["escape_next"] = False
+                    i += 1
+                    continue
+                if line[i] == "\\":
+                    if i + 1 < len(line):
+                        result.append(line[i:i + 2])
+                        note_copied(line[i:i + 2])
+                        i += 2
+                    else:
+                        result.append(line[i])
+                        note_copied(line[i])
+                        frame["escape_next"] = True
+                        i += 1
+                    kept_code = True
+                    continue
+                if frame["interp"] and line.startswith("#{", i) \
+                        and not frame["in_class"]:
+                    result.append("#{")
+                    note_copied("#{")
+                    kept_code = True
+                    frame["brace_depth"] = 1
+                    i += 2
+                    continue
+                if frame["regex"] and line[i] == "[" \
+                        and not frame["in_class"]:
+                    frame["in_class"] = True
+                    frame["class_first"] = True
+                    result.append(line[i])
+                    note_copied(line[i])
+                    kept_code = True
+                    i += 1
+                    continue
+                if frame["in_class"]:
+                    if line[i] == "]" and not frame["class_first"]:
+                        frame["in_class"] = False
+                    elif not (frame["class_first"]
+                              and line[i] in "^]"):
+                        frame["class_first"] = False
+                    result.append(line[i])
+                    note_copied(line[i])
+                    kept_code = True
+                    i += 1
+                    continue
+                if frame["open_delim"] and line[i] == frame["open_delim"]:
+                    frame["depth"] += 1
+                    result.append(line[i])
+                    note_copied(line[i])
+                    kept_code = True
+                    i += 1
+                    continue
+                if line.startswith(frame["end_delim"], i):
+                    if frame["depth"] > 0:
+                        frame["depth"] -= 1
+                        result.append(frame["end_delim"])
+                        note_copied(frame["end_delim"])
+                        kept_code = True
+                        i += len(frame["end_delim"])
+                        continue
+                    result.append(frame["end_delim"])
+                    note_copied(frame["end_delim"])
+                    kept_code = True
+                    i += len(frame["end_delim"])
+                    stack.pop()
+                    if frame["second_part"]:
+                        # Perl s/// の置換側。括弧区切りなら次の
+                        # 開き括弧を消費し、それ以外は同じ区切りで
+                        # そのまま後半が始まる。
+                        if frame["open_delim"]:
+                            if i < len(line) and line[i] in \
+                                    _DELIMITER_PAIRS:
+                                result.append(line[i])
+                                note_copied(line[i])
+                                stack.append(_quoted_frame(
+                                    line[i], interp=False))
+                                i += 1
+                            elif i < len(line) and not (
+                                    line[i].isalnum()
+                                    or line[i].isspace()):
+                                # s{pat}/rep/ のような混在
+                                result.append(line[i])
+                                note_copied(line[i])
+                                stack.append(_quoted_frame(
+                                    line[i], interp=False))
+                                i += 1
+                        else:
+                            stack.append(_quoted_frame(
+                                frame["end_delim"], interp=False))
                     continue
                 result.append(line[i])
                 note_copied(line[i])
@@ -586,6 +838,149 @@ def delete_comments(lines, rules):
                 i += 1
                 continue
 
+            # PHP のモード切替。<?php ... ?> の外は HTML なので
+            # # / // / /* */ はコメントではなく、HTML コメント
+            # <!-- --> だけを消す。?> は文字列・ブロックコメント・
+            # heredoc の中ではモードを切り替えない (フレーム側で
+            # 処理されるためここには来ない)。// と # の行コメントは
+            # ?> で終わる (行コメント側で処理)。
+            if lang == "php" and not in_expr and not stack:
+                if not php_mode:
+                    opening = None
+                    if line.startswith("<?php", i) and (
+                            i + 5 >= len(line)
+                            or line[i + 5].isspace()):
+                        opening = "<?php"
+                    elif line.startswith("<?=", i):
+                        opening = "<?="
+                    elif line.startswith("<?", i) and not \
+                            line.startswith("<?xml", i) and (
+                                i + 2 >= len(line)
+                                or not line[i + 2].isalpha()):
+                        opening = "<?"
+                    if opening:
+                        result.append(opening)
+                        note_copied(opening)
+                        kept_code = True
+                        php_mode = True
+                        php_html_tag = False
+                        prev_char = None
+                        prev_word = ""
+                        i += len(opening)
+                        continue
+                    if line.startswith("<!--", i) and not php_html_tag:
+                        removed_comment = True
+                        block_consumed = True
+                        stack.append({
+                            "type": "block", "start": "<!--",
+                            "end": "-->", "depth": 1, "nested": False,
+                            "start_line": line_idx})
+                        i += 4
+                        continue
+                    if php_html_tag and char in ("'", '"'):
+                        # タグ内の属性値。中の <!-- や <?php は
+                        # 属性値の一部として守る (ただし <?php は
+                        # 実際には PHP として解釈されるため、属性値の
+                        # 中でも開きタグだけは先に判定する)。
+                        result.append(char)
+                        note_copied(char)
+                        kept_code = True
+                        stack.append({"type": "string", "quote": char,
+                                      "escape": False,
+                                      "can_span": True,
+                                      "php_attr": True})
+                        i += 1
+                        continue
+                    if char == "<" and i + 1 < len(line) and (
+                            line[i + 1].isalpha()
+                            or line[i + 1] in "/!"):
+                        php_html_tag = True
+                    elif char == ">":
+                        php_html_tag = False
+                    result.append(char)
+                    note_copied(char)
+                    if not char.isspace():
+                        kept_code = True
+                    i += 1
+                    continue
+                if line.startswith("?>", i):
+                    result.append("?>")
+                    note_copied("?>")
+                    kept_code = True
+                    php_mode = False
+                    php_html_tag = php_attr_quote is not None
+                    if php_attr_quote is not None:
+                        stack.append({"type": "string",
+                                      "quote": php_attr_quote,
+                                      "escape": False,
+                                      "can_span": True,
+                                      "php_attr": True})
+                        php_attr_quote = None
+                    prev_char = None
+                    prev_word = ""
+                    i += 2
+                    continue
+
+            # quote演算子 / sigil (Ruby %w[]、Perl q{}、Elixir ~s() 等)
+            if lang in ("ruby", "perl", "elixir"):
+                parsed_quote = _parse_quote_operator(
+                    line, i, lang, prev_char, prev_word)
+                if parsed_quote:
+                    end, quoted_frame = parsed_quote
+                    text = line[i:end]
+                    result.append(text)
+                    note_copied(text)
+                    kept_code = True
+                    stack.append(quoted_frame)
+                    i = end
+                    continue
+                # Ruby/Elixir の文字リテラル ?# 等
+                if lang in ("ruby", "elixir") and char == "?" \
+                        and i + 1 < len(line) \
+                        and line[i + 1] in "#/\\" \
+                        and _term_position(
+                            prev_char, prev_word,
+                            _RUBY_REGEX_KEYWORDS):
+                    text = line[i:i + 2]
+                    result.append(text)
+                    note_copied(text)
+                    kept_code = True
+                    i += 2
+                    continue
+                # Ruby/Perl の裸の正規表現リテラル /.../
+                if lang in ("ruby", "perl") and char == "/" \
+                        and not line.startswith("/=", i):
+                    keywords = _RUBY_REGEX_KEYWORDS \
+                        if lang == "ruby" else _PERL_REGEX_KEYWORDS
+                    strong_term = _term_position(
+                        prev_char, prev_word, keywords)
+                    method_arg = (
+                        i > 0 and line[i - 1].isspace()
+                        and prev_word
+                        and prev_word not in keywords)
+                    if strong_term or method_arg:
+                        end = _scan_js_regex(line, i)
+                        if end is not None:
+                            text = line[i:end]
+                            result.append(text)
+                            note_copied(text)
+                            kept_code = True
+                            i = end
+                            continue
+                        if strong_term and prev_char in (
+                                "=", "(", ",", "~", "!", "[", "{",
+                                ":", ";", "&", "|", "?", None):
+                            # 複数行の正規表現。項の位置が明確な
+                            # 場合だけフレームで守る。
+                            result.append(char)
+                            note_copied(char)
+                            kept_code = True
+                            stack.append(_quoted_frame(
+                                "/", interp=(lang == "ruby"),
+                                regex=True))
+                            i += 1
+                            continue
+
             # Lua の長コメント / 長文字列 (レベル付き)
             if lang == "lua":
                 m = re.match(r"--\[(=*)\[", line[i:])
@@ -658,6 +1053,28 @@ def delete_comments(lines, rules):
                             is_comment = False
                 if is_comment:
                     removed_comment = True
+                    if lang == "php" and php_mode \
+                            and token in ("//", "#"):
+                        # PHP の行コメントは ?> で終わり、そこから
+                        # HTML に戻る
+                        close = line.find("?>", i)
+                        if close != -1:
+                            result.append("?>")
+                            note_copied("?>")
+                            kept_code = True
+                            php_mode = False
+                            php_html_tag = php_attr_quote is not None
+                            if php_attr_quote is not None:
+                                stack.append({"type": "string",
+                                              "quote": php_attr_quote,
+                                              "escape": False,
+                                              "can_span": True,
+                                              "php_attr": True})
+                                php_attr_quote = None
+                            prev_char = None
+                            prev_word = ""
+                            i = close + 2
+                            continue
                     i = len(line)
                     break
                 # コメントでない記号はコードとして1文字進める
@@ -690,6 +1107,17 @@ def delete_comments(lines, rules):
                     prev_word in _JS_REGEX_KEYWORDS
                     or prev_char is None
                     or prev_char in "(,=:[!&|?{};+-*%<>^~")
+                if regex_allowed and prev_char in "+-":
+                    # 後置 ++ / -- の後ろの / は除算 (x++ / 2)。
+                    # x+++ /re/ (後置++ と二項+) のように符号が
+                    # 3つ以上続く場合は正規表現を許可する。
+                    copied = "".join(result).rstrip()
+                    trailing = len(copied) - len(
+                        copied.rstrip(prev_char))
+                    if trailing == 2 and len(copied) > 2 and (
+                            copied[-3].isalnum()
+                            or copied[-3] in "_$)]}'\"`"):
+                        regex_allowed = False
                 if regex_allowed:
                     end = _scan_js_regex(line, i)
                     if end is None:

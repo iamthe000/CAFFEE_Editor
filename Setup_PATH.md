@@ -9,6 +9,7 @@ Since `caffee.py` is a Python script, we assume the following is already set up:
   * The script contains the **Shebang line** (`#!/usr/bin/env python3`) as the very first line.
   * The script has **execute permissions** enabled (`chmod +x /path/to/caffee.py`).
   * All the `caffee_*.py` modules are in the **same directory** as `caffee.py`.
+  * On native Windows, `windows-curses` is installed (`pip install windows-curses`). Windows Python does not ship the `curses` module, so without it the editor fails to start. Installing via `pip install caffee` pulls it in automatically and needs none of this PATH setup. The integrated terminal also needs a Unix pty and is not available on native Windows; use WSL if you want it.
 
 ## 2\. Adding the Script Directory to PATH
 
@@ -48,7 +49,7 @@ The process is typically done through the graphical user interface.
 4.  Click "**New**" and paste the full path to the `CAFFEE_Editor` directory.
 5.  Ensure this new path entry is moved to the **top** of the list to give it the highest priority.
 6.  Click **OK** to save and close the windows.
-7.  **Test the setup:** Open a new Command Prompt or PowerShell window and type `caffee.py`.
+7.  **Test the setup:** Open a new Command Prompt or PowerShell window and type `python caffee.py` (typing `caffee.py` alone only works if `.py` files are associated with Python on your machine).
 
 -----
 

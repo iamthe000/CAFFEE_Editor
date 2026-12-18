@@ -17,7 +17,7 @@ There's also an [official Japanese UI plugin](https://github.com/iamthe000/CAFFE
 
 ## Install
 
-Needs Python 3.8+ and a Unix-like terminal (Linux, macOS, the ChromeOS Linux shell). `curses` is part of the standard library, so there's nothing else to install.
+Needs Python 3.8+. On Linux, macOS, and the ChromeOS Linux shell, `curses` is part of the standard library, so there's nothing else to install. Native Windows works too: Windows Python doesn't ship `curses`, so pip pulls in `windows-curses` automatically (the integrated terminal needs a Unix pty and isn't available there — use WSL if you want that).
 
 ```bash
 pip install caffee
@@ -25,9 +25,9 @@ caffee            # start with the start screen
 caffee file.py    # or open a file directly
 ```
 
-To update: `pip install caffee --upgrade`. CAFFEE also checks PyPI once a day in the background and shows a notice in the status bar when a newer stable release is out; `:upgrade` then updates it via pip. If the check fails (e.g. you're offline) it says so in the status bar and retries in about an hour instead of waiting a full day. On PEP 668 systems where pip refuses to install into the system Python, `:upgrade` explains the pipx/venv alternatives. Set `check_updates` to `false` if you don't want this.
+To update: `pip install caffee --upgrade` (or `pipx upgrade caffee` / `uv tool upgrade caffee` if you installed it that way). CAFFEE also checks PyPI in the background at startup and shows a notice in the status bar when a newer stable release is out; `:upgrade` then updates it via pip. The check only runs at startup: after a successful check it won't check again for 24 hours, and if the check fails (e.g. you're offline) it says so in the status bar and retries on a later startup, after about an hour, instead of waiting a full day. Leaving CAFFEE open for days doesn't trigger a new check — restart it. On PEP 668 systems where pip refuses to install into the system Python, and on pipx/uv installs, `:upgrade` explains the alternative instead of running pip. In the standalone binary, the notice tells you to download the new binary. Set `check_updates` to `false` if you don't want this.
 
-If you copy the files by hand instead of using pip, put all the `caffee_*.py` modules next to `caffee.py` — it imports them at startup, so `caffee.py` alone won't run.
+If you copy the files by hand instead of using pip, put all the `caffee_*.py` modules next to `caffee.py` — it imports them at startup, so `caffee.py` alone won't run. On native Windows, hand-copying also needs `pip install windows-curses` first.
 
 Startup is a bit slow because it's Python. If that bothers you, compiling with Nuitka helps a lot — see [Nuitka_Step.md](Nuitka_Step.md).
 
@@ -40,7 +40,7 @@ A few things worth knowing about:
 - **File explorer and terminal** — `Ctrl+F` and `Ctrl+N` toggle the side explorer and the terminal. From either, `Esc` or `Shift+↑` takes you back to the editor. The full-screen explorer is separate: press `Ctrl+F` on the start screen (shown at launch with no file, or after `Ctrl+S` opens a new tab, as long as `show_splash`/`start_screen_mode` are on — both are by default). In the editor `Ctrl+F` only toggles the side explorer. From full-screen, `Esc`/`Shift+↑` returns to the editor, `Enter` opens the selected file, and `Ctrl+F` switches to the side explorer. Explorer keys: `s` sort field (name/mtime/size), `o` sort order (directories stay first even in descending order), `h` hidden files, `/` glob wildcard search (`*.py`; no wildcard means substring), `a` create (a trailing `/` makes a directory), `d` delete, `r` rename, `i` details, `A` open-all (below), `PgUp`/`PgDn`/`Home`/`End`, and `Backspace`/`←`/`-` for the parent directory. It also refreshes automatically when the directory changes. Broken symlinks are shown and can be deleted with `d`.
 - **Search** — `Ctrl+W` opens the search UI. All matches are highlighted with a `(current/total)` count; `Enter`/`Ctrl+N` and `Ctrl+P` move between matches, `↑`/`↓` recalls history including the regex/case/whole-word toggles it was recorded with (kept across sessions). Toggles inside the UI: `Ctrl+R` regex/literal, `Ctrl+S` case-sensitive, `Ctrl+W` whole-word. Whole-word also works for Japanese text and things like `C++` or `-foo`. Replacement supports `\1` backreferences; in regex mode `\n` in the replacement splits the line, in literal mode it stays as two characters. `Ctrl+A` replaces all after a confirmation that shows the count, the mode, and `'old' -> 'new'`. Search works in read-only tabs and Vim normal mode too (replacing doesn't, in read-only tabs). Patterns that would hang the editor, like `(a+)+$`, are cut off by a time limit instead of freezing everything. Matches are capped at 10,000 in the UI.
 - **Project grep** — `:grep [-r] [-s] [-w] <query>` searches the current directory tree and jumps to the match you pick. Literal and case-insensitive by default. It uses ripgrep to find candidate lines when available and falls back to a Python scan; either way the final matching and file filtering are done with the Python pattern in path order, so both paths agree (regex dialects that could differ are scanned in Python from the start). Long forms `--regex`/`--case-sensitive`/`--whole-word` work too, and short flags combine (`-rsw`). Quote a flag-like query to search it literally: `:grep '-r'`. `.env*` files, binaries, hidden files, symlinks, `node_modules`, and files over 1MB are skipped. `.gitignore` is not respected. Results cap at 500 matches.
-- **Snippets** — type a trigger word and press Tab (or use `:snippet`). `$1`/`$0` are tabstops, repeated tabstops are mirrored while you type, `$$` and `\$` give a literal `$`, and `${1|a,b|}` choices expand to the first option. There are 186 built-in triggers in total: 15 languages plus a `common` set (listed below), and you can add your own in the `snippets` config. Set `snippet_tab_expand` to `false` if Tab should not expand them. Comment snippets like `todo` adapt to each language's comment syntax.
+- **Snippets** — type a trigger word and press Tab (or use `:snippet`). `$1`/`$0` are tabstops, repeated tabstops are mirrored while you type, `$$` and `\$` give a literal `$`, and `${1|a,b|}` choices expand to the first option; nested defaults like `${1:${2:x}}` flatten to the inner default. Variables (`$TM_FILENAME`) and transforms (`${1/regex/format/}`) are not supported and are left as literal text. There are 186 built-in triggers in total: 15 languages plus a `common` set (listed below), and you can add your own in the `snippets` config. Set `snippet_tab_expand` to `false` if Tab should not expand them. Comment snippets like `todo` adapt to each language's comment syntax.
 - **Git** — the branch name and file status (`~` modified, `+` new) show in the UI, `Ctrl+D` shows a diff of the current file, and `:blame` opens per-line blame in a read-only tab (shown as `blame:<file>` in the tab bar, so it doesn't look like the file itself; diff/CSV/AI tabs get `diff:`/`csv:`/`ai:` prefixes the same way).
 - **Session restore** — the start screen offers `[^R] Restore Session` to reopen last time's tabs, cursor positions, and pinned tabs (`:restore` does the same from inside the editor). Restoring merges into your current tabs instead of replacing them, so unsaved work isn't thrown away. `session_restore` in the config: `true` (default, offer it on the start screen), `"auto"` (restore on startup when no file is given), `false` (don't save or restore).
 - **Open a whole directory** — `:openall` opens every file in the current directory as a tab (`:openall <dir>` for another directory, `-r` to recurse). Hidden files, `.env*`, binaries, symlinks, and files over 1MB are skipped, as are `node_modules` and similar when recursing. Files already open aren't duplicated, and it asks first when there are more than 50 (hard limit 500 files / 32MB total, refused beyond that). `--recursive` is the long form of `-r`. In the file explorer (side or full-screen), `A` is the non-recursive version: with a directory selected it opens that directory, and with a file selected it opens the files currently shown (only the filtered ones while a search filter is active). `..`, hidden/excluded directories such as `.git`, and symlinked directories are refused. If anything opened, focus moves to the editor; if nothing did or you cancel, you stay in the explorer.
@@ -105,7 +105,7 @@ The breadcrumb bar shows the file path and the function/class you're in. If you 
 
 ## Command mode
 
-`Ctrl+P`, type a command, Enter. Tab completes command names: with several candidates it fills in the common prefix and lists them in the status bar, and pressing Tab again cycles through them (Shift+Tab goes the other way). Arguments complete too where it makes sense — file paths for `open`/`saveas`/`macro`, snippet names, setting keys, template names.
+`Ctrl+P`, type a command, Enter. Tab completes command names: with several candidates it fills in the common prefix and lists them in the status bar, and pressing Tab again cycles through them (Shift+Tab goes the other way). Arguments complete too where it makes sense — file paths for `open`/`saveas`/`macro`/`openall`, snippet names, setting keys, template names. For file arguments, pressing Tab again after cycling to a directory descends into it (Shift+Tab cycles back); `:openall` completion only offers directories it would accept.
 
 | Command | Alias | What it does |
 |---------|-------|--------------|
@@ -191,7 +191,7 @@ Options you'll most likely touch:
 - `vim_mode` — modal editing; `:set vim_mode true` applies immediately
 - `autosave` / `autosave_interval` — off by default, interval in seconds
 - `auto_close_brackets`, `enable_predictive_text`, `auto_indent` — the usual editing helpers
-- `check_updates` — the PyPI check (daily on success; failures are reported and retried after about an hour)
+- `check_updates` — the PyPI check at startup (after a success it waits 24 hours before checking again; failures are reported and retried on a later startup, after about an hour)
 - `keep_search_highlight` — leave match highlights up after closing search
 - `explorer_show_details` — file size and date in the explorer
 - `displayed_keybindings` — which keys show in the footer bar (edit via Settings → `Keybindings...`, or the list in setting.json)
@@ -248,7 +248,7 @@ ENDIF
 
 ## Plugins
 
-Drop Python scripts in `~/.caffee_setting/plugins/` (files starting with `_` are skipped) and toggle them from the plugin manager (start screen, `Ctrl+P`; `Esc` goes back, `Shift+↑` doesn't work there). Toggling moves the file to or from `plugins/disabled/` and takes effect on the next start, not immediately. A plugin defines `init(editor)` and can bind keys, add syntax highlighting rules and build commands, manipulate buffers, and post status messages. Details in [PLUGINS_ja.md](PLUGINS_ja.md) (Japanese).
+Drop Python scripts in `~/.caffee_setting/plugins/` and toggle them from the plugin manager (start screen, `Ctrl+P`; `Esc` goes back, `Shift+↑` doesn't work there). Files starting with `_` aren't loaded as plugins — they're for shared modules, which plugins can `import` (e.g. `import _helper`). Toggling moves the file to or from `plugins/disabled/` and takes effect on the next start, not immediately. A plugin defines `init(editor)` and can bind keys, register `:` commands, add syntax highlighting rules and build commands, manipulate buffers, and post status messages. Load errors are shown in the status bar, not hidden behind the success notice. Details in [PLUGINS_ja.md](PLUGINS_ja.md) (Japanese).
 
 More docs, also in Japanese: [TECHNICAL_ja.md](TECHNICAL_ja.md) for architecture and the macro engine, [Nuitka_Step.md](Nuitka_Step.md) for compiling a standalone binary, [Setup_PATH.md](Setup_PATH.md) for PATH setup.
 
@@ -267,7 +267,7 @@ Where things go:
 - Code that's tightly tied to editor state — tabs, buffers, key handling, commands — lives in the main body, `caffee.py`.
 - Stateless logic that can be tested without a screen goes in a module named after its job. Keep the modules coarse: a handful of purpose-sized files, not one file per feature, and not a catch-all either.
 
-Current layout (11 modules):
+Current layout (12 modules):
 
 | File | What's in it |
 |------|--------------|
@@ -282,10 +282,11 @@ Current layout (11 modules):
 | `caffee_command.py` | Command argument parsing and Tab completion |
 | `caffee_tetris.py` | Board logic for the hidden mini-game |
 | `caffee_constants.py` | Version and shared constants (also where the packaging reads the version from) |
+| `caffee_features.py` | Compatibility re-exports for old plugins only; no implementation lives here, and it's scheduled for removal in 3.0 |
 
 Distribution is via pip; that's the main route. Copying by hand works too, but you need all the `caffee_*.py` files next to `caffee.py`, not just the one file.
 
-Tests live in `tests/` (528 at the time of writing). Bug fixes come with a regression test. Run them with `python -m unittest discover -s tests`.
+Tests live in `tests/` (634 at the time of writing). Bug fixes come with a regression test. Run them with `python -m unittest discover -s tests`.
 
 Branch flow: work PRs go to `develop`, and releases are a separate PR from `develop` to `main` (a tag on `main` triggers the PyPI publish). Large features grow on a long-lived beta branch first — small fixes keep landing on `develop` meanwhile and get taken into the beta periodically, and the beta merges back into `develop` once it stabilises.
 

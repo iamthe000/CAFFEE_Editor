@@ -1,6 +1,17 @@
 #!/usr/bin/env python3
 import bisect
-import curses
+try:
+    import curses
+except ImportError as _curses_error:
+    # ネイティブ Windows の Python には curses が標準で入っていない。
+    # pip 経由なら windows-curses が依存として入るが、手動コピーだと
+    # 素の ModuleNotFoundError だけでは対処が分からないので案内する。
+    raise ImportError(
+        "curses is not available in this Python. "
+        "On Windows, install it with 'pip install windows-curses' "
+        "(or 'pip install caffee', which pulls it in automatically), "
+        "or run CAFFEE under WSL."
+    ) from _curses_error
 import sys
 import os
 import re
@@ -38,6 +49,8 @@ from caffee_text import (
     truncate_to_width,
     visible_window,
     join_content,
+    snap_to_cluster_boundary,
+    split_clipboard_lines,
     split_content,
     split_content_detailed,
     word_left_index,
@@ -66,11 +79,13 @@ from caffee_files import (
     is_safe_child_name,
     list_files_for_fuzzy,
     OPENALL_CONFIRM_THRESHOLD,
+    OPENALL_MAX_FILE_SIZE,
     OPENALL_MAX_FILES,
     OPENALL_MAX_TOTAL_SIZE,
     collect_openall_candidates,
     collect_openall_files,
     is_openall_excluded_root,
+    is_secret_filename,
     openall_file_ok,
     parse_openall_command,
     unique_backup_name,
@@ -118,6 +133,7 @@ from caffee_state import (
     load_session,
     normalize_session_restore_value,
     sanitize_config,
+    save_json,
     save_session,
     session_restore_mode,
 )
@@ -131,6 +147,7 @@ from caffee_tetris import (
 )
 from caffee_state import (
     build_upgrade_command,
+    detect_install_method,
     is_frozen_executable,
     fetch_latest_stable_version,
     load_update_state,
@@ -140,6 +157,7 @@ from caffee_state import (
     update_available,
     update_notice_message,
     update_check_failed_message,
+    upgrade_guidance_message,
 )
 
 # --- 括弧・行操作・タブ並び替え・Undo 履歴 ---
@@ -273,16 +291,34 @@ class UndoHistory:
             self._limit = 50
 
     @staticmethod
-    def _snap(lines, cursor_y, cursor_x):
-        return (list(lines), cursor_y, cursor_x)
+    def _snap(lines, cursor_y, cursor_x, line_endings=None,
+              final_newline=None, newline=None):
+        if line_endings is None and final_newline is None \
+                and newline is None:
+            return (list(lines), cursor_y, cursor_x)
+        # 改行情報も含める。含めないと混在改行ファイルで Undo した
+        # ときに行ごとの改行・末尾改行が黙って変わってしまう。
+        return (list(lines), cursor_y, cursor_x,
+                list(line_endings) if line_endings is not None else None,
+                final_newline, newline)
+
+    @staticmethod
+    def _snap_content(snap):
+        # カーソル位置を除いた内容部分 (同一判定用)
+        if len(snap) > 3:
+            return (snap[0], snap[3], snap[4], snap[5])
+        return (snap[0], None, None, None)
 
     def reset(self):
         self._undo.clear()
         self._redo.clear()
 
-    def record(self, lines, cursor_y, cursor_x):
-        snap = self._snap(lines, cursor_y, cursor_x)
-        if self._undo and self._undo[-1][0] == snap[0]:
+    def record(self, lines, cursor_y, cursor_x, line_endings=None,
+               final_newline=None, newline=None):
+        snap = self._snap(lines, cursor_y, cursor_x, line_endings,
+                          final_newline, newline)
+        if self._undo and self._snap_content(self._undo[-1]) \
+                == self._snap_content(snap):
             # 同じ内容の連続記録はカーソル位置だけ更新する
             self._undo[-1] = snap
         else:
@@ -291,19 +327,25 @@ class UndoHistory:
                 del self._undo[:len(self._undo) - self.limit]
         self._redo.clear()
 
-    def undo(self, lines, cursor_y, cursor_x):
+    def undo(self, lines, cursor_y, cursor_x, line_endings=None,
+             final_newline=None, newline=None):
         if not self._undo:
             return None
-        self._redo.append(self._snap(lines, cursor_y, cursor_x))
-        lines_out, y, x = self._undo.pop()
-        return (list(lines_out), y, x)
+        self._redo.append(self._snap(lines, cursor_y, cursor_x,
+                                     line_endings, final_newline,
+                                     newline))
+        snap = self._undo.pop()
+        return (list(snap[0]),) + snap[1:]
 
-    def redo(self, lines, cursor_y, cursor_x):
+    def redo(self, lines, cursor_y, cursor_x, line_endings=None,
+             final_newline=None, newline=None):
         if not self._redo:
             return None
-        self._undo.append(self._snap(lines, cursor_y, cursor_x))
-        lines_out, y, x = self._redo.pop()
-        return (list(lines_out), y, x)
+        self._undo.append(self._snap(lines, cursor_y, cursor_x,
+                                     line_endings, final_newline,
+                                     newline))
+        snap = self._redo.pop()
+        return (list(snap[0]),) + snap[1:]
 
     @property
     def can_undo(self):
@@ -392,7 +434,7 @@ DEFAULT_CONFIG = {
     "show_minimap": False, # ミニマップを表示するか (:minimap で切替)
     "minimap_width": 12, # ミニマップの幅
     "snippet_tab_expand": True, # Tabキーでスニペットを展開するか
-    "check_updates": True, # 起動時にPyPIで新しい正式版を確認するか (成功時1日1回、失敗時は通知して1時間後に再確認)
+    "check_updates": True, # 起動時にPyPIで新しい正式版を確認するか (成功したら24時間、失敗したら1時間空けて起動し直すまで再確認しない)
     "keep_search_highlight": False, # 検索UIを閉じた後もマッチのハイライトを残すか
     "snippets": {}, # ユーザースニペット {"common": {"todo": "..."}, "python": {...}}
     # --------------------------
@@ -996,6 +1038,38 @@ def load_ai_api_config():
     return ai_config, load_error
 
 
+def user_config_diff(config, plugin_defaults=None, plugin_templates=None):
+    """setting.json に書く分 (デフォルトと違う項目だけ) を返す。
+
+    プラグイン登録キーは、登録デフォルトと等しい間は書かない。
+    テンプレートは、組み込み・プラグイン登録と違う分だけ書く
+    (全部書くと、プラグインを外した後もそのテンプレートが
+    ユーザー設定として残り続けてしまう)。
+    """
+    plugin_defaults = plugin_defaults or {}
+    plugin_templates = plugin_templates or {}
+    user_config = {}
+    for key, value in config.items():
+        if key == "templates" and isinstance(value, dict):
+            default_templates = DEFAULT_CONFIG.get("templates", {})
+            diff = {
+                lang: body for lang, body in value.items()
+                if default_templates.get(lang) != body
+                and plugin_templates.get(lang) != body
+            }
+            if diff:
+                user_config[key] = diff
+        elif key in DEFAULT_CONFIG:
+            if DEFAULT_CONFIG[key] != value:
+                user_config[key] = value
+        elif key in plugin_defaults:
+            if plugin_defaults[key] != value:
+                user_config[key] = value
+        else:
+            user_config[key] = value
+    return user_config
+
+
 class _TrackedLines(list):
     """変更のたびに version が増える行リスト。
 
@@ -1221,19 +1295,54 @@ class Buffer:
             old_endings += [self.newline] * (
                 len(old_lines) - len(old_endings))
         new_endings = [None] * len(new_lines)
-        matcher = difflib.SequenceMatcher(
-            None, old_lines, new_lines, autojunk=False)
-        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-            if tag == "equal":
-                for k in range(j2 - j1):
-                    new_endings[j1 + k] = old_endings[i1 + k]
-            elif tag == "replace":
-                # 最後の新しい行が、置き換えられた最後の行の改行を継ぐ
-                if j2 > j1 and i2 > i1:
-                    new_endings[j2 - 1] = old_endings[i2 - 1]
-                    paired = min(i2 - i1, j2 - j1)
-                    for k in range(paired - 1):
-                        new_endings[j1 + k] = old_endings[i1 + k]
+        # 共通の前後を先に剥がす。全体へ difflib を掛けると
+        # 大きいファイルの Undo/置換が毎回重くなる。変化部分が
+        # 大きすぎる場合は位置対応で改行を引き継ぐ (近似だが、
+        # 前後の不変部分は正確に保たれる)。
+        prefix = 0
+        limit = min(len(old_lines), len(new_lines))
+        while prefix < limit and old_lines[prefix] == new_lines[prefix]:
+            prefix += 1
+        suffix = 0
+        while suffix < limit - prefix and \
+                old_lines[len(old_lines) - 1 - suffix] == \
+                new_lines[len(new_lines) - 1 - suffix]:
+            suffix += 1
+        for k in range(prefix):
+            new_endings[k] = old_endings[k]
+        for k in range(suffix):
+            new_endings[len(new_lines) - 1 - k] = \
+                old_endings[len(old_lines) - 1 - k]
+        old_mid = old_lines[prefix:len(old_lines) - suffix]
+        new_mid_len = len(new_lines) - suffix - prefix
+        if old_mid and new_mid_len > 0:
+            if len(old_mid) + new_mid_len <= 4000:
+                matcher = difflib.SequenceMatcher(
+                    None, old_mid,
+                    new_lines[prefix:prefix + new_mid_len],
+                    autojunk=False)
+                for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                    if tag == "equal":
+                        for k in range(j2 - j1):
+                            new_endings[prefix + j1 + k] = \
+                                old_endings[prefix + i1 + k]
+                    elif tag == "replace":
+                        # 最後の新しい行が、置き換えられた最後の
+                        # 行の改行を継ぐ
+                        if j2 > j1 and i2 > i1:
+                            new_endings[prefix + j2 - 1] = \
+                                old_endings[prefix + i2 - 1]
+                            paired = min(i2 - i1, j2 - j1)
+                            for k in range(paired - 1):
+                                new_endings[prefix + j1 + k] = \
+                                    old_endings[prefix + i1 + k]
+            else:
+                paired = min(len(old_mid), new_mid_len)
+                for k in range(paired):
+                    new_endings[prefix + k] = old_endings[prefix + k]
+                # 変化部分の最後の行は旧・変化部分の最後の改行を継ぐ
+                new_endings[prefix + new_mid_len - 1] = \
+                    old_endings[prefix + len(old_mid) - 1]
         style = self._style_ending()
         for i, ending in enumerate(new_endings):
             if ending is None:
@@ -1257,8 +1366,19 @@ class Buffer:
     def get_content(self):
         return self.lines[:]
 
-    def set_content(self, lines):
-        self.lines = list(lines) if lines else [""]
+    def set_content(self, lines, line_endings=None, newline=None):
+        if line_endings is None and newline is None:
+            self.lines = list(lines) if lines else [""]
+            return
+        # 改行情報が明示された差し替え (Undo/Redo) は対応付けの
+        # 推定 (difflib) をせず、そのまま復元する
+        new_lines = list(lines) if lines else [""]
+        if newline in _VALID_ENDINGS:
+            self.newline = newline
+        self._line_endings = self._normalize_endings(
+            list(line_endings) if line_endings is not None
+            else list(self._line_endings), len(new_lines))
+        self._lines = _TrackedLines(new_lines, owner=self)
 
     def clone(self):
         return Buffer([line for line in self.lines],
@@ -1525,18 +1645,22 @@ class PluginManager:
                 })
 
         # Disabled plugins
+        # "_" 始まりは共通モジュール/下書きでプラグインではないので、
+        # 有効側と同じく一覧に出さない (disabled/_foo.py を有効化すると
+        # plugins/_foo.py へ移って一覧から消える、という食い違いを防ぐ)。
         if os.path.exists(self.disabled_dir):
             for f in glob.glob(os.path.join(self.disabled_dir, "*.py")):
+                if os.path.basename(f).startswith("_"): continue
                 self.items.append({
                     "name": os.path.basename(f),
                     "path": f,
                     "enabled": False
                 })
-        
-        self.items.sort(key=lambda x: x["name"])
+
+        self.items.sort(key=lambda x: (x["name"], not x["enabled"]))
         # インデックス範囲の修正
-        if self.selected_index >= len(self.items) and len(self.items) > 0:
-            self.selected_index = len(self.items) - 1
+        if self.selected_index >= len(self.items):
+            self.selected_index = max(0, len(self.items) - 1)
 
     def navigate(self, delta):
         if not self.items: return
@@ -1549,16 +1673,22 @@ class PluginManager:
         
         item = self.items[self.selected_index]
         src = item["path"]
-        
+
+        if item["enabled"]:
+            dst = os.path.join(self.disabled_dir, item["name"])
+            dst_label = "disabled/"
+        else:
+            dst = os.path.join(self.plugin_dir, item["name"])
+            dst_label = "plugins/"
+        if os.path.exists(dst):
+            # 同名が両方にある状態で切り替えると、shutil.move が
+            # 移動先を黙って上書きして片方を消してしまう。
+            self.refresh_list()
+            return (f"Cannot toggle {item['name']}: it already exists "
+                    f"in {dst_label}. Rename or remove one first.")
+
         try:
-            if item["enabled"]:
-                # Disable it (move to disabled_dir)
-                dst = os.path.join(self.disabled_dir, item["name"])
-                shutil.move(src, dst)
-            else:
-                # Enable it (move to plugin_dir)
-                dst = os.path.join(self.plugin_dir, item["name"])
-                shutil.move(src, dst)
+            shutil.move(src, dst)
             
             self.refresh_list()
             return "Restart editor to apply changes."
@@ -1710,8 +1840,14 @@ class KeybindingSettingsManager:
 
 class SettingsManager:
     """設定を対話的に編集するクラス"""
-    def __init__(self, config):
+    def __init__(self, config, plugin_defaults=None,
+                 plugin_templates=None):
         self.config = config
+        # プラグイン登録のデフォルト値。値がデフォルトと等しい間は
+        # setting.json に書き戻さない (ファイルから消したキーが
+        # 保存のたびに復活するのを防ぐ)。
+        self.plugin_defaults = plugin_defaults or {}
+        self.plugin_templates = plugin_templates or {}
         self.items = []
         self.selected_index = 0
         self.scroll_offset = 0
@@ -1917,26 +2053,15 @@ class SettingsManager:
         return "Value changed. Press ^O to save."
 
     def save_settings(self):
-        setting_dir = get_config_dir()
-        setting_file = os.path.join(setting_dir, "setting.json")
+        setting_file = os.path.join(get_config_dir(), "setting.json")
 
-        # DEFAULT_CONFIGと比較し、変更された項目のみ保存
-        user_config = {}
-        for key, value in self.config.items():
-            if key in DEFAULT_CONFIG and DEFAULT_CONFIG[key] != value:
-                user_config[key] = value
-            elif key not in DEFAULT_CONFIG:
-                 user_config[key] = value
+        # デフォルト (プラグイン登録分を含む) と違う項目のみ保存
+        user_config = user_config_diff(
+            self.config, self.plugin_defaults, self.plugin_templates)
 
-        try:
-            os.makedirs(setting_dir, exist_ok=True)
-            tmp_file = f"{setting_file}.{os.getpid()}.tmp"
-            with open(tmp_file, 'w', encoding='utf-8') as f:
-                json.dump(user_config, f, indent=4, ensure_ascii=False)
-            os.replace(tmp_file, setting_file)
+        if save_json(setting_file, user_config, indent=4):
             return "Settings saved to setting.json"
-        except OSError as e:
-            return f"Error saving settings: {e}"
+        return f"Error saving settings: could not write {setting_file}"
 
     def draw(self, stdscr, height, width, colors):
         self.sync_values()
@@ -2242,11 +2367,31 @@ class FileExplorer:
 
         item = self.files[self.selected_index]
         name = item["name"]
+        target_path = os.path.join(self.current_path, name)
 
-        if not self.editor._prompt_for_confirmation(f"Delete '{name}'? (y/n)"):
+        # 開いているタブ (配下のファイル含む) がある場合は、
+        # 消す前にその旨を明示する。未保存変更があればなおさら。
+        target_canon = canonical_path(target_path)
+        open_tabs = []
+        for tab in getattr(self.editor, "tabs", []) or []:
+            if not getattr(tab, "filename", None) \
+                    or "://" in tab.filename:
+                continue
+            tab_canon = canonical_path(tab.filename)
+            if tab_canon == target_canon or tab_canon.startswith(
+                    target_canon + os.sep):
+                open_tabs.append(tab)
+        prompt = f"Delete '{name}'? (y/n)"
+        if open_tabs:
+            unsaved = any(getattr(tab, "modified", False)
+                          for tab in open_tabs)
+            prompt = (f"Delete '{name}'? It is open in "
+                      f"{len(open_tabs)} tab(s)"
+                      + (" with unsaved changes" if unsaved else "")
+                      + ". (y/n)")
+        if not self.editor._prompt_for_confirmation(prompt):
              return "Deletion cancelled."
 
-        target_path = os.path.join(self.current_path, name)
         try:
             if os.path.islink(target_path) or not item["is_dir"]:
                 # symlink はリンク先ではなくリンク自体を削除する
@@ -2274,6 +2419,10 @@ class FileExplorer:
 
         new_name = self.editor._prompt_for_input(f"Rename '{old_name}' to: ", default_text=old_name)
 
+        if new_name:
+            # 末尾の / は作成時と同様に許容して落とす。そのまま
+            # os.rename へ渡すと生の Errno が返ってしまう。
+            new_name = new_name.rstrip("/")
         if not new_name or new_name == old_name:
             return "Rename cancelled."
         if not is_safe_child_name(new_name):
@@ -2326,9 +2475,23 @@ class FileExplorer:
             return f"Error: {e}"
 
     def draw(self, stdscr, y, x, h, w, colors):
+        if h <= 0 or w <= 0:
+            return
+        # 小さい高さでは装飾 (区切り線・フッター) より選択行の
+        # 可視性を優先する。h=3 以下で従来配置のままだと選択行が
+        # フッターに上書きされる/領域外へ出て見えなくなる。
+        show_header = h >= 2
+        show_separator = h >= 4
+        show_footer = h >= 3
+        list_start_y = y + 2 if show_separator else (
+            y + 1 if show_header else y)
+        list_end_y = y + h - 1 if show_footer else y + h
+        if h >= 5:
+            list_end_y -= 1  # フッター前の空行 (従来配置)
+        list_h = max(1, list_end_y - list_start_y)
         # --- 1. ヘッダー情報の準備 ---
         path_str = self.current_path
-        if len(path_str) > w - 4:
+        if w > 7 and len(path_str) > w - 4:
             path_str = "..." + path_str[-(w - 7):]
 
         dirs_count = getattr(self, "_dirs_count", 0)
@@ -2349,21 +2512,26 @@ class FileExplorer:
                 stdscr.addch(y + i, x + w - 1, '│')
             stdscr.attroff(colors["ui_border"])
 
-            # 上部ヘッダー
-            stdscr.addstr(y, x, header_l.ljust(w), colors["header"] | curses.A_BOLD)
-            stdscr.addstr(y, x + w - len(header_r) - 1, header_r, colors["header"] | curses.A_BOLD)
+            if show_header:
+                # 上部ヘッダー
+                header_text = slice_to_width(header_l, w)
+                header_text += " " * max(
+                    0, w - get_string_display_width(header_text))
+                stdscr.addstr(y, x, header_text,
+                              colors["header"] | curses.A_BOLD)
+                if w > len(header_r) + 1:
+                    stdscr.addstr(y, x + w - len(header_r) - 1, header_r, colors["header"] | curses.A_BOLD)
 
-            # 検索情報と区切り線
-            stdscr.addstr(y + 1, x, ("─" * (w-1))[:w-1], colors["ui_border"])
-            if search_info:
-                stdscr.addstr(y + 1, x + 2, search_info, colors["header"])
+            if show_separator:
+                # 検索情報と区切り線
+                stdscr.addstr(y + 1, x, ("─" * (w-1))[:w-1], colors["ui_border"])
+                if search_info:
+                    stdscr.addstr(y + 1, x + 2, slice_to_width(search_info, max(0, w - 2)), colors["header"])
 
         except curses.error: pass
 
         # --- 3. ファイルリストの描画 ---
-        list_h = max(1, h - 4) # Header, separator, footer
         self.page_size = list_h
-        list_start_y = y + 2
         
         if self.selected_index < self.scroll_offset:
             self.scroll_offset = self.selected_index
@@ -2469,12 +2637,14 @@ class FileExplorer:
             except curses.error: pass
 
         # --- 4. フッター (Help) ---
-        try:
-            footer_y = y + h - 1
-            stdscr.addstr(footer_y, x, "─" * (w-1), colors["ui_border"])
-            help_text = " [a/d/r]File [A]OpenAll [s/o]Sort [h]Hid [/]Srch [PgUp/Dn]Page [Home/End] [Bksp]Up [Ent]Open "
-            stdscr.addstr(footer_y, x + 2, help_text[:w-3], colors["header"])
-        except curses.error: pass
+        if show_footer:
+            try:
+                footer_y = y + h - 1
+                stdscr.addstr(footer_y, x, "─" * max(0, w-1), colors["ui_border"])
+                help_text = " [a/d/r]File [A]OpenAll [s/o]Sort [h]Hid [/]Srch [PgUp/Dn]Page [Home/End] [Bksp]Up [Ent]Open "
+                if w > 3:
+                    stdscr.addstr(footer_y, x + 2, help_text[:w-3], colors["header"])
+            except curses.error: pass
 
 
 def terminal_fkey_sequence(number):
@@ -2503,6 +2673,7 @@ class Terminal:
         self._cols = 80
         self.exited = False
         self._started = False
+        self._pending_input = bytearray()  # pty へ送り切れていない入力
 
         if HAS_PTY and autostart:
             self.start_shell()
@@ -2510,22 +2681,66 @@ class Terminal:
             self.lines = ["Terminal not supported on this OS (requires pty)."]
             self.exited = True
 
+    @staticmethod
+    def _shell_argv(env):
+        """SHELL 環境変数から (argv, 警告文) を作る。
+
+        空・空白のみは /bin/sh、引数付き ("/bin/bash -l" 等) は
+        分割して使う。実行できない値のまま fork すると子が無言で
+        終了して原因が分からないため、親側で検証して /bin/sh へ
+        フォールバックし、警告を返す。
+        """
+        raw = env.get("SHELL", "")
+        if raw is None or not str(raw).strip():
+            return ["/bin/sh"], None
+        try:
+            argv = shlex.split(str(raw))
+        except ValueError:
+            argv = []
+        if not argv:
+            return ["/bin/sh"], \
+                f"[SHELL={raw!r} could not be parsed; using /bin/sh]"
+        prog = argv[0].lstrip("-")  # ログインシェル表記 "-bash" 等
+        if "/" in prog:
+            executable = os.path.isfile(prog) and os.access(prog, os.X_OK)
+        else:
+            executable = shutil.which(prog) is not None
+        if not executable:
+            return ["/bin/sh"], \
+                f"[SHELL={raw!r} is not executable; using /bin/sh]"
+        return argv, None
+
     def start_shell(self):
         env = os.environ.copy()
         env["TERM"] = "dumb"
         env.setdefault("COLUMNS", str(self._cols))
         env.setdefault("LINES", str(self._rows))
+        argv, warning = self._shell_argv(env)
         self.pid, self.master_fd = pty.fork()
         if self.pid == 0:
-            shell = env.get("SHELL", "/bin/sh")
             try:
-                os.execvpe(shell, [shell], env)
+                # "-bash" のようなログイン表記は実行ファイル名として
+                # は使えないので、argv[0] はそのままに実体を探す
+                os.execvpe(argv[0].lstrip("-"), argv, env)
             except Exception:
-                sys.exit(1)
+                try:
+                    os.execvpe("/bin/sh", ["/bin/sh"], env)
+                except Exception:
+                    sys.exit(1)
         else:
             os.set_blocking(self.master_fd, False)
             self.exited = False
             self._started = True
+            self._pending_input = bytearray()
+            if warning:
+                if self.lines and self.lines[-1] != "":
+                    self.lines.append(warning)
+                elif self.lines:
+                    self.lines[-1] = warning
+                else:
+                    self.lines.append(warning)
+                self.lines.append("")
+                self._cursor_col = 0
             self._apply_winsize()
 
     def is_alive(self):
@@ -2567,6 +2782,7 @@ class Terminal:
             self.pid = None
         self._decoder = None
         self._pending_ansi = ""
+        self._pending_input = bytearray()
         self._cursor_col = 0
         self.scroll_offset = 0
         if self.lines and self.lines[-1] != "":
@@ -2616,6 +2832,35 @@ class Terminal:
     def scroll_to_bottom(self):
         self.scroll_offset = 0
 
+    # 送信キューの上限。これを超える入力は受け付けない
+    # (無制限に溜めてメモリを圧迫しない)。
+    _PENDING_INPUT_LIMIT = 64 * 1024 * 1024
+
+    def _flush_pending_input(self):
+        """送信キューを送れる分だけ pty へ書く。
+
+        master_fd は非ブロッキングなので、大きな貼り付けでは
+        部分書き込みや BlockingIOError が普通に起きる。それを
+        シェル終了と誤認したり残りを捨てたりせず、キューに
+        残して read_output のたびに続きを送る。
+        """
+        queue = getattr(self, "_pending_input", None)
+        if not queue or self.master_fd is None:
+            return True
+        while queue:
+            try:
+                written = os.write(self.master_fd, bytes(queue))
+            except (BlockingIOError, InterruptedError):
+                return True  # 詰まっているだけ。終了ではない
+            except OSError:
+                self.exited = True
+                queue.clear()
+                return False
+            if written <= 0:
+                return True
+            del queue[:written]
+        return True
+
     def write_input(self, data):
         if not data:
             return False
@@ -2623,12 +2868,15 @@ class Terminal:
             # シェル終了後の入力は再起動の合図として扱い、
             # その入力自体は新しいシェルへ送らない (誤実行防止)。
             return self.restart()
-        try:
-            os.write(self.master_fd, data.encode('utf-8'))
-            return True
-        except OSError:
-            self.exited = True
+        raw = data if isinstance(data, (bytes, bytearray)) \
+            else data.encode('utf-8')
+        queue = getattr(self, "_pending_input", None)
+        if queue is None:
+            queue = self._pending_input = bytearray()
+        if len(queue) + len(raw) > self._PENDING_INPUT_LIMIT:
             return False
+        queue.extend(raw)
+        return self._flush_pending_input()
 
     def _feed_text(self, text):
         """出力テキストを行バッファへ取り込む。
@@ -2642,13 +2890,17 @@ class Terminal:
             self.lines.append("")
         if not hasattr(self, "_cursor_col"):
             self._cursor_col = get_string_display_width(self.lines[-1])
+        appended = 0
         pos = 0
         for match in re.finditer(r"[\x00-\x1f]", text):
             if match.start() > pos:
                 self._write_chars(text[pos:match.start()])
             cluster = match.group()
             if cluster == "\n":
+                if len(self.lines[-1]) > 10000:
+                    self.lines[-1] = self.lines[-1][-10000:]
                 self.lines.append("")
+                appended += 1
                 self._cursor_col = 0
                 self._line_width = 0
                 self._line_width_text = self.lines[-1]
@@ -2663,10 +2915,23 @@ class Terminal:
             pos = match.end()
         if pos < len(text):
             self._write_chars(text[pos:])
-        self.lines = [l[-10000:] if len(l) > 10000 else l
-                      for l in self.lines]
+        # 長すぎる行は末尾を残して切り捨てる。現在行ではカーソル列も
+        # 落とした分だけ戻さないと、以降の上書き位置がずれる。
+        if self.lines and len(self.lines[-1]) > 10000:
+            dropped = self.lines[-1][:-10000]
+            self.lines[-1] = self.lines[-1][-10000:]
+            self._cursor_col = max(
+                0, self._cursor_col
+                - get_string_display_width(dropped))
+            self._line_width = get_string_display_width(self.lines[-1])
+            self._line_width_text = self.lines[-1]
+            if self._cursor_col > self._line_width:
+                self._cursor_col = self._line_width
         if len(self.lines) > self.buffer_limit:
             self.lines = self.lines[-self.buffer_limit:]
+        # 上限で古い行が落ちても、追加された行数を返すことで
+        # 閲覧位置 (scroll_offset) を正しく追従させられる
+        return appended
 
     def _write_chars(self, text):
         """表示セル位置 _cursor_col に text を上書きする。"""
@@ -2738,6 +3003,9 @@ class Terminal:
     def read_output(self):
         if self.master_fd is None:
             return False
+        # 送信キューに残りがあれば、読む前に送れる分を送る
+        # (メインループが毎フレーム呼ぶので貼り付けが進む)
+        self._flush_pending_input()
         try:
             chunks = []
             eof = False
@@ -2775,11 +3043,11 @@ class Terminal:
                     self._pending_ansi = ""
                 text = strip_ansi(text)
                 if text:
-                    before = len(self.lines)
-                    self._feed_text(text)
+                    added = self._feed_text(text) or 0
                     if getattr(self, "scroll_offset", 0) > 0:
-                        # 閲覧中の位置が流れないようオフセットを追従
-                        added = max(0, len(self.lines) - before)
+                        # 閲覧中の位置が流れないようオフセットを追従。
+                        # 上限で古い行が落ちて総行数が変わらなくても、
+                        # 追加された行数分だけ底から離れる。
                         self.scroll_offset += added
                 changed = True
             if (eof or not self.is_alive()) and not self.is_alive():
@@ -2859,6 +3127,8 @@ class EditorTab:
         self.pinned = False
         self.saved_lines = list(buffer.lines)
         self.final_newline = False
+        self._pending_history = None  # 未確定の編集前スナップショット
+        self.mark_saved()
         # newline / line_endings は Buffer 側で保持する (下のプロパティ)。
         # buffer 差し替え (csv/blame 等) でも改行情報が付いてくる。
         # 検索状態はタブ単位 (別タブを置換で壊さない)
@@ -2874,6 +3144,9 @@ class EditorTab:
         self.search_case_sensitive = False # 大文字小文字を区別 (Ctrl+S切替、タブ単位)
         self.search_whole_word = False # 単語単位検索 (Ctrl+W切替、タブ単位)
         self.search_truncated = False # 上限・タイムアウトで部分結果か
+        self.search_skipped_lines = 0 # 長すぎて検索を飛ばした行数
+        self.search_timed_out = False
+        self.search_limit_truncated = False # 件数上限で切れたか
         self.search_origin = None # ライブ検索の起点 (開いた時点のカーソル)
         self.search_jumped = False # 明示的にマッチへジャンプ済みか
         # 検索結果の鮮度判定用: 結果を計算した時点のバッファ状態と条件。
@@ -2921,6 +3194,26 @@ class EditorTab:
     def line_endings(self, value):
         self.buffer.line_endings = value
 
+    def mark_saved(self):
+        """現在の内容を保存済み状態として記録する (改行情報含む)。"""
+        self.saved_lines = list(self.buffer.lines)
+        self.saved_line_endings = list(
+            getattr(self.buffer, "line_endings", []) or [])
+        self.saved_final_newline = bool(
+            getattr(self, "final_newline", False))
+        self.saved_newline = getattr(self.buffer, "newline", "\n")
+
+    def matches_saved(self):
+        """保存済み状態と一致するか (行・改行・末尾改行まで見る)。"""
+        return (list(self.buffer.lines)
+                == list(getattr(self, "saved_lines", []))
+                and list(getattr(self.buffer, "line_endings", []) or [])
+                == list(getattr(self, "saved_line_endings", []) or [])
+                and bool(getattr(self, "final_newline", False))
+                == bool(getattr(self, "saved_final_newline", False))
+                and getattr(self.buffer, "newline", "\n")
+                == getattr(self, "saved_newline", "\n"))
+
 
 class Editor(EditorDrawMixin):
     def __init__(self, stdscr, filename=None, start_time=None):
@@ -2932,31 +3225,48 @@ class Editor(EditorDrawMixin):
         self.nerd_font_icons = dict(NERD_FONT_ICONS)
         self.plugin_key_bindings = {}
         self.plugin_commands = {}
+        # プラグインが登録した設定デフォルト/テンプレート。
+        # :reload で setting.json から消えたキーを、古いユーザー値
+        # ではなく登録デフォルトへ戻すために覚えておく。
+        self._plugin_config_defaults = {}
+        self._plugin_templates = {}
+        self._plugin_load_problems = [] # 読み込み時の問題 (後で表示)
+        self._user_template_languages = set()
         self.status_message = ""
         self.status_expire_time = None
         self._pending_update_version = None # アップデート通知待ちの新バージョン
         self._upgrade_running = False # :upgrade 実行中か
+        self._update_check_running = False # アップデート確認スレッド実行中か
         self._pending_upgrade_result = None # :upgrade 完了通知待ち (成功か, 文)
         self._pending_notices = [] # 重要な表示を上書きせず後で出す通知
+        self.tabs = []
+        self.active_tab_idx = 0
+        self.height, self.width = stdscr.getmaxyx()
 
-        # プラグインをロードして、カスタム設定とシンタックスを登録
-        self.load_plugins()
-
-        # ユーザー設定をロード（プラグイン設定を上書き可能）
+        # ユーザー設定を先に読む。プラグイン init の時点で
+        # editor.config が setting.json の値を反映しているようにする
+        # (以前はデフォルトだけが見えていた)。register_config の
+        # デフォルトは、setting.json に値があればそちらが勝つ。
         user_config, config_error = load_config()
-        plugin_defaults = {k: v for k, v in self.config.items()
-                           if k not in DEFAULT_CONFIG}
-        plugin_templates = dict(self.config.get("templates", {}) or {})
         self.config = sanitize_config(user_config, DEFAULT_CONFIG)
-        for k, v in plugin_defaults.items():
-            self.config.setdefault(k, v)
-        merged_templates = dict(plugin_templates)
-        merged_templates.update(self.config.get("templates", {}) or {})
-        if merged_templates:
-            self.config["templates"] = merged_templates
+        user_templates = user_config.get("templates") \
+            if isinstance(user_config, dict) else None
+        if isinstance(user_templates, dict):
+            self._user_template_languages = {
+                lang for lang, body in user_templates.items()
+                if isinstance(lang, str) and isinstance(body, str)}
 
-        # AI API設定をロード
+        # AI API設定もプラグインより前に読む
         self.ai_api_config, ai_api_error = load_ai_api_config()
+
+        # コマンド表もプラグイン init より前に構築する
+        # (editor.commands の確認や register_command が使えるように)
+        self.commands = self._build_commands()
+
+        # プラグインをロードして、カスタム設定とシンタックスを登録。
+        # この時点でタブや各マネージャーはまだない。バッファ操作は
+        # bind_key / register_command のコールバック側で行う想定。
+        self.load_plugins()
 
         # アップデート確認 (バックグラウンド、UIをブロックしない)
         self._start_update_check()
@@ -2968,10 +3278,7 @@ class Editor(EditorDrawMixin):
 
         self.git_branch = self._get_git_branch()
 
-        # タブ管理の初期化
-        self.tabs = []
-        self.active_tab_idx = 0
-        
+        # 最初のタブは下で作る (tabs 自体はプラグイン読み込み前に用意済み)
         # 最初のタブを作成
         initial_lines, load_err, nl, final_nl, endings = \
             self.load_file_detailed(filename)
@@ -2987,6 +3294,7 @@ class Editor(EditorDrawMixin):
         first_tab.newline = nl
         first_tab.final_newline = final_nl
         first_tab.line_endings = endings
+        first_tab.mark_saved()
         self._update_tab_git_status(first_tab)
         self.tabs.append(first_tab)
         
@@ -3040,7 +3348,9 @@ class Editor(EditorDrawMixin):
                                  autostart=bool(self.show_terminal))
         self.plugin_manager = PluginManager(get_config_dir())
         self.macro_manager = MacroManager(self)
-        self.settings_manager = SettingsManager(self.config)
+        self.settings_manager = SettingsManager(
+            self.config, self._plugin_config_defaults,
+            self._plugin_templates)
         self.keybinding_settings_manager = KeybindingSettingsManager(self)
         
         self.clipboard = []
@@ -3053,6 +3363,47 @@ class Editor(EditorDrawMixin):
         self.should_exit = False
         self.start_time = start_time
         
+
+        self.init_colors()
+
+        # Check for Nerd Font support after colors are initialized
+        self._check_nerd_font_support()
+
+        # 起動時のエラーは、プラグイン読み込みエラーの表示を
+        # 上書きしないよう、そちらがある場合は後回し通知に回す
+        startup_errors = [e for e in (config_error, load_err, ai_api_error)
+                          if e]
+        if startup_errors and self._plugin_load_problems:
+            for error in startup_errors:
+                self._queue_notice(error)
+        elif startup_errors:
+            self.set_status(startup_errors[0], timeout=5)
+            for error in startup_errors[1:]:
+                self._queue_notice(error)
+
+        # --- 起動画面制御 ---
+        show_splash = self.config.get("show_splash", True)
+
+        if show_splash:
+            # 1. ファイルなし & スタートスクリーンモードONの場合 -> インタラクティブ待機
+            if not filename and not self._session_restored and self.config.get("start_screen_mode", False):
+                self.run_interactive_start_screen()
+            # 2. それ以外 (ファイル指定あり or モードOFF) -> 通常のスプラッシュ (時間指定)
+            else:
+                duration = self.config.get("splash_duration", 2000)
+                # ファイルなしでモードOFFなら待機、ファイルありなら一定時間
+                if not filename and not self._session_restored:
+                    self.show_start_screen(duration_ms=None, interactive=False)
+                else:
+                    self.show_start_screen(duration_ms=duration, interactive=False)
+
+        if self._session_restore_pending and not self.status_message:
+            self.set_status(
+                "Previous session available. Run :restore to reopen it.",
+                timeout=5)
+
+    def _build_commands(self):
+        """組み込みコマンド表。プラグイン init より前に構築する。"""
         self.commands = {
             'open': self._command_open,
             'o': self._command_open,
@@ -3110,39 +3461,7 @@ class Editor(EditorDrawMixin):
             'tetris': self._command_tetris,
             'reload': self.reload_config,
         }
-
-        self.init_colors()
-
-        # Check for Nerd Font support after colors are initialized
-        self._check_nerd_font_support()
-
-        if config_error:
-            self.set_status(config_error, timeout=5)
-        elif load_err:
-            self.set_status(load_err, timeout=5)
-        elif ai_api_error:
-            self.set_status(ai_api_error, timeout=5)
-
-        # --- 起動画面制御 ---
-        show_splash = self.config.get("show_splash", True)
-        
-        if show_splash:
-            # 1. ファイルなし & スタートスクリーンモードONの場合 -> インタラクティブ待機
-            if not filename and not self._session_restored and self.config.get("start_screen_mode", False):
-                self.run_interactive_start_screen()
-            # 2. それ以外 (ファイル指定あり or モードOFF) -> 通常のスプラッシュ (時間指定)
-            else:
-                duration = self.config.get("splash_duration", 2000)
-                # ファイルなしでモードOFFなら待機、ファイルありなら一定時間
-                if not filename and not self._session_restored:
-                    self.show_start_screen(duration_ms=None, interactive=False)
-                else:
-                    self.show_start_screen(duration_ms=duration, interactive=False)
-
-        if self._session_restore_pending and not self.status_message:
-            self.set_status(
-                "Previous session available. Run :restore to reopen it.",
-                timeout=5)
+        return self.commands
 
     # --- Properties to proxy current tab state ---
     @property
@@ -3243,6 +3562,9 @@ class Editor(EditorDrawMixin):
         tab.search_results = []
         tab.active_search_idx = -1
         tab.search_truncated = False
+        tab.search_skipped_lines = 0
+        tab.search_timed_out = False
+        tab.search_limit_truncated = False
 
     @property
     def search_results(self):
@@ -3635,34 +3957,170 @@ class Editor(EditorDrawMixin):
             split_content_detailed(text)
         return lines, None, newline, final_newline, endings
     
+    def _report_plugin_problem(self, message):
+        """プラグインの問題を知らせる。
+
+        読み込み中は即座にステータスへ出さず集めておく。途中で出しても
+        後続プラグインの登録成功や最後の「Loaded N plugins.」に
+        上書きされて消えてしまうため。読み込み後にまとめて出す。
+        """
+        if getattr(self, "_loading_plugins", False):
+            problems = getattr(self, "_plugin_load_problems", None)
+            if problems is None:
+                problems = self._plugin_load_problems = []
+            if message not in problems:
+                problems.append(message)
+        else:
+            self.set_status(message, timeout=5)
+
+    def _plugin_registered(self, message):
+        # 登録成功の通知は読み込み中は出さない (最後の集計表示と
+        # エラー表示を上書きしないため)。実行中の登録では出す。
+        if not getattr(self, "_loading_plugins", False):
+            self.set_status(message, timeout=2)
+
+    def _plugin_state_snapshot(self):
+        """プラグイン1件分の登録状態の控え (失敗時の巻き戻し用)。"""
+        def _copy(value):
+            try:
+                return copy.deepcopy(value)
+            except Exception:
+                return value
+        return {
+            "config": _copy(getattr(self, "config", None)),
+            "syntax_rules": _copy(getattr(self, "syntax_rules", None)),
+            "build_commands": dict(
+                getattr(self, "build_commands", {}) or {}),
+            "plugin_key_bindings": dict(
+                getattr(self, "plugin_key_bindings", {}) or {}),
+            "plugin_commands": dict(
+                getattr(self, "plugin_commands", {}) or {}),
+            "commands": dict(getattr(self, "commands", {}) or {}),
+            "_plugin_config_defaults": _copy(
+                getattr(self, "_plugin_config_defaults", {}) or {}),
+            "_plugin_templates": dict(
+                getattr(self, "_plugin_templates", {}) or {}),
+        }
+
+    def _restore_plugin_state(self, snapshot):
+        for attr, value in snapshot.items():
+            if value is not None:
+                setattr(self, attr, value)
+
     def load_plugins(self):
         plugin_dir = os.path.join(get_config_dir(), "plugins")
         if not os.path.exists(plugin_dir):
-            try: 
+            try:
                 os.makedirs(plugin_dir, exist_ok=True)
             except OSError as e:
-                pass 
+                self.set_status(f"Plugin dir error: {e}", timeout=5)
                 return
 
-        plugin_files = glob.glob(os.path.join(plugin_dir, "*.py"))
-        loaded_count = 0
-        
-        for file_path in plugin_files:
-            try:
-                base = os.path.basename(file_path)
-                if base.startswith("_"): continue
-                module_name = base[:-3]
-                spec = importlib.util.spec_from_file_location(module_name, file_path)
-                if spec and spec.loader:
-                    module = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(module)
-                    if hasattr(module, 'init'):
-                        module.init(self)
-                        loaded_count += 1
-            except Exception as e:
-                self.set_status(f"Plugin load error ({os.path.basename(file_path)}): {e}", timeout=5)
+        # 共通モジュール (_helper.py 等) をプラグインから
+        # `import _helper` できるようにする。末尾に足すので、
+        # 標準ライブラリやインストール済みパッケージが優先される。
+        # コールバック内での遅延 import でも効くよう、読み込み後も残す。
+        if plugin_dir not in sys.path:
+            sys.path.append(plugin_dir)
 
-        if loaded_count > 0:
+        plugin_files = sorted(
+            f for f in glob.glob(os.path.join(plugin_dir, "*.py"))
+            if not os.path.basename(f).startswith("_"))
+        pre_config = dict(getattr(self, "config", {}) or {})
+        pre_templates = dict(pre_config.get("templates", {}) or {})
+        if getattr(self, "_plugin_config_defaults", None) is None:
+            self._plugin_config_defaults = {}
+        if getattr(self, "_plugin_templates", None) is None:
+            self._plugin_templates = {}
+        self._plugin_load_problems = []
+        loaded_count = 0
+        self._loading_plugins = True
+        try:
+            for file_path in plugin_files:
+                base = os.path.basename(file_path)
+                module_name = base[:-3]
+                # 他プラグインから import できるよう sys.modules へ入れる。
+                # ただし標準ライブラリ等と同名だと本体の import を
+                # 壊すので、その場合は内部名で読み込むだけにする。
+                if (module_name.isidentifier()
+                        and module_name not in sys.modules
+                        and module_name not in getattr(
+                            sys, "stdlib_module_names", ())):
+                    register_name = module_name
+                else:
+                    register_name = "_caffee_plugin_" + re.sub(
+                        r"\W", "_", module_name)
+                snapshot = self._plugin_state_snapshot()
+                try:
+                    spec = importlib.util.spec_from_file_location(
+                        register_name, file_path)
+                    if not spec or not spec.loader:
+                        self._report_plugin_problem(
+                            f"Plugin load error ({base}): "
+                            "could not create module spec")
+                        continue
+                    module = importlib.util.module_from_spec(spec)
+                    sys.modules[register_name] = module
+                    spec.loader.exec_module(module)
+                    init = getattr(module, "init", None)
+                    if not callable(init):
+                        # import 時の副作用だけ残らないよう巻き戻す
+                        self._restore_plugin_state(snapshot)
+                        self._report_plugin_problem(
+                            f"Plugin {base} has no init(editor); skipped.")
+                        continue
+                    init(self)
+                    loaded_count += 1
+                except Exception as e:
+                    # 途中まで登録された状態を残さない
+                    self._restore_plugin_state(snapshot)
+                    # 失敗したモジュールを import 可能な状態で残さない
+                    module_obj = sys.modules.get(register_name)
+                    if module_obj is not None and getattr(
+                            module_obj, "__file__", None) == file_path:
+                        del sys.modules[register_name]
+                    self._report_plugin_problem(
+                        f"Plugin load error ({base}): {e}")
+        finally:
+            self._loading_plugins = False
+
+        # register_config を使わず config へ直接足されたキーも、
+        # プラグイン由来として覚える (:reload で消えないように)。
+        # setting.json 由来でプラグインが触っていないキーは覚えない
+        # (ファイルから消したら :reload で消えるのが正しい)。
+        for key, value in (getattr(self, "config", {}) or {}).items():
+            if key in DEFAULT_CONFIG \
+                    or key in self._plugin_config_defaults:
+                continue
+            if key not in pre_config or pre_config[key] != value:
+                try:
+                    self._plugin_config_defaults[key] = copy.deepcopy(value)
+                except Exception:
+                    self._plugin_config_defaults[key] = value
+        templates = (getattr(self, "config", {}) or {}).get(
+            "templates", {}) or {}
+        for language, body in templates.items():
+            if language in self._plugin_templates:
+                continue
+            if language not in pre_templates \
+                    or pre_templates[language] != body:
+                self._plugin_templates[language] = body
+
+        problems = self._plugin_load_problems
+        if problems:
+            # 成功通知でエラーを隠さない。先頭をステータスに出し、
+            # 残りは後回し通知で順に出す。
+            extra = f" (+{len(problems) - 1} more)" \
+                if len(problems) > 1 else ""
+            if loaded_count:
+                message = (f"Loaded {loaded_count} plugins, but: "
+                           f"{problems[0]}{extra}")
+            else:
+                message = f"{problems[0]}{extra}"
+            self.set_status(message, timeout=8)
+            for problem in problems[1:]:
+                self._queue_notice(problem)
+        elif loaded_count > 0:
             self.set_status(f"Loaded {loaded_count} plugins.", timeout=3)
 
     def _apply_config_side_effects(self, key=None, persist_minimap=False,
@@ -3746,72 +4204,239 @@ class Editor(EditorDrawMixin):
                 else:
                     self._pending_update_version = None
 
+    def _replace_config(self, raw_user_config):
+        """setting.json の内容 (raw) から config を作り直して反映する。
+
+        :reload / デフォルトJSON作成で共通。プラグイン登録の
+        デフォルトとテンプレートは、ファイルに値がなければ
+        登録時の値に戻る。ファイルから消えただけのキーは、
+        古いユーザー値を引きずらずに消える/デフォルトへ戻る。
+        """
+        if not isinstance(raw_user_config, dict):
+            raw_user_config = {}
+        plugin_defaults = getattr(
+            self, "_plugin_config_defaults", None) or {}
+        plugin_templates = getattr(
+            self, "_plugin_templates", None) or {}
+        previous_session_mode = session_restore_mode(
+            self.config.get("session_restore", True))
+        previous_check_updates = self.config.get("check_updates", True)
+        self.config = sanitize_config(raw_user_config, DEFAULT_CONFIG)
+        for key, value in plugin_defaults.items():
+            if key not in self.config:
+                try:
+                    self.config[key] = copy.deepcopy(value)
+                except Exception:
+                    self.config[key] = value
+        user_templates = raw_user_config.get("templates")
+        user_templates = {
+            lang: body for lang, body in user_templates.items()
+            if isinstance(lang, str) and isinstance(body, str)
+        } if isinstance(user_templates, dict) else {}
+        self._user_template_languages = set(user_templates)
+        merged_templates = dict(DEFAULT_CONFIG.get("templates", {}))
+        merged_templates.update(plugin_templates)
+        merged_templates.update(user_templates)
+        self.config["templates"] = merged_templates
+        self._apply_config_side_effects(
+            previous_session_mode=previous_session_mode)
+        if self.config.get("check_updates", True) \
+                != previous_check_updates:
+            self._apply_config_side_effects("check_updates")
+        try:
+            self.init_colors()
+        except Exception:
+            pass
+        manager = getattr(self, "settings_manager", None)
+        if manager is not None:
+            selected = getattr(manager, "selected_index", 0)
+            self.settings_manager = SettingsManager(
+                self.config, plugin_defaults, plugin_templates)
+            self.settings_manager.selected_index = max(
+                0, min(selected, len(self.settings_manager.items) - 1))
+        kb_manager = getattr(self, "keybinding_settings_manager", None)
+        if kb_manager is not None:
+            kb_manager.config = self.config
+            kb_manager.refresh_list()
+
     def reload_config(self):
         """設定を再読み込みして、関連コンポーネントを更新する"""
         new_config, load_error = load_config()
         if load_error:
             self.set_status(f"Reload Error: {load_error}", timeout=5)
             return
-
-        plugin_defaults = {k: v for k, v in self.config.items()
-                           if k not in DEFAULT_CONFIG}
-        previous_session_mode = session_restore_mode(
-            self.config.get("session_restore", True))
-        previous_check_updates = self.config.get("check_updates", True)
-        self.config = sanitize_config(new_config, DEFAULT_CONFIG)
-        for k, v in plugin_defaults.items():
-            self.config.setdefault(k, v)
-        self._apply_config_side_effects(
-            previous_session_mode=previous_session_mode)
-        if self.config.get("check_updates", True) != previous_check_updates:
-            self._apply_config_side_effects("check_updates")
-
-        # Update components
-        self.init_colors() # Recalculate color pairs
-
-        # Refresh settings manager's view of the config
-        self.settings_manager = SettingsManager(self.config)
-        self.keybinding_settings_manager.config = self.config
-        self.keybinding_settings_manager.refresh_list()
-
+        self._replace_config(new_config)
         self.set_status("Configuration reloaded.", timeout=3)
         self.redraw_screen()
-
-    def bind_key(self, key_code, func):
-        self.plugin_key_bindings[key_code] = func
-
-    def register_syntax_rule(self, lang_name, rule_dict):
-        """プラグインから新しいシンタックスルールを登録する"""
-        if lang_name and isinstance(rule_dict, dict) and "extensions" in rule_dict:
-            self.syntax_rules[lang_name] = rule_dict
-            self.set_status(f"Syntax for '{lang_name}' registered.", timeout=2)
-        else:
-            self.set_status(f"Invalid syntax rule for '{lang_name}'.", timeout=4)
-
-    def register_config(self, key, default_value):
-        """プラグインから新しい設定項目とデフォルト値を登録する"""
-        if key not in self.config:
-            self.config[key] = default_value
 
     # ==========================================
     # --- Plugin API ---
     # ==========================================
+    def bind_key(self, key_code, func):
+        """キーにプラグイン関数 func(editor) を割り当てる。
+
+        key_code は curses の定数、ord('a') のような文字コード、
+        または1文字の文字列。エディタ画面では組み込みキー処理や
+        文字入力より優先される (ord('a') なら 'a' は入力されない)。
+        検索UIやエクスプローラー等の他ペインでは呼ばれない。
+        """
+        if isinstance(key_code, str) and len(key_code) == 1:
+            key_code = ord(key_code)
+        if not isinstance(key_code, int) \
+                or isinstance(key_code, bool) or not callable(func):
+            self._report_plugin_problem(
+                f"Invalid key binding: {key_code!r}")
+            return False
+        bindings = getattr(self, "plugin_key_bindings", None)
+        if bindings is None:
+            bindings = self.plugin_key_bindings = {}
+        bindings[key_code] = func
+        return True
+
+    def _dispatch_plugin_key(self, key_code, char_input):
+        """プラグインのキーバインドがあれば実行して True を返す。
+
+        印字可能文字は main_loop では key_code=-1 / char_input='a'
+        の形で来るので、ord('a') のバインドもここで拾う。
+        """
+        bindings = getattr(self, "plugin_key_bindings", None) or {}
+        code = key_code
+        if (code is None or code == -1) \
+                and isinstance(char_input, str) and len(char_input) == 1:
+            code = ord(char_input)
+        func = bindings.get(code)
+        if func is None:
+            return False
+        try:
+            func(self)
+        except Exception as e:
+            self.set_status(f"Plugin Error: {e}", timeout=5)
+        return True
+
+    def register_command(self, name, func):
+        """コマンドモードのコマンド :name を登録する。
+
+        func は func(editor, *args) の形で呼ばれる。組み込みや
+        他プラグインと同名の場合は登録せず、問題として知らせる
+        (黙って上書きしない)。
+        """
+        if not isinstance(name, str) or not name \
+                or any(ch.isspace() for ch in name) \
+                or not callable(func):
+            self._report_plugin_problem(
+                f"Invalid plugin command: {name!r}")
+            return False
+        commands = getattr(self, "commands", None)
+        if commands is None:
+            commands = self.commands = self._build_commands()
+        if name in commands:
+            self._report_plugin_problem(
+                f"Command '{name}' already exists; "
+                "plugin command not registered.")
+            return False
+        plugin_commands = getattr(self, "plugin_commands", None)
+        if plugin_commands is None:
+            plugin_commands = self.plugin_commands = {}
+        plugin_commands[name] = func
+        commands[name] = lambda *args, _func=func: _func(self, *args)
+        return True
+
+    def register_syntax_rule(self, lang_name, rule_dict):
+        """プラグインから新しいシンタックスルールを登録する"""
+        extensions = rule_dict.get("extensions") \
+            if isinstance(rule_dict, dict) else None
+        if isinstance(lang_name, str) and lang_name \
+                and isinstance(extensions, (list, tuple)) \
+                and extensions \
+                and all(isinstance(ext, str) and ext.startswith(".")
+                        for ext in extensions):
+            rules = getattr(self, "syntax_rules", None)
+            if rules is None:
+                rules = self.syntax_rules = copy.deepcopy(
+                    DEFAULT_SYNTAX_RULES)
+            rules[lang_name] = rule_dict
+            self._plugin_registered(
+                f"Syntax for '{lang_name}' registered.")
+            return True
+        self._report_plugin_problem(
+            f"Invalid syntax rule for '{lang_name}'.")
+        return False
+
+    def register_config(self, key, default_value):
+        """プラグインから新しい設定項目とデフォルト値を登録する。
+
+        setting.json に同じキーがあればそちらの値が使われ、
+        なければここで渡したデフォルトが使われる。組み込み設定と
+        同名のキーは登録できない。
+        """
+        if not isinstance(key, str) or not key:
+            self._report_plugin_problem(
+                f"Invalid config key: {key!r}")
+            return False
+        if key in DEFAULT_CONFIG:
+            self._report_plugin_problem(
+                f"Config key '{key}' is built in; "
+                "plugin default not registered.")
+            return False
+        defaults = getattr(self, "_plugin_config_defaults", None)
+        if defaults is None:
+            defaults = self._plugin_config_defaults = {}
+        if key in defaults and defaults[key] != default_value:
+            self._report_plugin_problem(
+                f"Config key '{key}' already registered "
+                "with a different default.")
+            return False
+        try:
+            defaults[key] = copy.deepcopy(default_value)
+        except Exception:
+            defaults[key] = default_value
+        if key not in self.config:
+            try:
+                self.config[key] = copy.deepcopy(default_value)
+            except Exception:
+                self.config[key] = default_value
+        return True
+
     def register_build_command(self, extension, command):
         """プラグインから新しいビルドコマンドを登録する"""
-        if extension.startswith('.') and command:
-            self.build_commands[extension] = command
-            self.set_status(f"Build command for '{extension}' registered.", timeout=2)
-        else:
-            self.set_status(f"Invalid build command for '{extension}'.", timeout=4)
+        if isinstance(extension, str) and extension.startswith('.') \
+                and len(extension) > 1 \
+                and isinstance(command, str) and command:
+            commands = getattr(self, "build_commands", None)
+            if commands is None:
+                commands = self.build_commands = dict(
+                    DEFAULT_BUILD_COMMANDS)
+            commands[extension] = command
+            self._plugin_registered(
+                f"Build command for '{extension}' registered.")
+            return True
+        self._report_plugin_problem(
+            f"Invalid build command for '{extension}'.")
+        return False
 
     def register_template(self, language, template_string):
-        """プラグインから新しいテンプレートを登録する"""
-        if language and isinstance(template_string, str):
-            self.config.setdefault('templates', {})[language] = template_string
-            self.set_status(f"Template for '{language}' registered.", timeout=2)
-        else:
-            self.set_status(f"Invalid template for '{language}'.", timeout=4)
-            
+        """プラグインから新しいテンプレートを登録する。
+
+        setting.json の templates に同じ言語があれば、そちらが
+        優先される (プラグイン登録でユーザー設定を上書きしない)。
+        """
+        if isinstance(language, str) and language \
+                and isinstance(template_string, str):
+            templates = getattr(self, "_plugin_templates", None)
+            if templates is None:
+                templates = self._plugin_templates = {}
+            templates[language] = template_string
+            if language not in getattr(
+                    self, "_user_template_languages", set()):
+                self.config.setdefault('templates', {})[language] = \
+                    template_string
+            self._plugin_registered(
+                f"Template for '{language}' registered.")
+            return True
+        self._report_plugin_problem(
+            f"Invalid template for '{language}'.")
+        return False
+
     def _queue_notice(self, message):
         """重要なステータス表示を上書きしないよう通知を後回しにする。"""
         notices = getattr(self, "_pending_notices", None)
@@ -3870,18 +4495,12 @@ class Editor(EditorDrawMixin):
 
         user_config.update(updates)
 
-        try:
-            os.makedirs(setting_dir, exist_ok=True)
-            tmp_file = f"{setting_file}.{os.getpid()}.tmp"
-            with open(tmp_file, 'w', encoding='utf-8') as f:
-                json.dump(user_config, f, indent=4, ensure_ascii=False)
-            os.replace(tmp_file, setting_file)
+        if save_json(setting_file, user_config, indent=4):
             return True
-        except OSError as e:
-            self._queue_notice(
-                f"Could not save setting.json ({e}); "
-                "the change applies to this session only.")
-            return False
+        self._queue_notice(
+            "Could not save setting.json; "
+            "the change applies to this session only.")
+        return False
 
     def _install_nerd_font(self):
         """Downloads and installs Hack Nerd Font for the current user."""
@@ -4066,8 +4685,17 @@ class Editor(EditorDrawMixin):
         pattern_str = None
         if self.current_syntax_rules:
             pattern_str = self.current_syntax_rules.get("symbol_pattern")
-        return find_current_symbol(
-            self.buffer.lines, self.cursor_y, pattern_str)
+        # 毎フレーム呼ばれるので、同じバッファ状態・カーソル行では
+        # 再走査しない (大きいファイルで描画が重くなる)
+        lines = self.buffer.lines
+        key = (getattr(lines, "version", 0), len(lines),
+               self.cursor_y, pattern_str)
+        cache = getattr(self, "_symbol_cache", None)
+        if cache is not None and cache[0] is lines and cache[1] == key:
+            return cache[2]
+        symbol = find_current_symbol(lines, self.cursor_y, pattern_str)
+        self._symbol_cache = (lines, key, symbol)
+        return symbol
 
     def _get_search_highlight_at(self, y, x):
         """
@@ -4120,6 +4748,9 @@ class Editor(EditorDrawMixin):
             self.buffer.lines, pattern, limit=limit, timeout=timeout)
         self.search_results = results
         tab.search_truncated = bool(truncated or skipped)
+        tab.search_skipped_lines = skipped
+        tab.search_timed_out = bool(timed_out)
+        tab.search_limit_truncated = bool(truncated and not timed_out)
         tab.active_search_idx = -1
 
         if results:
@@ -4146,6 +4777,12 @@ class Editor(EditorDrawMixin):
             if timed_out:
                 self.set_status(
                     "Search timed out; no matches found yet.", timeout=4)
+            elif skipped:
+                # 長すぎる行を飛ばした場合は「マッチなし」と言わない
+                self.set_status(
+                    f"No matches in searched lines for "
+                    f"'{self.search_query}' "
+                    f"({skipped} long line(s) skipped)", timeout=4)
             else:
                 self.set_status(
                     f"No matches for '{self.search_query}'", timeout=3)
@@ -4812,6 +5449,9 @@ class Editor(EditorDrawMixin):
                 self._activate_tab(i)
                 # Optionally refresh content
                 tab.buffer = Buffer(diff_lines)
+                tab.final_newline = False
+                tab.modified = False
+                tab.mark_saved()
                 self._invalidate_transient_state(tab)
                 return
 
@@ -5045,6 +5685,9 @@ class Editor(EditorDrawMixin):
             if tab.filename == csv_tab_name:
                 self._activate_tab(i)
                 tab.buffer = Buffer(table_lines)
+                tab.final_newline = False
+                tab.modified = False
+                tab.mark_saved()
                 self._invalidate_transient_state(tab)
                 self.set_status("CSV preview updated.", timeout=2)
                 return
@@ -5402,6 +6045,16 @@ class Editor(EditorDrawMixin):
         self._search_history_meta = entries
         return True
 
+    def _no_match_message(self, tab, base):
+        """マッチなし表示。長行を飛ばした場合はその旨を付ける。"""
+        skipped = getattr(tab, "search_skipped_lines", 0)
+        if skipped:
+            return (f"{base} in searched lines "
+                    f"({skipped} long line(s) skipped).")
+        if getattr(tab, "search_timed_out", False):
+            return f"{base} (search timed out; partial results)."
+        return f"{base}."
+
     def _jump_to_match(self, direction):
         """次/前のマッチへジャンプする（回り込み）。
 
@@ -5417,13 +6070,16 @@ class Editor(EditorDrawMixin):
             results, _truncated, error = self._find_all_matches(
                 jump_to_first=False, quiet=True)
             if error or not results:
-                self.set_status("No matches.", timeout=2)
+                self.set_status(
+                    self._no_match_message(tab, "No matches"),
+                    timeout=3)
                 return
             tab.active_search_idx = nearest_match_index(
                 results, self.cursor_y, self.cursor_x,
                 direction=direction, strict=True)
         elif not tab.search_results:
-            self.set_status("No matches.", timeout=2)
+            self.set_status(
+                self._no_match_message(tab, "No matches"), timeout=3)
             return
         else:
             tab.active_search_idx = next_match_index(
@@ -5776,7 +6432,9 @@ class Editor(EditorDrawMixin):
             self.set_status(f"Regex Error: {error}", timeout=4)
             return
         if not results:
-            self.set_status("No matches to replace.", timeout=2)
+            self.set_status(
+                self._no_match_message(tab, "No matches to replace"),
+                timeout=3)
             return
         if old_span is None:
             oy, ox = tab.search_origin or (self.cursor_y, self.cursor_x)
@@ -5893,13 +6551,25 @@ class Editor(EditorDrawMixin):
             self.set_status(f"Regex Error: {error}", timeout=4)
             return
         if not results:
-            self.set_status("No matches to replace.", timeout=2)
+            self.set_status(
+                self._no_match_message(tab, "No matches to replace"),
+                timeout=3)
             return
         if truncated:
-            self.set_status(
-                f"Too many matches (over {REPLACE_ALL_MATCH_LIMIT}) or "
-                "search timed out; replace-all aborted. "
-                "Narrow the query.", timeout=5)
+            skipped = getattr(tab, "search_skipped_lines", 0)
+            if skipped and not getattr(tab, "search_timed_out", False) \
+                    and not getattr(tab, "search_limit_truncated",
+                                    False):
+                # 長行を飛ばした分だけが不完全な場合
+                self.set_status(
+                    f"{skipped} long line(s) were skipped; "
+                    "replace-all aborted so matches there are not "
+                    "left behind. Narrow the query.", timeout=5)
+            else:
+                self.set_status(
+                    f"Too many matches (over {REPLACE_ALL_MATCH_LIMIT}) or "
+                    "search timed out; replace-all aborted. "
+                    "Narrow the query.", timeout=5)
             return
         # 不正な後方参照は確認プロンプトの前に検証する。
         # 確認させてからエラーになるのは無駄なため。後方参照の
@@ -6010,22 +6680,26 @@ class Editor(EditorDrawMixin):
         self.set_status(f"Replaced {replaced} occurrences.", timeout=3)
 
     def _create_default_settings_file(self):
-        """Creates or overwrites the setting.json file with default values."""
-        setting_dir = get_config_dir()
-        setting_file = os.path.join(setting_dir, "setting.json")
+        """setting.json をデフォルト値で作り直し、メモリ側も合わせる。
+
+        ファイルだけ書き換えてメモリの config が古いままだと、
+        その後の設定画面保存で古い値がファイルへ書き戻ってしまう。
+        プラグイン登録のデフォルト/テンプレートは残す。
+        """
+        setting_file = os.path.join(get_config_dir(), "setting.json")
 
         if os.path.exists(setting_file):
             if not self._prompt_for_confirmation("setting.json already exists. Overwrite? (y/n)"):
                 self.set_status("Operation cancelled.", timeout=3)
                 return
 
-        try:
-            os.makedirs(setting_dir, exist_ok=True)
-            with open(setting_file, 'w', encoding='utf-8') as f:
-                json.dump(DEFAULT_CONFIG, f, indent=4, ensure_ascii=False)
-            self.set_status("Default setting.json created successfully.", timeout=3)
-        except OSError as e:
-            self.set_status(f"Error creating file: {e}", timeout=5)
+        if not save_json(setting_file, DEFAULT_CONFIG, indent=4):
+            self.set_status(
+                f"Error creating file: could not write {setting_file}",
+                timeout=5)
+            return
+        self._replace_config({})
+        self.set_status("Default setting.json created successfully.", timeout=3)
 
     def _select_setting_asset(self):
         """設定アセットを選択して適用する"""
@@ -6124,6 +6798,10 @@ class Editor(EditorDrawMixin):
             manager = getattr(self, "settings_manager", None)
             if manager is not None:
                 manager.config = self.config
+                manager.plugin_defaults = getattr(
+                    self, "_plugin_config_defaults", {}) or {}
+                manager.plugin_templates = getattr(
+                    self, "_plugin_templates", {}) or {}
                 manager.refresh_list()
             # キーバインディング設定も新しい config を編集させる
             # (古い dict を編集すると保存に反映されない)
@@ -6133,25 +6811,18 @@ class Editor(EditorDrawMixin):
                 kb_manager.config = self.config
                 kb_manager.refresh_list()
 
-            # ユーザーの設定ファイルに保存 (デフォルトとの差分のみ)
-            setting_dir = get_config_dir()
-            setting_file = os.path.join(setting_dir, "setting.json")
-            user_config = {}
-            for key, value in self.config.items():
-                if key in DEFAULT_CONFIG and DEFAULT_CONFIG[key] != value:
-                    user_config[key] = value
-                elif key not in DEFAULT_CONFIG:
-                    user_config[key] = value
-            try:
-                os.makedirs(setting_dir, exist_ok=True)
-                with open(setting_file, 'w', encoding='utf-8') as f:
-                    json.dump(user_config, f, indent=4,
-                              ensure_ascii=False)
-            except OSError as e:
+            # ユーザーの設定ファイルに保存 (デフォルトとの差分のみ。
+            # プラグイン登録のデフォルト/テンプレートは書き戻さない)
+            setting_file = os.path.join(get_config_dir(), "setting.json")
+            user_config = user_config_diff(
+                self.config,
+                getattr(self, "_plugin_config_defaults", None),
+                getattr(self, "_plugin_templates", None))
+            if not save_json(setting_file, user_config, indent=4):
                 # 適用自体は済んでいる。保存失敗を黙らず知らせる。
                 self.set_status(
                     f"Applied asset '{asset_name}' but could not "
-                    f"save setting.json: {e}", timeout=6)
+                    "save setting.json", timeout=6)
                 return
 
             self.set_status(f"Applied asset '{asset_name}' and saved to setting.json", timeout=5)
@@ -6270,31 +6941,78 @@ class Editor(EditorDrawMixin):
             self.move_cursor(new_y, new_x)
         self.modified = True
 
+    def _tab_content_state(self, tab):
+        return (list(tab.buffer.lines),
+                list(getattr(tab.buffer, "line_endings", []) or []),
+                bool(getattr(tab, "final_newline", False)),
+                getattr(tab.buffer, "newline", "\n"))
+
+    def _flush_pending_history(self, tab=None):
+        """未確定の編集前スナップショットを確定/破棄する。
+
+        save_history() は編集直前に呼ばれるが、操作が結果的に
+        無変更だった場合まで履歴へ積むと、Undo が空振りし、
+        Redo スタックまで消えてしまう。実際に内容 (行・改行・
+        末尾改行) が変わったときだけ履歴へ確定し、無変更なら
+        modified も編集前の値へ戻す。
+        """
+        tab = tab if tab is not None else self.current_tab
+        pending = getattr(tab, "_pending_history", None)
+        if pending is None:
+            return
+        tab._pending_history = None
+        lines, endings, final_newline, newline, y, x, modified_before \
+            = pending
+        if self._tab_content_state(tab) == (
+                lines, endings, final_newline, newline):
+            tab.modified = modified_before
+            return
+        tab.history_obj.record(lines, y, x, line_endings=endings,
+                               final_newline=final_newline,
+                               newline=newline)
+
     def save_history(self, init=False):
         """編集直前に呼ぶ。init=True は履歴リセット+保存済み状態の記録。"""
         tab = self.current_tab
         if init:
             tab.history_obj = UndoHistory(self.config.get("history_limit", 50))
-            tab.saved_lines = list(self.buffer.lines)
+            tab._pending_history = None
+            tab.mark_saved()
             return
         # 編集を始めたら「前回セッションは復元しない」ことが決まったと
         # みなし、セッション保存のガードを解除する
         self._session_restore_pending = False
         tab.history_obj.limit = self.config.get("history_limit", 50)
-        tab.history_obj.record(self.buffer.lines, self.cursor_y, self.cursor_x)
+        self._flush_pending_history(tab)
+        lines, endings, final_newline, newline = \
+            self._tab_content_state(tab)
+        tab._pending_history = (lines, endings, final_newline, newline,
+                                self.cursor_y, self.cursor_x,
+                                tab.modified)
         self.modified = True
 
     def _apply_snapshot(self, snapshot):
-        lines, y, x = snapshot
+        lines, y, x = snapshot[:3]
+        endings = snapshot[3] if len(snapshot) > 3 else None
+        final_newline = snapshot[4] if len(snapshot) > 4 else None
+        newline = snapshot[5] if len(snapshot) > 5 else None
         # undo/redo 後はタブストップ位置が合わないので失効させる
         self._invalidate_transient_state()
-        self.buffer.set_content(lines)
+        self.current_tab._pending_history = None
+        if endings is not None or newline is not None:
+            self.buffer.set_content(lines, line_endings=endings,
+                                    newline=newline)
+        else:
+            self.buffer.set_content(lines)
+        if final_newline is not None:
+            self.current_tab.final_newline = bool(final_newline)
         self.move_cursor(y, x, update_desired_x=True, check_bounds=True)
         self.scroll_offset = max(0, min(self.scroll_offset, max(0, len(self.buffer) - 1)))
         if self.cursor_y < self.scroll_offset:
             self.scroll_offset = self.cursor_y
         # 保存済み内容と一致するかで未保存マークを決める
-        self.modified = list(self.buffer.lines) != list(self.current_tab.saved_lines)
+        # (行だけでなく改行コード・末尾改行の違いも未保存扱い)
+        self.modified = not self.current_tab.matches_saved()
         self.mark_pos = None
         self.search_results = []
         self.active_search_idx = -1
@@ -6303,8 +7021,13 @@ class Editor(EditorDrawMixin):
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
             return
+        self._flush_pending_history()
+        lines, endings, final_newline, newline = \
+            self._tab_content_state(self.current_tab)
         snapshot = self.current_tab.history_obj.undo(
-            self.buffer.lines, self.cursor_y, self.cursor_x)
+            lines, self.cursor_y, self.cursor_x,
+            line_endings=endings, final_newline=final_newline,
+            newline=newline)
         if snapshot is None:
             self.set_status("Nothing to undo.", timeout=3)
         else:
@@ -6315,8 +7038,13 @@ class Editor(EditorDrawMixin):
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
             return
+        self._flush_pending_history()
+        lines, endings, final_newline, newline = \
+            self._tab_content_state(self.current_tab)
         snapshot = self.current_tab.history_obj.redo(
-            self.buffer.lines, self.cursor_y, self.cursor_x)
+            lines, self.cursor_y, self.cursor_x,
+            line_endings=endings, final_newline=final_newline,
+            newline=newline)
         if snapshot is None:
             self.set_status("Nothing to redo.", timeout=3)
         else:
@@ -6687,6 +7415,11 @@ class Editor(EditorDrawMixin):
         """Draw the predictive text suggestions box if active."""
         if not self.suggestion_active or not self.suggestions:
             return
+        if getattr(self, "active_pane", "editor") != "editor" \
+                or getattr(self, "search_mode", False):
+            # 他ペイン (ファイラー/ターミナル/マネージャー) や検索UIの
+            # 上に補完ポップアップを重ねない
+            return
 
         linenum_width = max(4, len(str(len(self.buffer)))) + 1
         edit_y, edit_x, edit_h, edit_w = self.get_edit_rect()
@@ -6706,7 +7439,8 @@ class Editor(EditorDrawMixin):
         popup_y = screen_y + 1
         popup_x = screen_x
         
-        max_len = max(len(s) for s in self.suggestions)
+        max_len = max(get_string_display_width(s)
+                      for s in self.suggestions)
         popup_width = min(max_len + 2, max(1, edit_w)) # padding
 
         # 編集領域の中に収める (エクスプローラー/ミニマップに重ねない)
@@ -6726,7 +7460,10 @@ class Editor(EditorDrawMixin):
             # Use a color pair that stands out, e.g., header colors
             bg_attr = curses.color_pair(1)
             
-            display_str = f" {suggestion.ljust(max_len)} "[:popup_width]
+            display_str = slice_to_width(
+                f" {suggestion} ", popup_width)
+            display_str += " " * max(
+                0, popup_width - get_string_display_width(display_str))
             self.safe_addstr(y, popup_x, display_str, attr | bg_attr)
 
     def _tab_width_value(self):
@@ -6752,6 +7489,15 @@ class Editor(EditorDrawMixin):
             new_x = display_column_to_index(line, x, tab_width)
         else:
             new_x = max(0, min(x, len(line)))
+        # 絵文字クラスタ (ZWJ/国旗/結合文字) の内部にカーソルを
+        # 止めない。移動方向側の境界へ寄せる。
+        direction = 0
+        if new_y == getattr(self, "cursor_y", new_y):
+            if new_x < getattr(self, "cursor_x", new_x):
+                direction = -1
+            elif new_x > getattr(self, "cursor_x", new_x):
+                direction = 1
+        new_x = snap_to_cluster_boundary(line, new_x, direction)
         self.cursor_y = new_y
         self.cursor_x = new_x
         if update_desired_x:
@@ -6772,7 +7518,8 @@ class Editor(EditorDrawMixin):
             tab.buffer.lines = [""]
         tab.cursor_y = max(0, min(tab.cursor_y, len(tab.buffer.lines) - 1))
         line = tab.buffer.lines[tab.cursor_y]
-        tab.cursor_x = max(0, min(tab.cursor_x, len(line)))
+        tab.cursor_x = snap_to_cluster_boundary(
+            line, max(0, min(tab.cursor_x, len(line))))
         try:
             edit_height = self.get_edit_height()
             edit_w = self.get_edit_rect()[3]
@@ -6815,9 +7562,9 @@ class Editor(EditorDrawMixin):
             if sys_clip == "":
                 self.clipboard = []
             else:
-                self.clipboard = sys_clip.splitlines()
-                if sys_clip.endswith('\n'):
-                    self.clipboard.append('')
+                # splitlines() は U+2028/U+0085 等も改行にしてしまう
+                self.clipboard = split_clipboard_lines(sys_clip)
+                if sys_clip.endswith(('\n', '\r')):
                     self.vim_clipboard_type = 'line'
                 else:
                     self.vim_clipboard_type = 'char'
@@ -7004,14 +7751,50 @@ class Editor(EditorDrawMixin):
         self.modified = True
 
     def handle_tab_input(self):
-        """Tab 入力。ソフトタブは次のタブストップまで。選択は置換。"""
+        """Tab 入力。ソフトタブは次のタブストップまで。
+
+        選択範囲がある場合は選択を消して置換せず、選択行を
+        インデントして選択を保持する (繰り返し Tab できる)。
+        """
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
             return
-        self.save_history()
-        self._delete_selection_for_input()
         tab_width = clamp_config_value(
             "tab_width", self._tab_width_value())
+        sel = self.get_selection_range()
+        if sel and sel[0] != sel[1] \
+                and not getattr(self, "_snippet_selection", False):
+            (start_y, _sx), (end_y, end_x) = sel
+            if end_x == 0 and end_y > start_y:
+                end_y -= 1
+            indent = " " * tab_width \
+                if self.config.get("use_soft_tabs", True) else "\t"
+            indented = set()
+            self.save_history()
+            for y in range(start_y, end_y + 1):
+                if self.buffer.lines[y].strip():
+                    self.buffer.lines[y] = indent + self.buffer.lines[y]
+                    indented.add(y)
+            if not indented:
+                # 空行だけ: 無変更。pending を破棄して modified も戻す
+                self._flush_pending_history()
+                return
+
+            def _shift(pos):
+                py, px = pos
+                if py in indented and px > 0:
+                    return (py, px + len(indent))
+                return pos
+
+            if self.mark_pos is not None:
+                self.mark_pos = _shift(self.mark_pos)
+            new_cursor = _shift((self.cursor_y, self.cursor_x))
+            self.move_cursor(new_cursor[0], new_cursor[1],
+                             update_desired_x=True)
+            self.modified = True
+            return
+        self.save_history()
+        self._delete_selection_for_input()
         if self.config.get("use_soft_tabs", True):
             column = display_width_between(
                 self.buffer.lines[self.cursor_y], 0, self.cursor_x,
@@ -7267,11 +8050,17 @@ class Editor(EditorDrawMixin):
     def _start_update_check(self):
         """PyPIで新しい正式版が出ていないか、控えめに確認する。
 
+        確認は起動時 (と check_updates を有効化したとき) にだけ走る。
+        成功したら24時間、失敗したら1時間空けて起動し直すまで
+        再確認しない。それ以外はキャッシュした最新版で判定する。
         ネットワーク確認はバックグラウンドスレッドで行い、UIは
-        ブロックしない。失敗時は通知し、成功時 (1日1回) より短い
-        間隔で再確認する。それ以外はキャッシュした最新版で判定する。
+        ブロックしない。
         """
         if not self.config.get("check_updates", True):
+            return
+        if getattr(self, "_update_check_running", False):
+            # 実行中に再度呼ばれてもスレッドを増やさない
+            # (状態ファイルの保存同士が競合する)。
             return
         state_path = os.path.join(get_config_dir(), "update_check.json")
         state = load_update_state(state_path)
@@ -7281,11 +8070,23 @@ class Editor(EditorDrawMixin):
             if update_available(VERSION, cached):
                 self._pending_update_version = cached
             return
-        thread = threading.Thread(
-            target=self._update_check_worker, args=(state_path,), daemon=True)
-        thread.start()
+        self._update_check_running = True
+        try:
+            thread = threading.Thread(
+                target=self._update_check_worker,
+                args=(state_path,), daemon=True)
+            thread.start()
+        except Exception:
+            self._update_check_running = False
+            raise
 
     def _update_check_worker(self, state_path):
+        try:
+            self._update_check_worker_inner(state_path)
+        finally:
+            self._update_check_running = False
+
+    def _update_check_worker_inner(self, state_path):
         latest = fetch_latest_stable_version(timeout=3)
         if latest is None:
             state = load_update_state(state_path)
@@ -7323,7 +8124,12 @@ class Editor(EditorDrawMixin):
         if self._status_busy():
             return
         self._pending_update_version = None
-        self.set_status(update_notice_message(version), timeout=10)
+        self.set_status(
+            update_notice_message(
+                version,
+                frozen=is_frozen_executable(),
+                install_method=detect_install_method()),
+            timeout=10)
 
     def _command_upgrade(self, *args):
         """'upgrade'コマンド: pip で caffee を最新正式版へ更新する。
@@ -7334,7 +8140,12 @@ class Editor(EditorDrawMixin):
         if self._reject_extra_args(args, "upgrade"):
             return
         if is_frozen_executable():
-            self.set_status("Upgrade via pip is not available in the standalone binary.", timeout=4)
+            self.set_status("Upgrade via pip is not available in the standalone binary. Download the new binary to update.", timeout=6)
+            return
+        guidance = upgrade_guidance_message(detect_install_method())
+        if guidance:
+            # pipx / uv の venv へ pip install しない
+            self.set_status(guidance, timeout=6)
             return
         if self._upgrade_running:
             self.set_status("Upgrade already in progress...", timeout=3)
@@ -7406,6 +8217,22 @@ class Editor(EditorDrawMixin):
             self.set_status(
                 f"Cannot save: {filename} is a directory.", timeout=4)
             return False
+        # シンボリックリンクはリンク先へ書き、リンク自体を残す
+        write_path = os.path.realpath(filename) \
+            if os.path.islink(filename) else filename
+        if os.path.lexists(write_path):
+            try:
+                target_stat = os.stat(write_path)
+            except OSError:
+                target_stat = None
+            if target_stat is not None \
+                    and not stat.S_ISREG(target_stat.st_mode):
+                # FIFO/デバイス/ソケット等を tmp+replace で通常
+                # ファイルに置き換えてしまわない
+                self.set_status(
+                    f"Cannot save: {filename} is not a regular file.",
+                    timeout=4)
+                return False
         # 自分自身かどうかは別表記 (./file、symlink、/tmp の実体等)
         # でも判定できるよう realpath 基準で見る
         is_self = bool(self.filename) and \
@@ -7430,8 +8257,6 @@ class Editor(EditorDrawMixin):
                         return False
             except OSError:
                 pass
-        # シンボリックリンクはリンク先へ書き、リンク自体を残す
-        write_path = os.path.realpath(filename) if os.path.islink(filename) else filename
         orig_mode = None
         hard_linked = False
         if os.path.exists(write_path):
@@ -7486,6 +8311,7 @@ class Editor(EditorDrawMixin):
                 self.buffer.lines, self.current_tab.newline,
                 self.current_tab.final_newline,
                 getattr(self.current_tab, "line_endings", None))
+            save_warning = None
             if hard_linked:
                 # ハードリンクは同じ inode へ直接書いて維持する
                 # (tmp + replace だとリンクが切れて他方が旧内容のまま)。
@@ -7498,23 +8324,56 @@ class Editor(EditorDrawMixin):
                     except OSError: pass
             else:
                 directory = os.path.dirname(os.path.abspath(write_path))
-                fd, tmp_name = tempfile.mkstemp(
-                    dir=directory, prefix=".caffee-", suffix=".tmp")
                 try:
-                    with os.fdopen(fd, 'w', encoding='utf-8',
-                                   newline='') as f:
+                    fd, tmp_name = tempfile.mkstemp(
+                        dir=directory, prefix=".caffee-", suffix=".tmp")
+                except OSError as mk_err:
+                    # 親ディレクトリが読み取り専用でも、ファイル自体が
+                    # 書けるなら直接上書きで保存する (原子性は失われる
+                    # ので理由をステータスに明示する)。新規作成は
+                    # できないので、理由を添えて失敗させる。
+                    if orig_mode is None \
+                            or not os.access(write_path, os.W_OK):
+                        raise OSError(
+                            f"cannot create a temporary file in "
+                            f"{directory} (directory is not writable?): "
+                            f"{mk_err}") from mk_err
+                    with open(write_path, 'w', encoding='utf-8',
+                              newline='') as f:
                         f.write(content)
                         f.flush()
                         try: os.fsync(f.fileno())
                         except OSError: pass
-                    if orig_mode is not None:
-                        try: os.chmod(tmp_name, orig_mode)
+                    save_warning = (
+                        f"saved in place because the directory is "
+                        f"not writable ({mk_err})")
+                else:
+                    try:
+                        with os.fdopen(fd, 'w', encoding='utf-8',
+                                       newline='') as f:
+                            f.write(content)
+                            f.flush()
+                            try: os.fsync(f.fileno())
+                            except OSError: pass
+                        if orig_mode is not None:
+                            try: os.chmod(tmp_name, orig_mode)
+                            except OSError: pass
+                        else:
+                            # mkstemp は 0600。新規ファイルは通常の
+                            # open と同じく umask 相当 (0666 & ~umask)
+                            # にする
+                            try:
+                                current_umask = os.umask(0)
+                                os.umask(current_umask)
+                                os.chmod(tmp_name,
+                                         0o666 & ~current_umask)
+                            except OSError:
+                                pass
+                        os.replace(tmp_name, write_path)
+                    except BaseException:
+                        try: os.remove(tmp_name)
                         except OSError: pass
-                    os.replace(tmp_name, write_path)
-                except BaseException:
-                    try: os.remove(tmp_name)
-                    except OSError: pass
-                    raise
+                        raise
 
             self.filename = filename
             try:
@@ -7523,13 +8382,14 @@ class Editor(EditorDrawMixin):
                 self.file_mtime = None
             self.current_syntax_rules = self.detect_syntax(filename)
             self.modified = False
-            self.current_tab.saved_lines = list(self.buffer.lines)
+            self.current_tab.mark_saved()
             self._record_recent_files([filename])
             self._update_tab_git_status(self.current_tab)
             saved_msg = f"Saved {len(self.buffer)} lines to {filename}."
-            if backup_warning:
-                saved_msg += f" ({backup_warning})"
-            self.set_status(saved_msg, timeout=5 if backup_warning else 3)
+            warnings = [w for w in (backup_warning, save_warning) if w]
+            if warnings:
+                saved_msg += f" ({'; '.join(warnings)})"
+            self.set_status(saved_msg, timeout=5 if warnings else 3)
 
             if filename:
                 csv_tab_name = f"csv://{os.path.basename(filename)}"
@@ -7537,7 +8397,8 @@ class Editor(EditorDrawMixin):
                     if tab.filename == csv_tab_name:
                         content_text = "\n".join(self.buffer.lines)
                         tab.buffer = Buffer(format_csv_to_table(content_text))
-                        tab.saved_lines = list(tab.buffer.lines)
+                        tab.final_newline = False
+                        tab.mark_saved()
             return True
         except (IOError, OSError) as e:
             self.set_status(f"Error saving file: {e}", timeout=5)
@@ -7645,6 +8506,33 @@ class Editor(EditorDrawMixin):
         if command_str is not None:
             self.execute_command(command_str)
 
+    @staticmethod
+    def _openall_candidate_ok(candidate):
+        """openall 補完候補として出してよいディレクトリか。
+
+        隠し・node_modules 等の除外ディレクトリや symlink 経由の
+        パスは :openall が拒否するので候補に出さない。
+        """
+        path = candidate.rstrip("/")
+        if not path:
+            return False
+        for component in path.split("/"):
+            if component in ("", ".", "..", "~"):
+                continue
+            if is_openall_excluded_root(component):
+                return False
+        expanded = os.path.expanduser(path)
+        # 途中のコンポーネントが symlink の場合も拒否対象
+        parts = expanded.split("/")
+        prefix = "/" if expanded.startswith("/") else ""
+        for part in parts:
+            if part in ("", "."):
+                continue
+            prefix = os.path.join(prefix, part) if prefix else part
+            if os.path.islink(prefix):
+                return False
+        return True
+
     def _complete_command(self, buffer, state, reverse=False):
         """コマンドモードのTab補完。(buffer, hint, state) を返す。"""
         if buffer != buffer.lstrip():
@@ -7665,17 +8553,35 @@ class Editor(EditorDrawMixin):
         arg = rest.lstrip()
         head = buffer[:len(buffer) - len(arg)] if arg else buffer
         if cmd == "openall":
-            # -r/--recursive の後ろのディレクトリパスを補完する
-            m = re.match(r"(-r|--recursive)\s+(.*)$", rest.lstrip(),
-                         re.DOTALL)
-            if m:
-                arg = m.group(2)
-                head = buffer[:len(buffer) - len(arg)] if arg else buffer
-            elif arg.startswith("-") and "/" not in arg and \
-                    not rest.lstrip().startswith("-- "):
-                # フラグ自体の補完 (:openall - で -r/--recursive 候補)
+            # -r/--recursive/-- の後ろのディレクトリパスを補完する。
+            # -- の後ろはフラグではなくディレクトリ名として扱う
+            # (:openall -- -r は "-r" という名前のディレクトリ)。
+            tail = rest
+            after_dashdash = False
+            while True:
+                m = re.match(r"\s*(?:-r|--recursive)(\s+)(.*)\Z",
+                             tail, re.DOTALL)
+                if m and not after_dashdash:
+                    tail = m.group(2)
+                    continue
+                m = re.match(r"\s*--(\s+)(.*)\Z", tail, re.DOTALL)
+                if m and not after_dashdash:
+                    after_dashdash = True
+                    tail = m.group(2)
+                    continue
+                break
+            arg = tail.lstrip()
+            # tail が空白だけの場合はディレクトリ未入力
+            if not tail.strip():
+                arg = ""
+            head = buffer[:len(buffer) - len(arg)] if arg else buffer
+            if not after_dashdash and arg.startswith("-") \
+                    and "/" not in arg:
+                # フラグ自体の補完 (:openall - で -r/--recursive/-- 候補。
+                # -- を候補に入れないと "--" が --recursive に化ける)
                 word, candidates, index, state = complete_word(
-                    arg, ["-r", "--recursive"], state, reverse=reverse)
+                    arg, ["-r", "--recursive", "--"],
+                    state, reverse=reverse)
                 if len(candidates) == 1:
                     return head + word + " ", "", None
                 hint = format_completion_hint(
@@ -7688,11 +8594,25 @@ class Editor(EditorDrawMixin):
                 return buffer, "", None
             candidates = path_completion_candidates(arg)
             if cmd == "openall":
-                # ディレクトリだけを候補にする
-                candidates = [c for c in candidates if c.endswith("/")]
+                # ディレクトリだけを候補にし、openall が拒否する
+                # 隠し/node_modules/symlink ディレクトリは出さない
+                candidates = [
+                    c for c in candidates if c.endswith("/")
+                    and self._openall_candidate_ok(c)]
             if state is not None and arg.endswith("/") \
                     and state.get("candidates") == [arg]:
                 # 一意ディレクトリへ補完済み: 次のTabで中身を補完する
+                state = None
+            elif cmd != "openall" and not reverse \
+                    and state is not None \
+                    and state.get("index") is not None \
+                    and arg.endswith("/") \
+                    and state.get("last_word") == arg \
+                    and arg in (state.get("candidates") or []):
+                # 巡回でディレクトリを選んだ状態でTabを押したら、
+                # 次の候補へ進まずその中へ降りる (Shift+Tab で
+                # 逆順巡回に戻れる)。openall はディレクトリ自体が
+                # 対象なので巡回を続ける。
                 state = None
             word, candidates, index, state = complete_word(
                 arg, candidates, state, reverse=reverse)
@@ -7825,6 +8745,7 @@ class Editor(EditorDrawMixin):
         new_tab.newline = nl
         new_tab.final_newline = final_nl
         new_tab.line_endings = endings
+        new_tab.mark_saved()
         if not _bulk:
             self._update_tab_git_status(new_tab)
         current = self.current_tab
@@ -7846,8 +8767,9 @@ class Editor(EditorDrawMixin):
                                only_files=None):
         """directory 内のファイルを全部タブで開く。1件以上開いたら True。
 
-        収集は名前とサイズだけ (内容は読まない)。件数・合計サイズの
-        絶対上限を超えたら拒否し、確認は内容を読む前に行う。
+        実際に開けるファイルだけを候補にする (バイナリ・既開等は
+        上限・確認件数に含めない)。件数・合計サイズの絶対上限を
+        超えたら拒否する。
         only_files を渡すとそのファイルだけを対象にする
         (ファイラーの絞り込み表示から開く場合)。
         """
@@ -7864,19 +8786,34 @@ class Editor(EditorDrawMixin):
                 f"Refusing to open all in excluded directory: "
                 f"{directory}", timeout=4)
             return False
+        already = {
+            canonical_path(tab.filename)
+            for tab in self.tabs if tab.filename and "://" not in tab.filename
+        }
         if only_files is not None:
             candidates = []
             skipped = 0
             total_size = 0
+            seen_only = set()
             for path in only_files:
                 name = os.path.basename(path)
-                if name.startswith(".") or os.path.islink(path) \
+                # 除外対象・既に開いているものは上限判定に含めない
+                if name.startswith(".") or is_secret_filename(name) \
+                        or os.path.islink(path) \
                         or not os.path.isfile(path):
+                    skipped += 1
+                    continue
+                canon = canonical_path(path)
+                if canon in already or canon in seen_only:
                     skipped += 1
                     continue
                 try:
                     size = os.path.getsize(path)
                 except OSError:
+                    skipped += 1
+                    continue
+                if size > OPENALL_MAX_FILE_SIZE \
+                        or not openall_file_ok(path):
                     skipped += 1
                     continue
                 if len(candidates) >= OPENALL_MAX_FILES or \
@@ -7887,19 +8824,17 @@ class Editor(EditorDrawMixin):
                         f"{OPENALL_MAX_TOTAL_SIZE // (1024 * 1024)}MB).",
                         timeout=4)
                     return False
+                seen_only.add(canon)
                 candidates.append((path, size))
                 total_size += size
             candidates.sort()
         else:
             candidates, skipped, limit_error = \
-                collect_openall_candidates(directory, recursive)
+                collect_openall_candidates(
+                    directory, recursive, exclude_paths=already)
             if limit_error:
                 self.set_status(limit_error, timeout=4)
                 return False
-        already = {
-            canonical_path(tab.filename)
-            for tab in self.tabs if tab.filename and "://" not in tab.filename
-        }
         seen = set()
         to_open = []
         for path, _size in candidates:
@@ -7914,7 +8849,8 @@ class Editor(EditorDrawMixin):
                 f"No files to open in {directory} ({skipped} skipped)",
                 timeout=3)
             return False
-        # 確認は内容 (バイナリ判定・読込) の前に行う
+        # 候補は実際に開けるものだけに絞ってあるので、確認件数は
+        # 実数と一致する (バイナリ・既開ファイルは含まない)
         if len(to_open) > OPENALL_CONFIRM_THRESHOLD:
             if not self._prompt_for_confirmation(
                     f"Open {len(to_open)} files as tabs? (y/n)"):
@@ -8539,6 +9475,9 @@ class Editor(EditorDrawMixin):
                 tab.pinned = True
                 tab.modified = list(lines) != [""]
                 tab.saved_lines = [""]
+                tab.saved_line_endings = [""]
+                tab.saved_final_newline = False
+                tab.saved_newline = "\n"
                 tab.desired_x = display_width_between(
                     lines[tab.cursor_y], 0, tab.cursor_x,
                     self._tab_width_value())
@@ -8557,6 +9496,7 @@ class Editor(EditorDrawMixin):
             tab.newline = nl
             tab.final_newline = final_nl
             tab.line_endings = endings
+            tab.mark_saved()
             tab.cursor_y = max(0, min(entry.get("cursor_y", 0), len(lines) - 1))
             tab.cursor_x = max(0, min(entry.get("cursor_x", 0), len(lines[tab.cursor_y])))
             tab.scroll_offset = max(0, min(entry.get("scroll_offset", 0), len(lines) - 1))
@@ -8941,7 +9881,10 @@ class Editor(EditorDrawMixin):
             "[1;5A": "ctrl_up", "[1;5B": "ctrl_down",
             "[1;5C": "ctrl_right", "[1;5D": "ctrl_left",
             "[5C": "ctrl_right", "[5D": "ctrl_left",
+            "[1;6A": "ctrl_shift_up", "[1;6B": "ctrl_shift_down",
             "[1;6C": "ctrl_shift_right", "[1;6D": "ctrl_shift_left",
+            "[5;6~": "ctrl_shift_page_up",
+            "[6;6~": "ctrl_shift_page_down",
             "[3;5~": "ctrl_delete", "[3;3~": "alt_delete",
             "[1;5H": "ctrl_home", "[1;5F": "ctrl_end",
             "[1;2H": "shift_home", "[1;2F": "shift_end",
@@ -9086,6 +10029,9 @@ class Editor(EditorDrawMixin):
                 self.save_history()
                 prev_len = len(self.buffer.lines[self.cursor_y - 1])
                 self.buffer.lines[self.cursor_y - 1] += line
+                # 結合後の改行は後ろの行のものを引き継ぐ
+                self._merge_line_endings(self.cursor_y - 1,
+                                         self.cursor_y)
                 del self.buffer.lines[self.cursor_y]
                 self.move_cursor(self.cursor_y - 1, prev_len,
                                  update_desired_x=True)
@@ -9106,6 +10052,8 @@ class Editor(EditorDrawMixin):
                 self.save_history()
                 self.buffer.lines[self.cursor_y] = \
                     line + self.buffer.lines[self.cursor_y + 1]
+                self._merge_line_endings(self.cursor_y,
+                                         self.cursor_y + 1)
                 del self.buffer.lines[self.cursor_y + 1]
             else:
                 end = word_right_index(line, self.cursor_x)
@@ -9163,11 +10111,13 @@ class Editor(EditorDrawMixin):
             elif self.cursor_y + 1 < len(self.buffer):
                 self.move_cursor(self.cursor_y + 1, 0,
                                  update_desired_x=True)
-        elif action in ("shift_page_up", "ctrl_shift_up"):
+        elif action in ("shift_page_up", "ctrl_shift_up",
+                        "ctrl_shift_page_up"):
             self.move_cursor(
                 self.cursor_y - self.get_edit_height(),
                 self.desired_x, x_is_display_column=True)
-        elif action in ("shift_page_down", "ctrl_shift_down"):
+        elif action in ("shift_page_down", "ctrl_shift_down",
+                        "ctrl_shift_page_down"):
             self.move_cursor(
                 self.cursor_y + self.get_edit_height(),
                 self.desired_x, x_is_display_column=True)
@@ -9210,7 +10160,8 @@ class Editor(EditorDrawMixin):
                         "ctrl_shift_right", "alt_shift_left",
                         "alt_shift_right", "shift_page_up",
                         "shift_page_down", "ctrl_shift_up",
-                        "ctrl_shift_down"):
+                        "ctrl_shift_down", "ctrl_shift_page_up",
+                        "ctrl_shift_page_down"):
             self._shift_arrow_select(
                 {"ctrl_shift_home": "shift_doc_home",
                  "ctrl_shift_end": "shift_doc_end"}.get(action, action))
@@ -9711,23 +10662,20 @@ class Editor(EditorDrawMixin):
             for pos in tracked:
                 if pos is occ:
                     continue
+                # 置換範囲の終端以降にある位置は後ろへずらす。
+                # 終端ちょうどの位置も含める: 隣接する空ミラー
+                # ($1$1) や同位置の空タブストップは、挿入された
+                # テキストの後ろが本来の位置になる。同一位置の
+                # 出現は主出現から順に処理される (sorted の安定性)
+                # ので、処理済みの主出現が二重にずれることはない。
                 if pos[0] > end_y or (pos[0] == end_y
-                                      and pos[1] >= end_x
-                                      and not (pos[0] == y
-                                               and pos[1] == x)):
+                                      and pos[1] >= end_x):
                     if pos[0] == end_y:
-                        pos[1] = pos[1] - end_x + len(new_parts[-1]) \
-                            if len(new_parts) > 1 else \
-                            x + len(new_text) + (pos[1] - end_x)
-                        if len(new_parts) == 1 and end_y != y:
-                            pos[1] = x + len(new_text) + (pos[1] - end_x)
+                        suffix_x = len(new_parts[-1]) \
+                            if len(new_parts) > 1 \
+                            else x + len(new_text)
+                        pos[1] = suffix_x + (pos[1] - end_x)
                     pos[0] += delta_lines
-                elif pos[0] == y and pos[1] == x and pos[2] == 0 \
-                        and pos not in group["positions"]:
-                    # 同位置にある空の次タブストップは後ろへずらす
-                    pos[0] = y + len(new_parts) - 1
-                    pos[1] = len(new_parts[-1]) if len(new_parts) > 1 \
-                        else x + len(new_text)
             occ[0], occ[1] = y, x
             occ[2] = len(new_parts[0])
         group["text"] = new_text
@@ -10018,14 +10966,26 @@ class Editor(EditorDrawMixin):
         origin_y = self.cursor_y
         origin_x = self.cursor_x
         was_modified = self.modified
+        # symlink 経由で開いた場合は実パス側が git 管理下にあることが
+        # 多い (リンク自体は未追跡でも中身は追跡対象)。実パスを先に
+        # 試し、失敗したら元のパスでも試す (追跡対象の symlink 自体を
+        # blame したい場合のフォールバック)。
+        abs_path = os.path.abspath(self.filename)
+        real_path = os.path.realpath(self.filename)
+        attempts = [real_path, abs_path] \
+            if real_path != abs_path else [abs_path]
+        result = None
         try:
-            result = subprocess.run(
-                ['git', 'blame', '--line-porcelain', '--',
-                 os.path.basename(self.filename)],
-                capture_output=True, text=True, check=False, timeout=10,
-                encoding="utf-8", errors="replace",
-                cwd=os.path.dirname(os.path.abspath(self.filename)),
-            )
+            for attempt in attempts:
+                result = subprocess.run(
+                    ['git', 'blame', '--line-porcelain', '--',
+                     os.path.basename(attempt)],
+                    capture_output=True, text=True, check=False,
+                    timeout=10, encoding="utf-8", errors="replace",
+                    cwd=os.path.dirname(attempt),
+                )
+                if result.returncode == 0:
+                    break
         except FileNotFoundError:
             self.set_status("Blame: git command not found.", timeout=3)
             return
@@ -10070,7 +11030,8 @@ class Editor(EditorDrawMixin):
                 tab.buffer = Buffer(blame_lines)
                 tab.read_only = True
                 tab.modified = False
-                tab.saved_lines = list(blame_lines)
+                tab.final_newline = False
+                tab.mark_saved()
                 tab.mark_pos = None
                 tab.cursor_y = max(0, min(origin_y, len(blame_lines) - 1))
                 tab.cursor_x = 0
@@ -10463,6 +11424,15 @@ class Editor(EditorDrawMixin):
                 self.active_pane = 'editor'
                 continue
 
+            # プラグインのキーバインドは、エディタ画面では組み込みの
+            # キー処理・文字入力より優先する (bind_key のドキュメント
+            # 通り。ord('a') なら 'a' は入力されずプラグインが呼ばれる)。
+            # 検索UI (上) と他ペインでは呼ばれない。Alt+文字や CSI
+            # シーケンスはこの前に振り分け済み。
+            if self.active_pane == 'editor' \
+                    and self._dispatch_plugin_key(key_code, char_input):
+                continue
+
             # Ctrl+←/→単語移動、Shift+矢印選択、Delete、Alt+矢印など
             special_action = self._special_key_action(key_code) \
                 if key_code != -1 else None
@@ -10652,11 +11622,6 @@ class Editor(EditorDrawMixin):
 
             if self.vim_mode and self.vim_state != 'insert' and self.active_pane == 'editor':
                 self._process_vim_input(key_code, char_input)
-                continue
-
-            if key_code in self.plugin_key_bindings:
-                try: self.plugin_key_bindings[key_code](self)
-                except Exception as e: self.set_status(f"Plugin Error: {e}", timeout=5)
                 continue
 
             # Block editing in read-only tabs, but allow navigation/closing

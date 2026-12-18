@@ -4,8 +4,10 @@
 ファイル横断検索、blame 出力のパースなど。検索状態そのものは
 タブ/Editor 本体側が持つ。
 """
+import base64
 import contextlib
 import datetime
+import json
 import os
 import re
 import select
@@ -89,54 +91,6 @@ def _is_cjk_char(char):
             or 0xF900 <= code <= 0xFAFF   # CJK互換漢字
             or 0xAC00 <= code <= 0xD7AF   # ハングル
             or 0xFF66 <= code <= 0xFF9D)  # 半角カタカナ
-
-
-def _escape_edge_char(esc):
-    """\\d 等のエスケープが表す端の文字の代表を返す。
-
-    \\w \\d は単語文字、\\s は空白 (境界条件なし)、
-    \\W \\D \\S は何にでもなり得るので不明 (None)。
-    \\b \\B \\A \\Z はゼロ幅なので境界条件を足さない (None)。
-    """
-    if esc in "wd":
-        return "a"
-    if esc == "s":
-        return " "
-    if esc in "WDSbBAZz":
-        return None
-    if esc == "n":
-        return "\n"
-    if esc == "t":
-        return "\t"
-    if esc == "r":
-        return "\r"
-    return esc
-
-
-def _class_edge_char(class_body):
-    """[...] の中身から端の文字の代表を推定する。不明なら None。
-
-    単語文字を含み得るクラス ([a-z], [\\w-], [0-9] 等) は単語文字
-    として、記号だけのクラス ([+-]) はその記号として扱う。
-    否定クラス [^...] は何にでもなり得るので不明。
-    """
-    if not class_body or class_body.startswith("^"):
-        return None
-    body = class_body
-    if "\\w" in body or "\\d" in body:
-        return "a"
-    if "\\s" in body and len(body) == 2:
-        return " "
-    # 範囲 a-z / A-Z / 0-9 や英数字そのものがあれば単語文字
-    if re.search(r"[A-Za-z0-9]-[A-Za-z0-9]", body):
-        return "a"
-    plain = re.sub(r"\\.", "", body)
-    if any(c.isalnum() or c == "_" for c in plain):
-        return "a"
-    if plain:
-        return plain[0]
-    m = re.search(r"\\(.)", body)
-    return _escape_edge_char(m.group(1)) if m else None
 
 
 def _regex_class_end(text, i):
@@ -240,166 +194,6 @@ def _split_top_level_alternation(text):
     return parts
 
 
-def _edge_kind(edge_char):
-    if edge_char is None:
-        return None
-    if edge_char.isspace() or _is_cjk_char(edge_char):
-        return "none"
-    if edge_char == "_" or edge_char.isalnum():
-        return "word"
-    return ("symbol", edge_char)
-
-
-def _escaped_at(text, i):
-    """text[i] が奇数個のバックスラッシュでエスケープされているか。"""
-    count = 0
-    j = i - 1
-    while j >= 0 and text[j] == "\\":
-        count += 1
-        j -= 1
-    return count % 2 == 1
-
-
-def _whole_word_edge_char(query, regex_mode, at_start):
-    """クエリの端の文字を推定する。不明なら None (境界条件なし)。
-
-    正規表現では文字クラス・インラインフラグ・先読み/後読み・
-    選択肢の端の種類が枝ごとに違う場合も扱う。枝ごとに端の種類が
-    食い違う場合は、片方の枝を誤って弾かないよう境界条件なし
-    (None) にする (compile_search_pattern は枝ごとに境界を付ける)。
-    先読み (?=...) は前方の条件なので開始側の境界は後続の消費部分で
-    決め、後読み (?<=...) は後方の条件なので終了側の境界は前方の
-    消費部分で決める。入れ子の括弧を含む先読み/後読みも対応する。
-    """
-    if not query:
-        return None
-    if not regex_mode:
-        return query[0] if at_start else query[-1]
-    branches = _split_top_level_alternation(query)
-    if len(branches) > 1:
-        edges = [_whole_word_edge_char(b, True, at_start)
-                 for b in branches]
-        kinds = {_edge_kind(e) for e in edges}
-        if len(kinds) == 1 and None not in kinds:
-            return edges[0]
-        return None
-    text = query
-    if at_start:
-        while text:
-            if text.startswith("^"):
-                text = text[1:]
-                continue
-            if text.startswith(("\\b", "\\A")):
-                text = text[2:]
-                continue
-            if text.startswith("\\B"):
-                return None
-            if text.startswith("("):
-                kind, prefix_len = _regex_group_prefix(text)
-                if kind in ("flags_only", "comment", "lookahead"):
-                    close = _regex_matching_paren(text, 0)
-                    if close is None:
-                        return None
-                    text = text[close + 1:]
-                    continue
-                if kind in ("lookbehind", "conditional", "backref"):
-                    return None
-                # 通常グループの中へ降りる (入れ子も繰り返し処理)
-                text = text[prefix_len:]
-                # グループ内の選択肢は枝ごとの端で判定する
-                inner_branches = _split_top_level_alternation(text)
-                if len(inner_branches) > 1:
-                    edges = [_whole_word_edge_char(b, True, True)
-                             for b in inner_branches]
-                    kinds = {_edge_kind(e) for e in edges}
-                    if len(kinds) == 1 and None not in kinds:
-                        return edges[0]
-                    return None
-                continue
-            break
-        if not text:
-            return None
-        if text[0] == "\\" and len(text) > 1:
-            return _escape_edge_char(text[1])
-        if text[0] == "[":
-            end = _regex_class_end(text, 0)
-            if end is None:
-                return None
-            return _class_edge_char(text[1:end - 1])
-        if text[0] in ".|*+?":
-            return None
-        return text[0]
-    # 末尾側
-    while text:
-        if text.endswith("$") and not _escaped_at(text, len(text) - 1):
-            text = text[:-1]
-            continue
-        if text.endswith(("\\Z", "\\z", "\\b")):
-            text = text[:-2]
-            continue
-        if text.endswith("\\B"):
-            return None
-        if text[-1] in "+*?" and not _escaped_at(text, len(text) - 1):
-            text = text[:-1]
-            continue
-        m = re.search(r"\{\d*(?:,\d*)?\}$", text)
-        if m and not _escaped_at(text, m.start()):
-            text = text[:m.start()]
-            continue
-        break
-    if not text:
-        return None
-    if text.endswith(")") and not _escaped_at(text, len(text) - 1):
-        # 最後の ) に対応する ( を探す
-        open_idx = None
-        i = 0
-        while i < len(text):
-            if text[i] == "\\":
-                i += 2
-                continue
-            if text[i] == "[":
-                end = _regex_class_end(text, i)
-                i = end if end is not None else i + 1
-                continue
-            if text[i] == "(" and _regex_matching_paren(text, i) \
-                    == len(text) - 1:
-                open_idx = i
-                break
-            i += 1
-        if open_idx is None:
-            return None
-        kind, prefix_len = _regex_group_prefix(text, open_idx)
-        if kind == "lookahead":
-            # 後続条件が既に付いている (入れ子括弧の先読みも含む)
-            return None
-        if kind in ("lookbehind", "comment", "flags_only"):
-            return _whole_word_edge_char(text[:open_idx], True, False)
-        if kind in ("conditional", "backref"):
-            return None
-        inner = text[open_idx + prefix_len:-1]
-        return _whole_word_edge_char(inner, True, False)
-    if text.endswith("]") and not _escaped_at(text, len(text) - 1):
-        # 末尾で終わる文字クラスを探す
-        i = 0
-        while i < len(text):
-            if text[i] == "\\":
-                i += 2
-                continue
-            if text[i] == "[":
-                end = _regex_class_end(text, i)
-                if end == len(text):
-                    return _class_edge_char(text[i + 1:end - 1])
-                i = end if end is not None else i + 1
-                continue
-            i += 1
-        return "]"
-    if len(text) >= 2 and _escaped_at(text, len(text) - 1):
-        return _escape_edge_char(text[-1])
-    if text[-1] in ".|":
-        return None
-    return text[-1]
-
-
 def _whole_word_assertion(edge_char, at_start):
     """単語単位検索の境界アサーションを返す。
 
@@ -419,42 +213,280 @@ def _whole_word_assertion(edge_char, at_start):
     return r"(?![\w" + escaped + r"])"
 
 
-def _has_alternation(text):
-    """最上位、または全体を包むグループの中に選択肢があるか。"""
-    if len(_split_top_level_alternation(text)) > 1:
-        return True
-    if text.startswith("(") \
-            and _regex_matching_paren(text, 0) == len(text) - 1:
-        kind, prefix_len = _regex_group_prefix(text)
-        if kind in ("capture", "noncapture", "named",
-                    "flags_group", "atomic"):
-            return _has_alternation(text[prefix_len:-1])
-    return False
+def _char_edge_descriptor(char):
+    if char.isspace() or _is_cjk_char(char):
+        return ("none",)
+    if char == "_" or char.isalnum():
+        return ("word",)
+    return ("symbol", char)
+
+
+def _escape_edge_descriptors(esc, text=""):
+    """エスケープ1つが表し得る端の文字種の集合を返す。"""
+    if esc in "wd":
+        return {("word",)}
+    if esc == "s":
+        return {("none",)}
+    if esc == "W":
+        return {("symbol_any",), ("none",)}
+    if esc in "DS":
+        return {("word",), ("symbol_any",), ("none",)}
+    if esc in "nrtfv":
+        return {("none",)}
+    if esc.isdigit() and esc != "0":
+        # 後方参照は中身が分からない
+        return {("word",), ("symbol_any",), ("none",)}
+    return {_char_edge_descriptor(esc)}
+
+
+def _class_edge_descriptors(body):
+    """文字クラス [...] の中身が表し得る端の文字種の集合を返す。"""
+    if body.startswith("^"):
+        return {("word",), ("symbol_any",), ("none",)}
+    descriptors = set()
+    i = 0
+    # 先頭の ] はリテラル
+    items = []
+    while i < len(body):
+        if body[i] == "\\" and i + 1 < len(body):
+            items.append(("escape", body[i + 1]))
+            i += 2
+        else:
+            items.append(("char", body[i]))
+            i += 1
+    j = 0
+    while j < len(items):
+        kind, value = items[j]
+        # 範囲 a-z / !-/ 等
+        if j + 2 < len(items) and items[j + 1] == ("char", "-") \
+                and kind == "char" and items[j + 2][0] == "char":
+            lo, hi = ord(value), ord(items[j + 2][1])
+            if lo <= hi and hi - lo <= 256:
+                for code in range(lo, hi + 1):
+                    descriptors.add(_char_edge_descriptor(chr(code)))
+            else:
+                descriptors.update(
+                    {("word",), ("symbol_any",), ("none",)})
+            j += 3
+            continue
+        if kind == "escape":
+            if value == "b":
+                descriptors.add(("none",))  # クラス内の \b は BS
+            else:
+                descriptors.update(_escape_edge_descriptors(value))
+        else:
+            descriptors.add(_char_edge_descriptor(value))
+        j += 1
+    return descriptors or {("none",)}
+
+
+def _regex_atoms(text):
+    """正規表現を原子 (量化子付き) のリストに分ける。
+
+    各原子は (core, kind, quant_min)。kind は char / escape /
+    class / group / anchor。判定できない部分は char として扱い、
+    最終的な正規表現の妥当性は re.compile に任せる。
+    """
+    atoms = []
+    i = 0
+    while i < len(text):
+        start = i
+        char = text[i]
+        if char == "\\" and i + 1 < len(text):
+            kind = "escape"
+            i += 2
+            # \xhh / \uhhhh / \Uhhhhhhhh / \N{...} は1原子
+            esc = text[start + 1]
+            if esc == "x":
+                i = min(len(text), i + 2)
+            elif esc == "u":
+                i = min(len(text), i + 4)
+            elif esc == "U":
+                i = min(len(text), i + 8)
+            elif esc == "N" and i < len(text) and text[i] == "{":
+                close = text.find("}", i)
+                i = close + 1 if close != -1 else len(text)
+        elif char == "[":
+            end = _regex_class_end(text, i)
+            kind = "class"
+            i = end if end is not None else i + 1
+        elif char == "(":
+            close = _regex_matching_paren(text, i)
+            kind = "group"
+            i = close + 1 if close is not None else i + 1
+        elif char in "^$":
+            kind = "anchor"
+            i += 1
+        else:
+            kind = "char"
+            i += 1
+        core = text[start:i]
+        quant_min = 1
+        if i < len(text) and text[i] in "*+?":
+            quant_min = 1 if text[i] == "+" else 0
+            i += 1
+            if i < len(text) and text[i] in "?+":
+                i += 1  # lazy / possessive
+        else:
+            m = re.match(r"\{(\d*)(?:,(\d*))?\}", text[i:])
+            if m and (m.group(1) or m.group(2)):
+                quant_min = int(m.group(1)) if m.group(1) else 0
+                i += m.end()
+                if i < len(text) and text[i] in "?+":
+                    i += 1
+        atoms.append((core, kind, quant_min, text[start:i]))
+    return atoms
+
+
+def _atom_edge_descriptors(core, kind, at_start):
+    """原子1つが表し得る端の文字種。境界条件を付けない場合は None。"""
+    if kind == "char":
+        if core == ".":
+            return {("word",), ("symbol_any",), ("none",)}
+        return {_char_edge_descriptor(core)}
+    if kind == "escape":
+        esc = core[1]
+        if esc in "bBAZzG":
+            return set()  # ゼロ幅
+        if esc == "x" and len(core) == 4:
+            try:
+                return {_char_edge_descriptor(chr(int(core[2:], 16)))}
+            except ValueError:
+                pass
+        if esc in "uU" and len(core) > 2:
+            try:
+                return {_char_edge_descriptor(chr(int(core[2:], 16)))}
+            except (ValueError, OverflowError):
+                pass
+        return _escape_edge_descriptors(esc)
+    if kind == "class":
+        return _class_edge_descriptors(core[1:-1])
+    if kind == "group":
+        group_kind, prefix_len = _regex_group_prefix(core)
+        if group_kind in ("flags_only", "comment"):
+            return set()
+        if group_kind == "lookahead":
+            # 末尾の先読みは後続条件が既に付いている。先頭の
+            # 先読みは後続の消費部分で端が決まる (ゼロ幅として扱う)。
+            return None if not at_start else set()
+        if group_kind == "lookbehind":
+            return None if at_start else set()
+        if group_kind in ("conditional", "backref"):
+            return None
+        inner = core[prefix_len:-1]
+        return _edge_descriptors(inner, at_start)
+    return set()  # anchor
+
+
+def _edge_descriptors(text, at_start):
+    """パターンの端が取り得る文字種の集合を返す。
+
+    選択肢・端のグループ・文字クラス・省略可能な原子
+    (baz(foo|bar!) / baz[ab!] / baz(foo|bar!)? 等) では枝ごとに
+    端の種類が違うため、集合で返す。先読み/後読みで条件が既に
+    付いている場合は None (境界条件を足さない)。
+    """
+    branches = _split_top_level_alternation(text)
+    if len(branches) > 1:
+        descriptors = set()
+        for branch in branches:
+            branch_desc = _edge_descriptors(branch, at_start)
+            if branch_desc is None:
+                return None
+            descriptors.update(branch_desc)
+        return descriptors
+    atoms = _regex_atoms(text)
+    indexes = range(len(atoms)) if at_start \
+        else range(len(atoms) - 1, -1, -1)
+    for idx in indexes:
+        core, kind, quant_min, _full = atoms[idx]
+        descriptors = _atom_edge_descriptors(core, kind, at_start)
+        if descriptors is None:
+            return None
+        if not descriptors:
+            continue  # ゼロ幅原子は飛ばす
+        if quant_min == 0:
+            # 省略された場合は隣の原子が端になる
+            rest = atoms[idx + 1:] if at_start else atoms[:idx]
+            if rest:
+                rest_text = "".join(atom[3] for atom in rest) \
+                    if at_start else None
+                if at_start:
+                    fallback = _edge_descriptors(rest_text, True)
+                else:
+                    fallback = _edge_descriptors(
+                        "".join(atom[3] for atom in rest), False)
+                if fallback is None:
+                    return None
+                descriptors = descriptors | fallback
+            else:
+                descriptors = descriptors | {("empty",)}
+        return descriptors
+    return {("empty",)}
+
+
+_CJK_RANGES = (r"\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff"
+               r"\uf900-\ufaff\uac00-\ud7af\uff66-\uff9d")
+
+
+def _whole_word_edge_assertion(descriptors, at_start):
+    """端の文字種集合に対する境界アサーションを返す。
+
+    種類が1つだけなら従来の単純なアサーション。枝ごとに種類が
+    違う場合は、実際にマッチした端の文字を見て判定する
+    (bazfoo! は可、bazbar!x は不可、という具合)。
+    """
+    if not descriptors:
+        return ""
+    descriptors = set(descriptors)
+    if descriptors == {("empty",)} or descriptors == {("none",)}:
+        return ""
+    if len(descriptors) == 1:
+        descriptor = next(iter(descriptors))
+        if descriptor[0] == "word":
+            return _whole_word_assertion("a", at_start)
+        if descriptor[0] == "symbol":
+            return _whole_word_assertion(descriptor[1], at_start)
+        if descriptor[0] == "symbol_any":
+            return r"(?<!\w)" if at_start else r"(?!\w)"
+        return ""
+    alternatives = []
+    for descriptor in sorted(descriptors):
+        if descriptor[0] == "word":
+            if at_start:
+                alternatives.append(
+                    r"(?<=\w)(?=[^\W" + _CJK_RANGES + r"])")
+            else:
+                alternatives.append(
+                    r"(?<=[^\W" + _CJK_RANGES + r"])(?=\w)")
+        elif descriptor[0] == "symbol":
+            escaped = re.escape(descriptor[1])
+            if at_start:
+                alternatives.append(
+                    r"(?<=[\w" + escaped + r"])(?=" + escaped + r")")
+            else:
+                alternatives.append(
+                    r"(?<=" + escaped + r")(?=[\w" + escaped + r"])")
+        elif descriptor[0] == "symbol_any":
+            if at_start:
+                alternatives.append(r"(?<=\w)(?=[^\w\s])")
+            else:
+                alternatives.append(r"(?<=[^\w\s])(?=\w)")
+        # none / empty は条件なし (端が空白・CJK・空なら素通し)
+    if not alternatives:
+        return ""
+    return r"(?!(?:%s))" % "|".join(alternatives)
 
 
 def _whole_word_wrap(source):
     """パターン全体を単語境界アサーションで囲んだソースを返す。
 
-    選択肢 (foo|bar! のように枝ごとに端の種類が違うもの) は
-    枝ごとに境界を付ける。全体を包むグループの中の選択肢も
-    グループ (キャプチャ含む) を保ったまま枝ごとに付ける。
+    端のグループや選択肢で枝ごとに端の種類が違う場合
+    (baz(foo|bar!) 等) も、実際にマッチした端の文字で判定する
+    アサーションを使うので、bazbar!x のような誤マッチをしない。
     """
     if not source:
         return "(?:)"
-    branches = _split_top_level_alternation(source)
-    if len(branches) > 1:
-        return "(?:%s)" % "|".join(
-            _whole_word_wrap(branch) for branch in branches)
-    if source.startswith("(") \
-            and _regex_matching_paren(source, 0) == len(source) - 1:
-        kind, prefix_len = _regex_group_prefix(source)
-        if kind in ("capture", "noncapture", "named",
-                    "flags_group", "atomic"):
-            inner = source[prefix_len:-1]
-            if _has_alternation(inner):
-                return (source[:prefix_len] + _whole_word_wrap(inner)
-                        + ")")
-    # 枝先頭の全体フラグ (?i) はアサーションの外へ持ち上げる
     flag_prefix = ""
     m = re.match(r"(\(\?[aiLmsux]*(?:-[aiLmsux]*)?\))", source)
     if m:
@@ -463,11 +495,12 @@ def _whole_word_wrap(source):
         if not source:
             return flag_prefix + "(?:)"
     return (flag_prefix
-            + _whole_word_assertion(
-                _whole_word_edge_char(source, True, True), True)
+            + _whole_word_edge_assertion(
+                _edge_descriptors(source, True), True)
             + r"(?:" + source + r")"
-            + _whole_word_assertion(
-                _whole_word_edge_char(source, True, False), False))
+            + _whole_word_edge_assertion(
+                _edge_descriptors(source, False), False))
+
 
 
 def compile_search_pattern(query, regex_mode, case_sensitive=False,
@@ -486,7 +519,7 @@ def compile_search_pattern(query, regex_mode, case_sensitive=False,
     if whole_word and query:
         # (?i) 等の全体フラグは (?:...) で包むと先頭でなくなり
         # エラーになるため、境界アサーションの外へ持ち上げる。
-        # 選択肢は枝ごとに境界を付ける (_whole_word_wrap)。
+        # 端の文字種に応じた境界を付ける (_whole_word_wrap)。
         flag_prefix = ""
         if regex_mode:
             m = re.match(r"(\(\?[aiLmsux]*(?:-[aiLmsux]*)?\))", source)
@@ -687,12 +720,19 @@ def add_search_history_entry(path, query, regex=None,
         if isinstance(value, bool):
             return value
         return old[key] if old else None
-    entries.insert(0, {
+    merged = {
         "query": query,
         "regex": _pick(regex, "regex"),
         "case_sensitive": _pick(case_sensitive, "case_sensitive"),
         "whole_word": _pick(whole_word, "whole_word"),
-    })
+    }
+    # 旧形式 (トグル None) とマージした結果、既にある具体的な
+    # エントリと同一キーになる場合がある。その場合は重複させず
+    # 既存側を取り除く (読み込み時の重複除去に頼らない)。
+    merged_key = search_history_entry_key(merged)
+    entries = [e for e in entries
+               if search_history_entry_key(e) != merged_key]
+    entries.insert(0, merged)
     entries = entries[:limit]
     saved = save_json(path, entries)
     return (entries, saved) if return_status else entries
@@ -834,23 +874,31 @@ def _read_grep_lines(root, rel):
 
 
 def _grep_line_matches(rel, lineno, line, pattern, results, limit):
-    """1行分のマッチを results に足す。上限超過なら True を返す。"""
+    """1行分のマッチを results に足す。
+
+    戻り値は (上限超過か, 長すぎて飛ばしたか)。長すぎる行を
+    飛ばした場合は「マッチなし」と誤表示しないよう呼び出し側で
+    その旨を伝えること。
+    """
     if len(line) > SEARCH_MAX_LINE_LENGTH:
-        return False
+        return False, True
     for match in pattern.finditer(line):
         if len(results) >= limit:
-            return True
+            return True, False
         results.append((rel, lineno, match.start(), line))
-    return False
+    return False, False
 
 
 def _grep_python(root, pattern, limit):
-    """Python走査で grep する。(results, truncated, timed_out) を返す。
+    """Python走査で grep する。
+
+    (results, truncated, timed_out, skipped_long_lines) を返す。
 
     results はマッチ1件ごとに (相対パス, 行番号1始まり,
     列0始まり・文字単位, 行テキスト)。
     """
     results = []
+    skipped = 0
     try:
         with search_time_limit(GREP_TIMEOUT_SEC):
             # rg 経路 (--sort path) と順序・上限で切れる部分集合を
@@ -870,23 +918,97 @@ def _grep_python(root, pattern, limit):
                 if lines is None:
                     continue
                 for lineno, line in enumerate(lines, 1):
-                    if _grep_line_matches(rel, lineno, line, pattern,
-                                          results, limit):
-                        return results, True, False
+                    over, long_skipped = _grep_line_matches(
+                        rel, lineno, line, pattern, results, limit)
+                    skipped += 1 if long_skipped else 0
+                    if over:
+                        return results, True, False, skipped
     except SearchTimeout:
-        return results, True, True
-    return results, False, False
+        return results, True, True, skipped
+    return results, bool(skipped), False, skipped
+
+
+def _rg_json_path(value):
+    """rg --json の path 値 (text / bytes) をパス文字列にする。
+
+    改行を含むファイル名や非UTF-8ファイル名でも壊れないよう、
+    bytes の場合は base64 を戻して os.fsdecode する (Python走査の
+    os.walk が返すサロゲート付き文字列と一致する)。
+    """
+    if not isinstance(value, dict):
+        return None
+    if isinstance(value.get("text"), str):
+        return value["text"]
+    if isinstance(value.get("bytes"), str):
+        try:
+            return os.fsdecode(base64.b64decode(value["bytes"]))
+        except (ValueError, OSError):
+            return None
+    return None
+
+
+def _parse_rg_json_record(record):
+    """rg --json の1レコードから (path, lineno) を取り出す。"""
+    try:
+        data = json.loads(record)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or data.get("type") != "match":
+        return None
+    body = data.get("data") or {}
+    path = _rg_json_path(body.get("path"))
+    lineno = body.get("line_number")
+    if path is None or not isinstance(lineno, int):
+        return None
+    if path.startswith("./"):
+        path = path[2:]
+    return path, lineno
 
 
 def parse_rg_output(output):
-    """`rg --null --line-number --column` の出力を結果リストにする。
+    """rg の出力を結果リストにする。
 
-    rg の列はバイト単位なので、行テキストを使って文字単位に直す。
-    隠しファイル・.env系は除外する。
+    --json 形式と、従来の `--null --line-number --column` 形式の
+    両方を受ける。列は文字単位に直す。隠しファイル・.env系は
+    除外する。
     """
     results = []
     for record in output.split("\n"):
-        if not record or "\x00" not in record:
+        if not record:
+            continue
+        if record.lstrip().startswith("{"):
+            try:
+                data = json.loads(record)
+            except ValueError:
+                continue
+            if not isinstance(data, dict) \
+                    or data.get("type") != "match":
+                continue
+            body = data.get("data") or {}
+            path = _rg_json_path(body.get("path"))
+            lineno = body.get("line_number")
+            if path is None or not isinstance(lineno, int):
+                continue
+            if path.startswith("./"):
+                path = path[2:]
+            if _grep_rel_path_skipped(path):
+                continue
+            lines_value = body.get("lines") or {}
+            text = lines_value.get("text")
+            if not isinstance(text, str):
+                raw = _rg_json_path(lines_value)
+                text = raw if raw is not None else ""
+            text = text.rstrip("\r\n")
+            submatches = body.get("submatches") or [{}]
+            for sub in submatches:
+                byte_col = sub.get("start", 0) \
+                    if isinstance(sub, dict) else 0
+                char_col = len(
+                    text.encode("utf-8", errors="replace")
+                    [:byte_col].decode("utf-8", errors="ignore"))
+                results.append((path, lineno, char_col, text))
+            continue
+        if "\x00" not in record:
             continue
         path, _, rest = record.partition("\x00")
         parts = rest.split(":", 2)
@@ -908,52 +1030,95 @@ def parse_rg_output(output):
     return results
 
 
-def _rg_compatible(query, regex):
-    """rg (Rust regex) で候補列挙しても Python と結果がずれにくいか。
+def _rg_compatible(query, regex, case_sensitive=True):
+    """rg (Rust regex) で候補列挙しても Python と結果がずれないか。
 
-    先読み・後読み・後方参照・所有量化子など Python 固有の構文は
-    rg が解釈できない/意味が違うので Python 走査に回す。
+    候補を取りこぼす可能性があるものは Python 走査に回す:
+    先読み・後読み・後方参照・所有量化子など Python 固有の構文、
+    \\w / \\s / \\b の Unicode 定義差 (Python の \\w は ² のような
+    No カテゴリも含み、\\s は \\x1c-\\x1f も含むが Rust は含まない)、
+    大文字小文字を区別しない正規表現 (ı と I の case folding 差)、
+    (?s) / (?x) / (?i) 等のフラグ差、\\u 等のエスケープ差。
+    リテラル検索は _rg_literal_query で case folding 差を吸収する
+    ので常に rg を使える。
     """
     if not regex:
         return True
+    if not case_sensitive:
+        return False
+    if "\n" in query or "\r" in query:
+        return False
     for token in ("(?=", "(?!", "(?<=", "(?<!", "(?P=", "(?#", "(?>",
                   "(?(", r"\Z", r"\A", r"\g<", r"\k<", r"\b{",
-                  "[[:"):
+                  "[[:", r"\w", r"\W", r"\s", r"\S", r"\b", r"\B",
+                  r"\u", r"\U", r"\N", r"\x"):
         if token in query:
             return False
     if re.search(r"\\[1-9]", query):
         return False
     if re.search(r"(?<!\\)(?:\+\+|\*\+|\?\+)", query):
         return False
-    # Python の \\d \\w \\s は Unicode、rg も既定で Unicode だが、
-    # (?a) ASCII フラグや \\x.. の解釈差で候補を取りこぼし得る
-    if re.search(r"\(\?[aiLmsux]*a", query):
+    # (?a) ASCII、(?i) case folding、(?s) 複数行マッチ、
+    # (?x) 空白無視、(?U) 貪欲反転は解釈差が出得る
+    if re.search(r"\(\?[aiLmsuxU]*[aisxU]", query):
+        return False
+    # 文字クラスの集合演算 && は Rust だけの構文
+    if "&&" in query:
         return False
     return True
+
+
+def _rg_literal_query(query, case_sensitive):
+    """リテラル検索用の rg パターンを返す。(pattern, fixed_strings)
+
+    大文字小文字を区別しない場合、Python の re.IGNORECASE は
+    ı/İ を i に、ſ を s に、K を k にマッチさせるが、rg の
+    --ignore-case は ı を I にマッチさせない。候補を取りこぼさ
+    ないよう、その文字だけ文字クラスに広げて rg に渡す
+    (最終判定は Python パターンで行う)。
+    """
+    if case_sensitive:
+        return query, True
+    special = {
+        "i": "[iIıİ]", "I": "[iIıİ]", "ı": "[iIıİ]", "İ": "[iIıİ]",
+        "s": "[sSſ]", "S": "[sSſ]", "ſ": "[sSſ]",
+        "k": "[kKK]", "K": "[kKK]", "K": "[kKK]",
+    }
+    if not any(char in special for char in query):
+        return query, True
+    return "".join(special.get(char, re.escape(char))
+                   for char in query), False
+
 
 
 def _grep_rg(root, options, pattern, limit):
     """ripgrep で候補行を列挙し、Python パターンで検証する。
 
-    (results, truncated, timed_out) を返す。rg が使えない/失敗した
-    場合は None (Python 走査へのフォールバック用)。
+    (results, truncated, timed_out, skipped_long_lines) を返す。
+    rg が使えない/失敗した場合は None (Python 走査への
+    フォールバック用)。出力は --json で受ける (改行・非UTF-8の
+    ファイル名でもレコードが壊れないため)。
     """
     # --text: rg 独自のバイナリ判定 (NUL の位置によらずファイル全体を
     # 除外する) を無効化し、候補を広く列挙させる。対象かどうかの判定は
     # _read_grep_file (先頭8192バイトの NUL) に統一するので、
     # Python 経路と結果がずれない。
-    cmd = ["rg", "--no-heading", "--line-number", "--column", "--null",
-           "--color=never", "--no-ignore", "--sort", "path", "--text",
+    cmd = ["rg", "--json", "--color=never", "--no-ignore",
+           "--sort", "path", "--text",
            "--max-filesize", str(GREP_MAX_FILE_SIZE),
            "--glob", "!.env", "--glob", "!.env.*"]
     for skip in sorted(_GREP_SKIP_DIRS):
         cmd += ["--glob", f"!{skip}/**"]
+    rg_query = options["query"]
     if not options["regex"]:
-        cmd.append("--fixed-strings")
+        rg_query, fixed = _rg_literal_query(
+            rg_query, options["case_sensitive"])
+        if fixed:
+            cmd.append("--fixed-strings")
     if not options["case_sensitive"]:
         cmd.append("--ignore-case")
     # 単語単位は rg の -w を使わず Python 側で判定する (日本語・記号対応)
-    cmd += ["--", options["query"], "."]
+    cmd += ["--", rg_query, "."]
     try:
         proc = subprocess.Popen(cmd, cwd=root, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL)
@@ -962,6 +1127,7 @@ def _grep_rg(root, options, pattern, limit):
     results = []
     truncated = False
     timed_out = False
+    skipped = 0
     saw_candidate = False
     fallback = False
     # 候補ファイルの行キャッシュは上限付き (--sort path なので同じ
@@ -1004,18 +1170,10 @@ def _grep_rg(root, options, pattern, limit):
                 while b"\n" in buffer:
                     raw_line, buffer = buffer.split(b"\n", 1)
                     record = raw_line.decode("utf-8", errors="replace")
-                    if "\x00" not in record:
+                    parsed = _parse_rg_json_record(record)
+                    if parsed is None:
                         continue
-                    path, _, rest = record.partition("\x00")
-                    fields = rest.split(":", 2)
-                    if len(fields) != 3:
-                        continue
-                    try:
-                        lineno = int(fields[0])
-                    except ValueError:
-                        continue
-                    if path.startswith("./"):
-                        path = path[2:]
+                    path, lineno = parsed
                     saw_candidate = True
                     if (path, lineno) == last_record:
                         continue
@@ -1037,9 +1195,11 @@ def _grep_rg(root, options, pattern, limit):
                             continue
                         last_cr_scanned = path
                         for no, line in enumerate(file_lines, 1):
-                            if _grep_line_matches(path, no, line,
-                                                  pattern, results,
-                                                  limit):
+                            over, long_skipped = _grep_line_matches(
+                                path, no, line, pattern, results,
+                                limit)
+                            skipped += 1 if long_skipped else 0
+                            if over:
                                 truncated = True
                                 break
                         if truncated:
@@ -1048,9 +1208,11 @@ def _grep_rg(root, options, pattern, limit):
                         continue
                     if not (1 <= lineno <= len(file_lines)):
                         continue
-                    if _grep_line_matches(path, lineno,
-                                          file_lines[lineno - 1],
-                                          pattern, results, limit):
+                    over, long_skipped = _grep_line_matches(
+                        path, lineno, file_lines[lineno - 1],
+                        pattern, results, limit)
+                    skipped += 1 if long_skipped else 0
+                    if over:
                         truncated = True
                         buffer = b""
                         break
@@ -1075,7 +1237,7 @@ def _grep_rg(root, options, pattern, limit):
     if proc.returncode not in (0, 1, -9) and not saw_candidate and not results:
         return None
     results.sort(key=lambda r: (r[0], r[1], r[2]))
-    return results, truncated, timed_out
+    return results, truncated or bool(skipped), timed_out, skipped
 
 
 def grep_search(root, query, regex=False, case_sensitive=False,
@@ -1095,13 +1257,20 @@ def grep_search(root, query, regex=False, case_sensitive=False,
     options = {"query": query, "regex": regex,
                "case_sensitive": case_sensitive, "whole_word": whole_word}
     got = None
-    if use_rg and shutil.which("rg") and _rg_compatible(query, regex):
+    if use_rg and shutil.which("rg") and _rg_compatible(
+            query, regex, case_sensitive=case_sensitive):
         got = _grep_rg(root, options, pattern, limit)
     if got is None:
         got = _grep_python(root, pattern, limit)
-    results, truncated, timed_out = got
+    results, truncated, timed_out, skipped = got
     if timed_out:
         return results, truncated, "Search timed out; showing partial results."
+    if skipped:
+        # 長すぎる行を飛ばした場合は「マッチなし」と誤表示しない
+        return results, truncated, (
+            f"{skipped} long line(s) skipped "
+            f"(over {SEARCH_MAX_LINE_LENGTH} chars); "
+            "results may be incomplete.")
     return results, truncated, None
 
 
@@ -1164,9 +1333,17 @@ def parse_git_blame_porcelain(output):
                          e.get("author_tz", "") or "")
             if m:
                 sign = 1 if m.group(1) == "+" else -1
-                offset = datetime.timedelta(
-                    hours=int(m.group(2)), minutes=int(m.group(3)))
-                tz = datetime.timezone(sign * offset)
+                hours = int(m.group(2))
+                minutes = int(m.group(3))
+                # 不正な author-tz (+9900 等) で例外を漏らさない。
+                # その場合は UTC で表示する。
+                if hours < 24 and minutes < 60:
+                    offset = datetime.timedelta(
+                        hours=hours, minutes=minutes)
+                    try:
+                        tz = datetime.timezone(sign * offset)
+                    except ValueError:
+                        tz = datetime.timezone.utc
             try:
                 date = datetime.datetime.fromtimestamp(
                     ts, tz).strftime("%Y-%m-%d")

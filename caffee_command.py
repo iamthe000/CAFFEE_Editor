@@ -187,6 +187,15 @@ def path_completion_candidates(partial, base_dir=None):
     接頭辞 ("/" や "~/") を保った形で返す。
     """
     base_dir = base_dir or os.getcwd()
+    # 巡回で選んだディレクトリの後ろに / を打った場合 (src//) でも
+    # 候補が src//inner のようにならないよう重複スラッシュを潰す
+    if partial.startswith("//"):
+        partial = "//" + partial[2:].replace("//", "/")
+        while "///" in partial:
+            partial = partial.replace("///", "//")
+    else:
+        while "//" in partial:
+            partial = partial.replace("//", "/")
     if partial == "~":
         return ["~/"] if os.path.isdir(os.path.expanduser("~")) else []
     if partial.startswith("~") and "/" not in partial:

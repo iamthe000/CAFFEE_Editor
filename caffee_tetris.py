@@ -107,11 +107,17 @@ class TetrisGame:
             return False
         # y軸下向き画面での時計回り: (x, y) -> (-y, x)
         rotated = [(-dy, dx) for dx, dy in self.cells]
-        # 簡易ウォールキック: その場 → 左右1 → 左右2 の順に試す
-        for kick in (0, -1, 1, -2, 2):
-            if not self._collides(rotated, self.x + kick, self.y):
+        # 簡易ウォールキック: その場 → 左右1 → 左右2 の順に試す。
+        # 出現直後 (y=0) の回転で上端が盤面の外 (y=-1) に出て
+        # 見えなくなる場合は、下へ1段ずらして盤面内に収める。
+        for kick_x, kick_y in ((0, 0), (-1, 0), (1, 0), (-2, 0),
+                               (2, 0), (0, 1), (-1, 1), (1, 1)):
+            new_x, new_y = self.x + kick_x, self.y + kick_y
+            if any(new_y + dy < 0 for _dx, dy in rotated):
+                continue
+            if not self._collides(rotated, new_x, new_y):
                 self.cells = rotated
-                self.x += kick
+                self.x, self.y = new_x, new_y
                 return True
         return False
 
@@ -147,10 +153,13 @@ class TetrisGame:
 
     def _lock(self):
         piece_id = TETRIS_PIECE_IDS[self.piece]
-        for bx, by in self.current_cells():
-            if by < 0:
-                self.game_over = True
-                return
+        cells = self.current_cells()
+        if any(by < 0 for _bx, by in cells):
+            # 高く積み上がって盤面外で固定される場合はゲームオーバー。
+            # 部分ピースだけ盤面に残さないよう、1マスも書かない。
+            self.game_over = True
+            return
+        for bx, by in cells:
             self.board[by][bx] = piece_id
         self._clear_lines()
         if not self.game_over:
