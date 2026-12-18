@@ -174,16 +174,19 @@ def _openall_file_ok(path, max_size=OPENALL_MAX_FILE_SIZE):
 def collect_openall_candidates(root=".", recursive=False,
                                max_size=OPENALL_MAX_FILE_SIZE,
                                max_files=OPENALL_MAX_FILES,
-                               max_total_size=OPENALL_MAX_TOTAL_SIZE):
-    """開く候補を (パス, サイズ) の一覧で返す。内容は読まない。
+                               max_total_size=OPENALL_MAX_TOTAL_SIZE,
+                               exclude_paths=None):
+    """実際に開ける候補を (パス, サイズ) の一覧で返す。
 
     戻り値: (candidates, skipped, limit_error)。
-    隠し/.env系/symlink/1ファイル上限超は skipped に数える。
-    件数・合計サイズの絶対上限を超えたら、その時点で収集を
-    打ち切って limit_error に理由を入れる (candidates は上限以内)。
-    バイナリ判定は内容を読む必要があるので、確認後に呼び出し側で
-    _openall_file_ok / openall_file_ok を使うこと。
+    隠し/.env系/symlink/1ファイル上限超/バイナリ/非UTF-8、
+    exclude_paths (canonical_path の集合。既に開いているファイル等)
+    は skipped に数え、件数・合計サイズの上限判定には含めない。
+    上限を超えたら、その時点で収集を打ち切って limit_error に
+    理由を入れる (candidates は上限以内)。上限判定と確認件数を
+    実数に合わせるため、バイナリ判定で内容を読む。
     """
+    exclude_paths = set(exclude_paths or ())
     candidates = []
     skipped = 0
     total_size = 0
@@ -206,6 +209,13 @@ def collect_openall_candidates(root=".", recursive=False,
             skipped += 1
             return None
         if size > max_size:
+            skipped += 1
+            return None
+        if canonical_path(path) in exclude_paths:
+            skipped += 1
+            return None
+        if not _openall_file_ok(path, max_size):
+            # バイナリ・非UTF-8 は開けないので上限に数えない
             skipped += 1
             return None
         if len(candidates) >= max_files:
@@ -358,7 +368,19 @@ def backup_stem(filename):
     real_path = os.path.realpath(os.path.expanduser(filename))
     digest = hashlib.sha1(real_path.encode("utf-8")).hexdigest()[:8]
     safe = real_path.replace(os.path.sep, "_").replace(":", "_")
-    return f"{safe}.{digest}"
+    stem = f"{safe}.{digest}"
+    # 深いパスではファイル名上限 (多くは255バイト) を超えて
+    # バックアップ自体が作れない。タイムスタンプ+".bak" 分を
+    # 残して末尾 (ファイル名側) を優先しつつ切り詰める。
+    # ハッシュは残るので別ファイルとの衝突・世代管理は保たれる。
+    max_stem_bytes = 200
+    if len(stem.encode("utf-8")) > max_stem_bytes:
+        budget = max_stem_bytes - len(digest) - 1
+        tail = safe.encode("utf-8")[-budget:]
+        # UTF-8 の途中から始まる分は落とす
+        safe = tail.decode("utf-8", errors="ignore")
+        stem = f"{safe}.{digest}"
+    return stem
 
 
 def unique_backup_name(filename, timestamp, existing=()):

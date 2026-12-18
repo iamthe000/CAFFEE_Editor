@@ -14,13 +14,22 @@ readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "GPL-3.0-or-later" } # ライセンスを明記
 authors = [
-    { name = "iamthe000", email = "your_email@example.com" },
+    { name = "iamthe000" },
+]
+# ネイティブ Windows の Python には curses が標準で入っていない。
+# pip 経由のインストールでは windows-curses を一緒に入れる
+# (Linux/macOS では標準ライブラリの curses を使うので不要)。
+dependencies = [
+    "windows-curses; sys_platform == 'win32'",
 ]
 keywords = ["cui", "editor", "cli", "terminal"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
     "Operating System :: OS Independent",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
     "Environment :: Console",
     "Topic :: Text Editors",
     "Development Status :: 5 - Production/Stable",

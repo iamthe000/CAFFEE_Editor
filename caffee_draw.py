@@ -13,6 +13,7 @@ from caffee_files import shorten_home_path
 from caffee_text import (
     char_display_width,
     cluster_display_width,
+    control_char_notation,
     display_width_between,
     fit_status_message,
     get_char_width,
@@ -137,18 +138,24 @@ def start_screen_layout(height, width, recent_count=0, interactive=True,
 
 
 def format_recent_label(index, path, width):
-    """最近ファイルの表示ラベル。長いパスは basename を残して省略する。"""
+    """最近ファイルの表示ラベル。長いパスは basename を残して省略する。
+
+    日本語パスは文字数ではなく表示幅で数える (len だと幅の
+    2倍まで溢れて画面を壊す)。
+    """
+    if width <= 0:
+        return ""
     label = f"[{index + 1}] {path}"
-    if len(label) <= width:
+    if get_string_display_width(label) <= width:
         return label
     base = os.path.basename(str(path).rstrip("/")) or str(path)
     short = f"[{index + 1}] .../{base}"
-    if len(short) <= width:
+    if get_string_display_width(short) <= width:
         return short
-    return short[:max(0, width)]
+    return truncate_to_width(short, width)
 
 
-def minimap_rows(lines, height, width):
+def minimap_rows(lines, height, width, tab_width=4):
     """バッファ全体を height 行 x width 列の縮小表示文字列にする。
 
     各行は、対応する範囲の行のうち最も長いものの長さを
@@ -170,8 +177,10 @@ def minimap_rows(lines, height, width):
         if not segment or all(not line.strip() for line in segment):
             rows.append("")
             continue
-        # 全角は2セル分として数える (len だと全角行が半分の長さになる)
-        max_len = max(get_string_display_width(line) for line in segment)
+        # 全角は2セル分、タブはタブストップ分として数える
+        # (len/幅0だと全角行・タブ字下げ行が短く見える)
+        max_len = max(display_width_between(line, 0, len(line), tab_width)
+                      for line in segment)
         # 80セルで全幅になるようにスケール
         filled = max(1, min(width, round(max_len / 80 * width)))
         rows.append("▮" * filled)
@@ -234,6 +243,11 @@ def layout_tab_bar(labels, width, active_idx, offset=0):
             offset = pos
             break
         pos += w
+    # 寄せ戻しでアクティブタブが右端の外へ押し出されることがある
+    # (幅の広いタブの後に細いアクティブタブが続く場合)。その場合は
+    # アクティブタブ先頭を左端にして必ず見えるようにする。
+    if active_start >= offset + width or active_end <= offset:
+        offset = active_start
     items = []
     pos = 0
     for i, (label, w) in enumerate(zip(labels, widths)):
@@ -285,6 +299,17 @@ _GENERIC_SYMBOL_PATTERNS = (
 )
 
 
+_GENERIC_SYMBOL_RES = tuple(re.compile(p) for p in _GENERIC_SYMBOL_PATTERNS)
+_SYMBOL_PATTERN_CACHE = {}
+# ブレッドクラムは毎フレーム呼ばれる。巨大ファイルでカーソルより
+# 上を全行走査すると描画が重くなるため、遡る範囲に上限を置く
+# (これより長い関数/見出し区間ではシンボル表示を諦める)。
+_SYMBOL_SCAN_LIMIT = 5000
+_SYMBOL_HINTS = ("def", "class", "fn", "func", "function",
+                 "const", "let", "var", "export", "abstract",
+                 "pub", "async", "()")
+
+
 def find_current_symbol(lines, cursor_y, pattern_str=None):
     """カーソルが属する関数/クラス/見出し名を返す。
 
@@ -297,15 +322,30 @@ def find_current_symbol(lines, cursor_y, pattern_str=None):
     cursor_y = max(0, min(cursor_y, len(lines) - 1))
     patterns = []
     if pattern_str:
-        try:
-            patterns.append(re.compile(pattern_str))
-        except re.error:
-            pass
-    patterns.extend(re.compile(p) for p in _GENERIC_SYMBOL_PATTERNS)
+        compiled = _SYMBOL_PATTERN_CACHE.get(pattern_str, False)
+        if compiled is False:
+            try:
+                compiled = re.compile(pattern_str)
+            except re.error:
+                compiled = None
+            if len(_SYMBOL_PATTERN_CACHE) > 32:
+                _SYMBOL_PATTERN_CACHE.clear()
+            _SYMBOL_PATTERN_CACHE[pattern_str] = compiled
+        if compiled is not None:
+            patterns.append(compiled)
+    has_custom = bool(patterns)
+    patterns.extend(_GENERIC_SYMBOL_RES)
     cursor_line = lines[cursor_y]
     cursor_indent = len(cursor_line) - len(cursor_line.lstrip())
-    for i in range(cursor_y, -1, -1):
+    scan_floor = max(-1, cursor_y - _SYMBOL_SCAN_LIMIT)
+    for i in range(cursor_y, scan_floor, -1):
         line = lines[i]
+        if not has_custom:
+            # 汎用パターンに当たる可能性のない行は正規表現を回さない
+            stripped = line.lstrip()
+            if not stripped.startswith("#") and not any(
+                    hint in line for hint in _SYMBOL_HINTS):
+                continue
         for pattern in patterns:
             match = pattern.search(line)
             if not match:
@@ -491,9 +531,14 @@ class EditorDrawMixin:
                 run_attr = None
 
                 def flush_run():
+                    nonlocal run_x, run_attr
                     if run_text:
                         self.safe_addstr(draw_y, run_x, "".join(run_text), run_attr)
                         run_text.clear()
+                    # タブ/全角空白を挟んだ後の本文が、古い run_x の
+                    # まま行頭へ上書き描画されないよう必ずリセットする
+                    run_x = current_screen_x
+                    run_attr = None
 
                 real_index = col_offset
                 for cluster in grapheme_clusters(display_line):
@@ -519,7 +564,11 @@ class EditorDrawMixin:
                             flush_run()
                             run_x = current_screen_x
                             run_attr = attr
-                        run_text.append(cluster)
+                        # 制御文字は ^A 形式で描く (生のまま addstr
+                        # すると端末側の描画幅と計算が食い違う)
+                        notation = control_char_notation(cluster)
+                        run_text.append(notation if notation is not None
+                                        else cluster)
                     current_screen_x += char_width
                     line_col += char_width
                     real_index += len(cluster)
@@ -876,15 +925,18 @@ class EditorDrawMixin:
         map_x = max(0, self.width - width)
         # 同じ長さの編集 (1文字置換等) でも古くならないよう
         # 行リストの version をキーにする
+        _tw = self.config.get("tab_width", 4)
+        _tw = _tw if isinstance(_tw, int) and _tw >= 1 else 4
         _mm_key = (getattr(self.buffer.lines, "version", 0),
-                   len(self.buffer.lines), edit_h, width)
+                   len(self.buffer.lines), edit_h, width, _tw)
         # id() は解放後に再利用され得るため、行リスト自体への
         # 参照を保持して同一性で判定する (前のバッファが残らない)
         if getattr(self, "_minimap_cache_lines", None) is self.buffer.lines \
                 and getattr(self, "_minimap_cache_key", None) == _mm_key:
             rows = list(self._minimap_cache_rows)
         else:
-            rows = minimap_rows(self.buffer.lines, edit_h, width - 1)
+            rows = minimap_rows(self.buffer.lines, edit_h, width - 1,
+                                tab_width=_tw)
             self._minimap_cache_lines = self.buffer.lines
             self._minimap_cache_key = _mm_key
             self._minimap_cache_rows = list(rows)

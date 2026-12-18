@@ -16,7 +16,7 @@ CAFFEEは以下の3つの柱を開発の基本方針としています。
 
 ## 2. システムアーキテクチャ
 
-CAFFEEは大きく分けて、エディタ本体の制御、バッファ管理、UIレンダリング、そして拡張機能マネージャーの4つの層で構成されています。ファイルは用途別に分かれています。`caffee.py`（本体とマネージャー類。括弧対応・行操作・Undo履歴などEditorの状態と密に絡むものもここ）、`caffee_draw.py`（描画。`EditorDrawMixin`と、文字数・ミニマップ・タブバー配置などの表示計算）、`caffee_text.py`（表示幅・改行分割などのテキスト処理）、`caffee_search.py`（検索・置換・`:grep`・検索履歴）、`caffee_snippets.py`（スニペット定義と展開）、`caffee_command.py`（コマンド入力まわり。引数パースとTab補完）、`caffee_files.py`（ファイル列挙・`:openall`対象収集・パス判定）、`caffee_state.py`（セッション・最近ファイル・設定検証などの永続化と、アップデート確認・バージョン比較）、`caffee_comments.py`（`:delcomm`のコメント削除）、`caffee_tetris.py`（隠しミニゲームの盤面ロジック）、`caffee_constants.py`（バージョンとキーバインド定義）。`caffee.py` だけをコピーしても動きません。手動で置く場合は `caffee_*.py` を全部同じディレクトリに置いてください。
+CAFFEEは大きく分けて、エディタ本体の制御、バッファ管理、UIレンダリング、そして拡張機能マネージャーの4つの層で構成されています。ファイルは用途別に分かれています。`caffee.py`（本体とマネージャー類。括弧対応・行操作・Undo履歴などEditorの状態と密に絡むものもここ）、`caffee_draw.py`（描画。`EditorDrawMixin`と、文字数・ミニマップ・タブバー配置などの表示計算）、`caffee_text.py`（表示幅・改行分割などのテキスト処理）、`caffee_search.py`（検索・置換・`:grep`・検索履歴）、`caffee_snippets.py`（スニペット定義と展開）、`caffee_command.py`（コマンド入力まわり。引数パースとTab補完）、`caffee_files.py`（ファイル列挙・`:openall`対象収集・パス判定）、`caffee_state.py`（セッション・最近ファイル・設定検証などの永続化と、アップデート確認・バージョン比較）、`caffee_comments.py`（`:delcomm`のコメント削除）、`caffee_tetris.py`（隠しミニゲームの盤面ロジック）、`caffee_constants.py`（バージョンとキーバインド定義）。旧 `caffee_features.py` は2.13.3で廃止しました。`caffee.py` だけをコピーしても動きません。手動で置く場合は `caffee_*.py` を全部同じディレクトリに置いてください。
 
 ### 2.1 核心クラス: `Editor`
 `Editor`クラスはアプリケーションの「脳」であり、以下の責務を担います。
@@ -54,7 +54,7 @@ CAFFEEは「スタックベースの全状態保存」モデルを採用して�
 - **macOS**: `pbcopy`, `pbpaste`
 - **Linux (Wayland)**: `wl-copy`, `wl-paste`
 - **Linux (X11)**: `xclip`, `xsel`
-- **Windows**: `PowerShell.exe` (Set-Clipboard, Get-Clipboard)
+- **Windows**: `PowerShell.exe` (Set-Clipboard, Get-Clipboard)。ネイティブWindowsのPythonには `curses` がないため、pip経由では `windows-curses` が依存として入ります。統合ターミナルはptyが要るのでネイティブWindowsでは使えません
 - **WSL**: ホスト側の`powershell.exe`または`clip.exe`へのフォールバック
 
 ### 3.4 入力処理とブラケットペースト

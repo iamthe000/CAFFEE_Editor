@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 
 from caffee_files import canonical_path, is_safe_child_name
 
@@ -20,16 +21,35 @@ def load_json(path, default):
         return default
 
 
-def save_json(path, data):
+def save_json(path, data, indent=None):
+    """JSON を一時ファイル経由で原子的に書く。成功したら True。
+
+    一時ファイル名は呼び出しごとに一意にする。PID 固定の名前にすると、
+    同じプロセスの複数スレッド (アップデート確認と設定保存など) が
+    同じ一時ファイルを奪い合って、片方の os.replace が失敗したり
+    書きかけの内容が置き換わったりする。
+    """
+    directory = os.path.dirname(os.path.abspath(path))
+    tmp = None
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(
+            dir=directory,
+            prefix="." + os.path.basename(path) + ".",
+            suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=indent)
         os.replace(tmp, path)
+        tmp = None
         return True
-    except OSError:
+    except (OSError, TypeError, ValueError):
         return False
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def session_restore_mode(value):
@@ -374,10 +394,10 @@ def sanitize_config(user_config, defaults):
 PYPI_JSON_URL = "https://pypi.org/pypi/caffee/json"
 
 
-UPDATE_CHECK_INTERVAL = 24 * 60 * 60  # 成功時の確認は1日1回まで
-
-
-UPDATE_RETRY_INTERVAL = 60 * 60  # 失敗時は1時間後に再確認する
+# 確認は起動時にだけ走る。成功したら次に起動しても24時間は確認せず、
+# 失敗したら1時間空けて起動し直したときに再確認する (常駐タイマーはない)。
+UPDATE_CHECK_INTERVAL = 24 * 60 * 60
+UPDATE_RETRY_INTERVAL = 60 * 60
 
 
 _PRE_LABELS = {
@@ -543,9 +563,13 @@ def save_update_state(path, last_checked, latest_version, last_failed=None):
 
 
 def update_check_failed_message():
-    """アップデート確認に失敗したときの通知文。"""
+    """アップデート確認に失敗したときの通知文。
+
+    確認は起動時にだけ走る (常駐タイマーはない) ので、再確認は
+    「約1時間後に起動し直したとき」になる。その前提を文面に出す。
+    """
     return ("Update check failed (offline?). "
-            "Will retry in about an hour.")
+            "Will retry on a later startup, after about an hour.")
 
 
 def fetch_latest_stable_version(url=PYPI_JSON_URL, timeout=3, opener=None):
@@ -572,8 +596,53 @@ def fetch_latest_stable_version(url=PYPI_JSON_URL, timeout=3, opener=None):
         return None
 
 
-def update_notice_message(version):
-    """アップデート通知のステータス文 (UIに合わせて英語)。"""
+def detect_install_method(executable=None, environ=None):
+    """pipx / uv tool 経由のインストールなら "pipx" / "uv"、他は None。
+
+    どちらも専用 venv の中から実行される。そこへ pip install すると
+    pipx/uv の管理情報と食い違う (uv の venv には pip 自体がない) ので、
+    :upgrade は実行せず、それぞれの更新コマンドを案内するために使う。
+    判定は実行ファイルのパス (…/pipx/venvs/caffee/…、
+    …/uv/tools/caffee/…) と PIPX_HOME / UV_TOOL_DIR で行う。
+    """
+    exe = executable or sys.executable or ""
+    env = os.environ if environ is None else environ
+    normalized = exe.replace("\\", "/")
+    parts = [p for p in normalized.split("/") if p]
+    for var, method in (("PIPX_HOME", "pipx"), ("UV_TOOL_DIR", "uv")):
+        home = (env.get(var) or "").replace("\\", "/").rstrip("/")
+        if home and (normalized == home
+                     or normalized.startswith(home + "/")):
+            return method
+    if "pipx" in parts:
+        return "pipx"
+    for i in range(len(parts) - 1):
+        if parts[i] == "uv" and parts[i + 1] == "tools":
+            return "uv"
+    return None
+
+
+def upgrade_guidance_message(install_method):
+    """pipx / uv インストール向けの更新案内。対象外なら None。"""
+    if install_method == "pipx":
+        return "Installed via pipx: run 'pipx upgrade caffee' to update."
+    if install_method == "uv":
+        return "Installed via uv: run 'uv tool upgrade caffee' to update."
+    return None
+
+
+def update_notice_message(version, frozen=False, install_method=None):
+    """アップデート通知のステータス文 (UIに合わせて英語)。
+
+    frozen (単体バイナリ) や pipx / uv 経由では :upgrade が使えないので、
+    実行できない案内を出さず、実際に使える更新方法を出す。
+    """
+    if frozen:
+        return (f"caffee {version} is available. "
+                "Download the new standalone binary to update.")
+    guidance = upgrade_guidance_message(install_method)
+    if guidance:
+        return f"caffee {version} is available. {guidance}"
     return (f"caffee {version} is available. "
             "Run :upgrade (Ctrl+P) to update.")
 
@@ -609,8 +678,14 @@ def parse_pip_upgrade_result(returncode, stdout, stderr):
         # PEP 668: システム Python への pip install が禁止されている
         # ステータス行で切れて対処コマンドが見えなくならない長さに
         return False, (
-            "PEP 668: use 'pipx upgrade caffee' "
-            "or install into a venv.")
+            "PEP 668: 'pipx upgrade caffee' / "
+            "'uv tool upgrade' / venv.")
+    if "No module named pip" in combined:
+        # pipx / uv の venv 等、pip のない環境で :upgrade した場合。
+        # 生のエラーだけでは対処が分からないので更新方法を案内する。
+        return False, (
+            "No pip: 'pipx upgrade caffee' / "
+            "'uv tool upgrade caffee'.")
     lines = [line.strip() for line in (stderr or "").splitlines()
              if line.strip()]
     errors = [l for l in lines if "ERROR" in l or "error:" in l]
