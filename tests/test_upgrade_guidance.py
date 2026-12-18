@@ -199,9 +199,9 @@ class TestPackaging(unittest.TestCase):
         self.assertNotIn("your_email@example.com",
                          self.read("pyproject.toml"))
 
-    def test_shim_included_in_wheel(self):
-        self.assertIn("/caffee_features.py",
-                      self.read("pyproject.toml"))
+    def test_features_shim_not_in_wheel(self):
+        self.assertNotIn("/caffee_features.py",
+                         self.read("pyproject.toml"))
 
 
 if __name__ == "__main__":

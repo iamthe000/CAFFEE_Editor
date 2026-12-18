@@ -365,29 +365,18 @@ class TestPluginManager(unittest.TestCase):
             [("foo.py", True)])
 
 
-class TestLegacyFeaturesShim(unittest.TestCase):
-    def test_old_imports_still_work(self):
-        import caffee_features
-        from caffee_features import DEFAULT_SNIPPETS, parse_version
-        from caffee_snippets import DEFAULT_SNIPPETS as new_snippets
-        from caffee_state import parse_version as new_parse
-        self.assertIs(DEFAULT_SNIPPETS, new_snippets)
-        self.assertIs(parse_version, new_parse)
-        self.assertEqual(
-            caffee_features.find_matching_bracket(["(a)"], 0, 0),
-            (0, 2))
+class TestLegacyFeaturesRemoved(unittest.TestCase):
+    def test_old_import_no_longer_works(self):
+        # caffee_features は2.13.3で廃止 (破壊的変更)。移行先を使うこと。
+        import importlib
+        with self.assertRaises(ModuleNotFoundError):
+            importlib.import_module("caffee_features")
 
-    def test_shim_has_no_implementation(self):
-        # 互換シムに実装を置かない (再エクスポートだけ)
-        import ast
-        path = os.path.join(os.path.dirname(__file__), "..",
-                            "caffee_features.py")
-        with open(path, encoding="utf-8") as f:
-            tree = ast.parse(f.read())
-        funcs = [n.name for n in tree.body
-                 if isinstance(n, ast.FunctionDef)]
-        self.assertEqual(sorted(funcs), ["__dir__", "__getattr__"])
-
+    def test_migration_targets_exist(self):
+        from caffee_snippets import DEFAULT_SNIPPETS
+        from caffee_state import parse_version
+        self.assertTrue(DEFAULT_SNIPPETS)
+        self.assertLess(parse_version("2.13.2"), parse_version("2.13.3"))
 
 if __name__ == "__main__":
     unittest.main()
