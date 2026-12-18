@@ -258,6 +258,37 @@ More docs, also in Japanese: [TECHNICAL_ja.md](TECHNICAL_ja.md) for architecture
 - **Save/backup errors** — check permissions on `~/.caffee_setting/`.
 - **Integrated terminal doesn't work** — it needs `pty` support, standard on Linux and macOS.
 
+## Development
+
+The code is split by what it does, not by when it was added. There is no "new features" module — a feature stops being new, and a file named after that rots. Names should say what's inside, and that goes for test files too: name them after the thing they test, not after the date or the fix round that produced them. (Some older test files still carry work-date names; the policy is for new ones.)
+
+Where things go:
+
+- Code that's tightly tied to editor state — tabs, buffers, key handling, commands — lives in the main body, `caffee.py`.
+- Stateless logic that can be tested without a screen goes in a module named after its job. Keep the modules coarse: a handful of purpose-sized files, not one file per feature, and not a catch-all either.
+
+Current layout (11 modules):
+
+| File | What's in it |
+|------|--------------|
+| `caffee.py` | Main body: the Editor, buffers, key handling, commands, panes |
+| `caffee_search.py` | Search/replace matching, `:grep`, search history, blame parsing |
+| `caffee_comments.py` | Comment removal (`:delcomm`) |
+| `caffee_draw.py` | Drawing (a mixin) and display calculations |
+| `caffee_snippets.py` | Snippet definitions and expansion |
+| `caffee_text.py` | Display width, line splitting, word boundaries |
+| `caffee_files.py` | File listing, `:openall` targets, path checks |
+| `caffee_state.py` | Persistence (session, recent files, settings validation) and the update check |
+| `caffee_command.py` | Command argument parsing and Tab completion |
+| `caffee_tetris.py` | Board logic for the hidden mini-game |
+| `caffee_constants.py` | Version and shared constants (also where the packaging reads the version from) |
+
+Distribution is via pip; that's the main route. Copying by hand works too, but you need all the `caffee_*.py` files next to `caffee.py`, not just the one file.
+
+Tests live in `tests/` (528 at the time of writing). Bug fixes come with a regression test. Run them with `python -m unittest discover -s tests`.
+
+Branch flow: work PRs go to `develop`, and releases are a separate PR from `develop` to `main` (a tag on `main` triggers the PyPI publish). Large features grow on a long-lived beta branch first — small fixes keep landing on `develop` meanwhile and get taken into the beta periodically, and the beta merges back into `develop` once it stabilises.
+
 ## Contributing
 
 PRs are welcome. Please don't push to `main` directly — tags on `main` trigger the PyPI release. Branch off `develop` and open your PR against `develop`.
