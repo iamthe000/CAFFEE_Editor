@@ -108,10 +108,34 @@ def get_char_width(char):
     """文字の表示幅を返す（半角=1, 全角=2）"""
     # 'A' (Ambiguous) characters like box drawings are often 1 in modern terminals.
     # Treating them as 2 can cause broken frames with gaps.
+    if char == "\t":
+        # タブストップ依存。char_display_width / display_width_between
+        # が列位置から正確に計算する。列不明の文脈では最小幅として扱う
+        # (0 だとミニマップ等でタブ字下げ行が潰れて見える)。
+        return 1
+    if unicodedata.category(char) == "Cc":
+        # 制御文字は本文中では ^A 形式 (2セル) で描く。0 にすると
+        # 後続の本文・カーソル位置が上書きでずれる。C1 制御は
+        # 置換文字1セル分として数える。
+        return 2 if ord(char) < 0x20 or ord(char) == 0x7f else 1
     if unicodedata.combining(char) or unicodedata.category(char) in (
-            "Mn", "Me", "Cf", "Cc"):
+            "Mn", "Me", "Cf"):
         return 0
     return 2 if unicodedata.east_asian_width(char) in ('F', 'W') else 1
+
+
+def control_char_notation(char):
+    """制御文字の ^A 形式表記。制御文字でなければ None。"""
+    if len(char) != 1:
+        return None
+    code = ord(char)
+    if code < 0x20:
+        return "^" + chr(code + 0x40)
+    if code == 0x7f:
+        return "^?"
+    if 0x80 <= code < 0xa0:
+        return "�"
+    return None
 
 _SKIN_TONES = {chr(c) for c in range(0x1F3FB, 0x1F400)}
 _ZWJ = "\u200d"
@@ -154,6 +178,41 @@ def grapheme_clusters(s):
                 i += 1
         clusters.append(s[start:i])
     return clusters
+
+
+def snap_to_cluster_boundary(line, index, direction=0):
+    """index が絵文字クラスタ内部なら境界へ寄せた位置を返す。
+
+    direction < 0 ならクラスタ先頭、> 0 なら末尾、0 なら近い方
+    (同距離は先頭)。カーソルが ZWJ 絵文字・国旗・結合文字の
+    途中に止まって表示位置と食い違うのを防ぐ。
+    """
+    index = max(0, min(index, len(line)))
+    if index in (0, len(line)):
+        return index
+    pos = 0
+    for cluster in grapheme_clusters(line):
+        end = pos + len(cluster)
+        if pos < index < end:
+            if direction < 0:
+                return pos
+            if direction > 0:
+                return end
+            return pos if index - pos <= end - index else end
+        pos = end
+        if pos >= index:
+            break
+    return index
+
+
+def split_clipboard_lines(text):
+    """クリップボード文字列を行へ割る。
+
+    splitlines() は U+2028 / U+0085 / \\v / \\f でも割ってしまい、
+    本文中のそれらが貼り付けで改行に化ける。実際の改行
+    (CRLF / CR / LF) だけで割る。末尾改行は空の最終行として残す。
+    """
+    return re.split(r"\r\n|\r|\n", text)
 
 
 def cluster_display_width(cluster):

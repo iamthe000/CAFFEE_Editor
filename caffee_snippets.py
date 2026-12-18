@@ -379,11 +379,6 @@ def find_snippet_trigger(line, cursor_x, triggers):
     return None
 
 
-_SNIPPET_TOKEN_RE = re.compile(
-    r"\$\$|\\\$|\$\{(\d+)(?:\|((?:\\.|[^}])*)\|"
-    r"|:((?:\\.|\$\{[^}]*\}|[^}])*))?\}|\$(\d+)")
-
-
 def _unescape_snippet_default(text):
     """${1:\\{\\}} のようなデフォルト値中のエスケープを戻す。
 
@@ -525,6 +520,90 @@ def _math_gcd(a, b):
     return a
 
 
+def _snippet_matching_brace(body, start):
+    """body[start:start+2] == '${' に対応する '}' の位置を返す。
+
+    入れ子の ${...} とエスケープを数える。対応がなければ None。
+    """
+    depth = 1
+    i = start + 2
+    while i < len(body):
+        if body[i] == "\\":
+            i += 2
+            continue
+        if body.startswith("${", i):
+            depth += 1
+            i += 2
+            continue
+        if body[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _parse_snippet_body(body):
+    """スニペット本文をトークン列にする。
+
+    トークンは ("text", 文字列) / ("stop", 番号, デフォルト)。
+    入れ子のプレースホルダ ${1:${2:${3:x}}} は対応する } まで
+    読み、デフォルトへ平坦化する。変数 ($TM_FILENAME 等) と
+    変換 (${1/regex/format/}) は未対応で、そのままリテラルとして
+    残す (README 参照)。
+    """
+    tokens = []
+    text = []
+    i = 0
+
+    def flush():
+        if text:
+            tokens.append(("text", "".join(text)))
+            text.clear()
+
+    while i < len(body):
+        if body.startswith("$$", i) or body.startswith("\\$", i):
+            text.append("$")
+            i += 2
+            continue
+        if body.startswith("${", i):
+            close = _snippet_matching_brace(body, i)
+            if close is None:
+                text.append(body[i:])
+                break
+            inner = body[i + 2:close]
+            m = re.match(r"(\d+)(.*)\Z", inner, re.DOTALL)
+            if m and (not m.group(2) or m.group(2).startswith(":")
+                      or (m.group(2).startswith("|")
+                          and m.group(2).endswith("|")
+                          and len(m.group(2)) >= 2)):
+                flush()
+                number = int(m.group(1))
+                rest = m.group(2)
+                if rest.startswith("|"):
+                    default = _snippet_choice_default(rest[1:-1])
+                elif rest.startswith(":"):
+                    default = _unescape_snippet_default(rest[1:])
+                else:
+                    default = ""
+                tokens.append(("stop", number, default))
+            else:
+                # 変数・変換は未対応: そのまま残す
+                text.append(body[i:close + 1])
+            i = close + 1
+            continue
+        m = re.match(r"\$(\d+)", body[i:])
+        if m:
+            flush()
+            tokens.append(("stop", int(m.group(1)), ""))
+            i += m.end()
+            continue
+        text.append(body[i])
+        i += 1
+    flush()
+    return tokens
+
+
 def expand_snippet_detailed(body, indent="", tab_width=None,
                             use_soft_tabs=True):
     """スニペット本文を展開し、ミラー付きタブストップ群も返す。
@@ -533,6 +612,9 @@ def expand_snippet_detailed(body, indent="", tab_width=None,
     {"number": 番号, "positions": [(行オフセット, 列, 長さ), ...],
      "text": デフォルト文字列} で、同じ番号の出現 (ミラー) を全て含む。
     順序は $1, $2, ..., $0。$$ はリテラルの $ になる。
+    入れ子のデフォルト ${1:${2:x}} は内側のデフォルトに平坦化する
+    (内側のタブストップは作らない)。変数と変換は未対応で
+    リテラルのまま残る。
     tab_width を渡すと本文のインデント単位を設定に合わせる
     (use_soft_tabs=False ならタブ)。2行目以降には indent を付ける。
     """
@@ -540,55 +622,55 @@ def expand_snippet_detailed(body, indent="", tab_width=None,
         return [""], []
     if tab_width is not None or not use_soft_tabs:
         body = _reindent_snippet_body(body, tab_width, use_soft_tabs)
-    # 1周目: 番号ごとの正規デフォルト (最初に現れた空でないもの) を決める
+    tokens = _parse_snippet_body(body)
+    # 番号ごとの正規デフォルト (最初に現れた空でないもの) を決める
     canonical = {}
-    parsed_lines = []
-    for raw_line in body.split("\n"):
-        tokens = []
-        pos = 0
-        for m in _SNIPPET_TOKEN_RE.finditer(raw_line):
-            if m.start() > pos:
-                tokens.append(("text", raw_line[pos:m.start()]))
-            if m.group(0) in ("$$", "\\$"):
-                tokens.append(("text", "$"))
-            else:
-                number = int(m.group(1) or m.group(4))
-                if m.group(2) is not None:
-                    default = _snippet_choice_default(m.group(2))
-                else:
-                    default = _unescape_snippet_default(m.group(3) or "")
-                tokens.append(("stop", number, default))
-                if default and not canonical.get(number):
-                    canonical[number] = default
-            pos = m.end()
-        if pos < len(raw_line):
-            tokens.append(("text", raw_line[pos:]))
-        parsed_lines.append(tokens)
-    # 2周目: 行を組み立て、出現位置を全て記録する
+    for token in tokens:
+        if token[0] == "stop" and token[2] \
+                and not canonical.get(token[1]):
+            canonical[token[1]] = token[2]
     groups = {}
-    lines = []
-    for dy, tokens in enumerate(parsed_lines):
-        # 空行 (タブストップもない) には indent を付けない。
-        # 付けると行末空白だけの行になってしまう。
-        has_content = any(
-            token[0] == "stop" or token[1].strip() for token in tokens)
-        if not has_content:
-            lines.append("")
-            continue
-        out = indent if dy > 0 else ""
-        for token in tokens:
-            if token[0] == "text":
-                out += token[1]
-            else:
-                _, number, _default = token
-                text = canonical.get(number, "")
-                group = groups.setdefault(
-                    number, {"number": number, "positions": [], "text": text})
-                group["positions"].append((dy, len(out), len(text)))
-                out += text
-        lines.append(out)
+    lines = [""]
+    fresh_line = False  # 改行直後で indent 未付与
+
+    def append_text(segment):
+        nonlocal fresh_line
+        parts = segment.split("\n")
+        for index, part in enumerate(parts):
+            if index > 0:
+                lines.append("")
+                fresh_line = True
+            if part:
+                if fresh_line and len(lines) > 1:
+                    lines[-1] += indent
+                fresh_line = False
+                lines[-1] += part
+
+    for token in tokens:
+        if token[0] == "text":
+            append_text(token[1])
+        else:
+            _, number, _default = token
+            text = canonical.get(number, "")
+            if fresh_line and len(lines) > 1:
+                lines[-1] += indent
+                fresh_line = False
+            group = groups.setdefault(
+                number, {"number": number, "positions": [],
+                         "text": text})
+            group["positions"].append(
+                (len(lines) - 1, len(lines[-1]), len(text)))
+            append_text(text)
+    # 空白だけの行は空行にする (行末空白を残さない)。ただし
+    # タブストップの位置がある行は触らない。
+    stop_lines = {pos[0] for group in groups.values()
+                  for pos in group["positions"]}
+    for index, line in enumerate(lines):
+        if index not in stop_lines and not line.strip():
+            lines[index] = ""
     ordered = [groups[n] for n in sorted(groups, key=lambda n: (n == 0, n))]
     return lines, ordered
+
 
 
 def expand_snippet(body, indent="", tab_width=None, use_soft_tabs=True):
