@@ -1,11 +1,12 @@
 # caffee.py と caffee_draw.py で共有する定数
 
 EDITOR_NAME = "CAFFEE"
-VERSION = "2.13.4"
+VERSION = "2.14.0"
 
 # --- デフォルトのキーバインディング定義 ---
 DEFAULT_KEYBINDINGS = {
     "close_tab": {"key": "^X", "label": "CloseTab"},
+    "quit_editor": {"key": "M-X", "label": "Quit"},
     "new_start": {"key": "^S", "label": "New/Start"},
     "next_tab": {"key": "^L", "label": "NextTab"},
     "save": {"key": "^O", "label": "Save"},
@@ -29,4 +30,5 @@ DEFAULT_KEYBINDINGS = {
     "diff": {"key": "^D", "label": "Diff"},
     "template": {"key": "^T", "label": "Template"},
     "relative_linenum": {"key": "^U", "label": "RelNum"},
+    "split_pane": {"key": "^\\", "label": "Pane"},
 }

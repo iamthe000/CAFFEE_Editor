@@ -260,6 +260,61 @@ def layout_tab_bar(labels, width, active_idx, offset=0):
     return items, offset
 
 
+def truncate_tab_label(label, width):
+    """タブ表示文字列を width 列に収める。
+
+    水平タブバーと同じく、長い名前は中央を省略して末尾の
+    変更マーク (*) やファイル名末尾が見えるようにする。
+    """
+    if width <= 0:
+        return ""
+    if get_string_display_width(label) <= width:
+        return label
+    if width < 8:
+        return slice_to_width(label, width)
+    return (slice_to_width(label, max(1, width // 2)) + "…"
+            + visible_tail(label, width - width // 2)[1:])
+
+
+def layout_vertical_tabs(count, height, active_idx, offset=0):
+    """垂直タブ列の (表示する index リスト, 新しい offset) を返す。
+
+    1タブ1行で、アクティブタブが常に見えるよう縦スクロールする。
+    """
+    if count <= 0 or height <= 0:
+        return [], 0
+    active_idx = max(0, min(active_idx, count - 1))
+    offset = max(0, min(offset, max(0, count - height)))
+    if active_idx < offset:
+        offset = active_idx
+    elif active_idx >= offset + height:
+        offset = active_idx - height + 1
+    offset = max(0, min(offset, max(0, count - height)))
+    end = min(count, offset + height)
+    return list(range(offset, end)), offset
+
+
+# 左右分割の最小ペイン幅 (行番号込み)。これ未満では分割を
+# 描かず単一ペインにフォールバックする (状態は保持する)。
+MIN_SPLIT_PANE_WIDTH = 20
+
+
+def split_pane_rects(rect):
+    """編集領域 rect を左右2ペインに分けた [左, 右] を返す。
+
+    各ペインはタイトル行1行を含む rect (y, x, h, w) で、
+    ペイン間には区切り線1列を取る。幅が足りない
+    (各ペイン MIN_SPLIT_PANE_WIDTH 未満) か高さが
+    タイトル+本文2行に足りない場合は None。
+    """
+    y, x, h, w = rect
+    if h < 3 or w < MIN_SPLIT_PANE_WIDTH * 2 + 1:
+        return None
+    left_w = (w - 1) // 2
+    right_w = w - left_w - 1
+    return [(y, x, h, left_w), (y, x + left_w + 1, h, right_w)]
+
+
 def syntax_display_name(filename, rules):
     """ヘッダーに出す言語名。JSON を JS、Makefile を MK と出さない。"""
     if filename:
@@ -287,19 +342,57 @@ def syntax_display_name(filename, rules):
     return "Text"
 
 
+# 汎用シンボルパターン。言語別 symbol_pattern (caffee.py) で
+# 見つからない場合の受け皿で、対応言語を増やすときはここにも
+# 足す。順序が優先順位: 具体的な宣言を先に、C/Java 風の
+# 「型 名前(...)」のような誤検出しやすい形は後ろに置く。
 _GENERIC_SYMBOL_PATTERNS = (
-    r"^\s*(?:async\s+def|def|class)\s+([A-Za-z_]\w*)",
-    r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)",
+    # Python / Ruby (def self.name・def name? 含む) / Elixir
+    r"^\s*(?:async\s+def|defp?|defmodule)\s+(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*[?!=]?)",
+    r"^\s*(?:class|module)\s+([A-Za-z_]\w*)",
+    # Rust (pub(crate) / async / unsafe / const fn、impl)
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+([A-Za-z_]\w*)",
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|mod|union)\s+([A-Za-z_]\w*)",
+    r"^\s*impl(?:<[^>]*>)?\s+(?:[A-Za-z_]\w*\s+for\s+)?([A-Za-z_]\w*)",
+    # Go (レシーバ付きメソッド、type 宣言)
     r"^\s*func\s+(?:\([^)]+\)\s+)?([A-Za-z_]\w*)",
+    r"^\s*type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b",
+    # JS/TS/PHP/Lua の function 宣言 (Lua の a.b:c 形式含む)
+    r"^\s*(?:local\s+function\s+|function\s+(?:[A-Za-z_]\w*[.:])+)([A-Za-z_]\w*)",
     r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\*?\s+([A-Za-z_$][\w$]*)",
+    r"^\s*(?:public|private|protected|static|abstract|final|async|override|\s)+function\s+&?([A-Za-z_]\w*)",
+    # JS/TS: const f = () => / const f = function() {} / f = function() {}
     r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>",
-    r"^\s*(?:export\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)",
-    r"^\s*([A-Za-z_][\w-]*)\s*\(\)\s*\{",          # shell 関数
-    r"^#{1,6}\s+(.+?)\s*$",                        # Markdown 見出し
+    r"^\s*(?:export\s+)?(?:const|let|var|local)?\s*([A-Za-z_$][\w$]*)\s*=\s*(?:async\s+)?function\b",
+    # class / interface / enum / namespace / trait / type (TS・PHP・C++ 等)
+    r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+|final\s+|sealed\s+|data\s+|open\s+)*(?:class|interface|enum|namespace|trait|record|object)\s+([A-Za-z_$][\w$]*)",
+    r"^\s*(?:export\s+)?(?:declare\s+)?type\s+([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*=",
+    # Kotlin fun / Swift func / Perl sub
+    r"^\s*(?:public|private|protected|internal|open|final|override|suspend|inline|\s)*fun\s+(?:<[^>]*>\s*)?(?:[A-Za-z_]\w*\.)?([A-Za-z_]\w*)",
+    r"^\s*(?:public|private|internal|fileprivate|open|final|static|class|override|\s)*func\s+([A-Za-z_]\w*)",
+    r"^\s*sub\s+([A-Za-z_]\w*)",
+    # shell: function name { / function name() {
+    r"^\s*function\s+([A-Za-z_][\w-]*)\s*(?:\(\))?\s*\{?",
+    # JS/TS/Java/C# 風メソッド: 修飾子付き name(args) { (get/set/async 含む)
+    r"^\s*(?:public|private|protected|static|async|abstract|final|override|synchronized|get|set|\s)+([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*(?:throws\s+[\w.,\s]+)?\{",
+    # JS オブジェクト/クラス内メソッド: name(args) { (制御構文は除外)
+    r"^\s*(?!(?:if|for|while|switch|catch|return|else|do|with)\b)(?:async\s+|static\s+|get\s+|set\s+|\*\s*)*([A-Za-z_$][\w$]*)\s*\([^;{}]*\)\s*\{",
+    # C++: Class::method(args) { / Class::~Class(args)
+    r"^\s*(?:[A-Za-z_][\w:<>,~*&]*\s+)?(?:[A-Za-z_]\w*::)+~?([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:\{|$|:)",
+    # C/C++/Java/Dart 風: 戻り値型 name(args) { または { が次行。
+    # 宣言 (;) で終わる行と制御構文・return 等は除外する。
+    r"^\s*(?!(?:if|for|while|switch|catch|return|sizeof|else|do|new|delete|throw|case)\b)(?:[A-Za-z_][\w:<>,~*&?\[\]]*\s+)+([A-Za-z_~]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:throws\s+[\w.,\s]+)?(?:\{.*)?$",
+    # shell 関数: name() {
+    r"^\s*([A-Za-z_][\w-]*)\s*\(\)\s*\{",
+    # Markdown 見出し
+    r"^#{1,6}\s+(.+?)\s*$",
 )
 
 
-_GENERIC_SYMBOL_RES = tuple(re.compile(p) for p in _GENERIC_SYMBOL_PATTERNS)
+# 1行ごとに全パターンを回すと重いので、1本の正規表現に束ねる
+# (全パターンが ^ 固定で、選択肢の順序が優先順位になる)。
+_GENERIC_SYMBOL_RE = re.compile(
+    "|".join(f"(?:{p})" for p in _GENERIC_SYMBOL_PATTERNS))
 _SYMBOL_PATTERN_CACHE = {}
 # ブレッドクラムは毎フレーム呼ばれる。巨大ファイルでカーソルより
 # 上を全行走査すると描画が重くなるため、遡る範囲に上限を置く
@@ -307,7 +400,10 @@ _SYMBOL_PATTERN_CACHE = {}
 _SYMBOL_SCAN_LIMIT = 5000
 _SYMBOL_HINTS = ("def", "class", "fn", "func", "function",
                  "const", "let", "var", "export", "abstract",
-                 "pub", "async", "()")
+                 "pub", "async", "(", "module", "trait",
+                 "interface", "enum", "struct", "namespace",
+                 "type", "impl", "sub", "fun", "local",
+                 "record", "object", "mod")
 
 
 def find_current_symbol(lines, cursor_y, pattern_str=None):
@@ -334,7 +430,7 @@ def find_current_symbol(lines, cursor_y, pattern_str=None):
         if compiled is not None:
             patterns.append(compiled)
     has_custom = bool(patterns)
-    patterns.extend(_GENERIC_SYMBOL_RES)
+    patterns.append(_GENERIC_SYMBOL_RE)
     cursor_line = lines[cursor_y]
     cursor_indent = len(cursor_line) - len(cursor_line.lstrip())
     scan_floor = max(-1, cursor_y - _SYMBOL_SCAN_LIMIT)
@@ -405,8 +501,83 @@ class EditorDrawMixin:
             self.explorer.draw(self.stdscr, 1, 0, self.height - 2, self.width, colors)
             return
 
-        edit_y, edit_x, edit_h, edit_w = self.get_edit_rect()
-        linenum_width = max(4, len(str(len(self.buffer)))) + 1
+        # 分割中は左右ペインを、そうでなければ単一ペインを描く。
+        # アクティブペインのタイトルは ● と強調色で示す。
+        rects = self._split_pane_rects() \
+            if hasattr(self, "_split_pane_rects") else None
+        if rects:
+            area_y, area_x, area_h, area_w = self._get_edit_area_rect()
+            sep_x = rects[0][1] + rects[0][3]
+            for row in range(area_h):
+                self.safe_addstr(area_y + row, sep_x, "│",
+                                 curses.color_pair(10) | curses.A_BOLD)
+            for pane_idx, rect in enumerate(rects):
+                tab = self._split_tabs[pane_idx]
+                is_active_pane = pane_idx == self.split_active_pane
+                if is_active_pane:
+                    view = self._capture_pane_view(tab)
+                else:
+                    view = self._split_views[pane_idx] \
+                        or self._capture_pane_view(tab)
+                tab_number = next(
+                    (n + 1 for n, t in enumerate(self.tabs)
+                     if t is tab), 0)
+                name = os.path.basename(tab.filename) \
+                    if getattr(tab, "filename", None) else "untitled"
+                mod = "*" if getattr(tab, "modified", False) else ""
+                title = (f" {'●' if is_active_pane else '○'} "
+                         f"{'L' if pane_idx == 0 else 'R'} "
+                         f"{tab_number}:{name}{mod} ")
+                title = truncate_to_width(title, rect[3])
+                title += " " * max(
+                    0, rect[3] - get_string_display_width(title))
+                title_attr = curses.color_pair(14) | curses.A_BOLD \
+                    if is_active_pane else curses.color_pair(15)
+                self.safe_addstr(rect[0], rect[1], title, title_attr)
+                content_rect = (rect[0] + 1, rect[1],
+                                max(1, rect[2] - 1), rect[3])
+                self._draw_editor_pane(tab, content_rect, view,
+                                       is_active_pane)
+        else:
+            tab = self.current_tab
+            self._draw_editor_pane(
+                tab, self.get_edit_rect(),
+                self._capture_pane_view(tab), True)
+
+        # --- Explorer & Terminal Draw ---
+        if self.show_explorer and self.get_explorer_rect()[3] > 0:
+            ey, ex, eh, ew = self.get_explorer_rect()
+            colors = {
+                "ui_border": curses.color_pair(10),
+                "header": curses.color_pair(1),
+                "dir": curses.color_pair(11),
+                "file": curses.color_pair(12)
+            }
+            if self.active_pane == 'explorer':
+                colors["ui_border"] = colors["ui_border"] | curses.A_BOLD
+            self.explorer.draw(self.stdscr, ey, ex, eh, ew, colors)
+
+        if self.show_terminal:
+            ty, tx, th, tw = self.get_terminal_rect()
+            colors = {
+                "ui_border": curses.color_pair(10),
+                "header": curses.color_pair(1),
+                "bg": curses.color_pair(13)
+            }
+            if self.active_pane == 'terminal':
+                colors["ui_border"] = colors["ui_border"] | curses.A_BOLD
+            self.terminal.draw(self.stdscr, ty, tx, th, tw, colors)
+
+
+    def _draw_editor_pane(self, tab, rect, view, is_active_pane):
+        """1ペイン分の本文を描く (単一表示でも分割でも共通)。"""
+        edit_y, edit_x, edit_h, edit_w = rect
+        buffer = tab.buffer
+        syntax_rules = getattr(tab, "current_syntax_rules", None)
+        cursor_y = view.get("cursor_y", 0)
+        cursor_x = view.get("cursor_x", 0)
+        scroll_offset = view.get("scroll_offset", 0)
+        linenum_width = max(4, len(str(len(buffer)))) + 1
         # 狭い端末では行番号が編集領域を食い潰さないようにする
         linenum_width = min(linenum_width, max(1, edit_w - 1))
         
@@ -420,28 +591,38 @@ class EditorDrawMixin:
         ATTR_DIFF_ADD = curses.color_pair(16)
         ATTR_DIFF_REMOVE = curses.color_pair(17)
 
-        is_diff_view = self.current_syntax_rules and self.current_syntax_rules.get("language_name") == "diff"
-        is_csv_preview = self.current_syntax_rules and self.current_syntax_rules.get("language_name") == "csv_preview"
+        is_diff_view = syntax_rules and syntax_rules.get("language_name") == "diff"
+        is_csv_preview = syntax_rules and syntax_rules.get("language_name") == "csv_preview"
 
         # フレーム単位で一度だけ計算するもの (行・文字ごとの再計算を避ける)
         syntax_patterns = []
-        if self.current_syntax_rules:
+        if syntax_rules:
             for key, attr in (("keywords", ATTR_KEYWORD), ("numbers", ATTR_NUMBER),
                               ("strings", ATTR_STRING), ("comments", ATTR_COMMENT)):
-                pat = self.current_syntax_rules.get(key)
+                pat = syntax_rules.get(key)
                 if pat:
                     try:
                         syntax_patterns.append((re.compile(pat), attr))
                     except re.error:
                         pass
-        sel_range = self.get_selection_range()
+        # 選択・検索ハイライトはアクティブペインだけ
+        # (非アクティブペインはカーソル位置の表示に留める)
+        sel_range = None
+        if is_active_pane and view.get("mark_pos"):
+            def _clamp(pos):
+                y = max(0, min(pos[0], len(buffer) - 1)) if len(buffer) else 0
+                x = max(0, min(pos[1], len(buffer[y]))) if len(buffer) else 0
+                return (y, x)
+            sel_range = tuple(sorted(
+                [_clamp(view["mark_pos"]), _clamp((cursor_y, cursor_x))]))
         # 検索ハイライトは表示中の行分だけ集める (全件走査しない)。
         # 古い結果は search_results プロパティ側で無効化済み。
         search_by_line = {}
-        visible_start = self.scroll_offset
-        visible_end = self.scroll_offset + edit_h
-        for idx, (res_y, s0, e0) in enumerate(
-                getattr(self, "search_results", []) or []):
+        visible_start = scroll_offset
+        visible_end = scroll_offset + edit_h
+        search_results = getattr(self, "search_results", []) \
+            if is_active_pane else []
+        for idx, (res_y, s0, e0) in enumerate(search_results or []):
             if res_y < visible_start:
                 continue
             if res_y >= visible_end:
@@ -452,31 +633,55 @@ class EditorDrawMixin:
         if not isinstance(tab_width, int) or tab_width < 1:
             tab_width = 4
         show_relative = self.config.get("show_relative_linenum", False)
-        col_offset = self.col_offset
+        col_offset = view.get("col_offset", 0)
         attr_search = curses.color_pair(20)
         attr_search_active = curses.color_pair(21)
         attr_linenum = curses.color_pair(3)
+        # カーソル行強調: 背景だけ差し替えたペア群 (30-37)。
+        # 描画順は カーソル行 < シンタックス前景 < 検索 < 選択
+        # で、検索・選択・全角空白の属性はそのまま勝つ。
+        highlight_cursor = bool(
+            self.config.get("highlight_cursor_line", True))
+        attr_cursor_line = curses.color_pair(30)
+        attr_cursor_linenum = curses.color_pair(35) | curses.A_BOLD
+        cursor_line_attr_map = {
+            ATTR_NORMAL: attr_cursor_line,
+            ATTR_KEYWORD: curses.color_pair(31),
+            ATTR_STRING: curses.color_pair(32),
+            ATTR_COMMENT: curses.color_pair(33),
+            ATTR_NUMBER: curses.color_pair(34),
+            ATTR_DIFF_ADD: curses.color_pair(36),
+            ATTR_DIFF_REMOVE: curses.color_pair(37),
+        }
 
         for i in range(edit_h):
-            file_line_idx = self.scroll_offset + i
+            file_line_idx = scroll_offset + i
             draw_y = edit_y + i
 
+            on_cursor_line = (highlight_cursor
+                              and file_line_idx == cursor_y
+                              and file_line_idx < len(buffer))
             try:
-                self.stdscr.addstr(draw_y, edit_x, " " * edit_w)
+                self.stdscr.addstr(
+                    draw_y, edit_x, " " * edit_w,
+                    attr_cursor_line if on_cursor_line else 0)
             except curses.error: pass
 
-            if file_line_idx >= len(self.buffer):
+            if file_line_idx >= len(buffer):
                 self.safe_addstr(draw_y, edit_x, "~", attr_linenum)
             else:
                 # --- 相対行数表示の処理 ---
-                if show_relative and file_line_idx != self.cursor_y:
-                    ln_str = str(abs(file_line_idx - self.cursor_y)).rjust(linenum_width - 1) + " "
+                if show_relative and file_line_idx != cursor_y:
+                    ln_str = str(abs(file_line_idx - cursor_y)).rjust(linenum_width - 1) + " "
                 else:
                     ln_str = str(file_line_idx + 1).rjust(linenum_width - 1) + " "
 
-                self.safe_addstr(draw_y, edit_x, ln_str, attr_linenum)
+                self.safe_addstr(
+                    draw_y, edit_x, ln_str,
+                    attr_cursor_linenum if on_cursor_line
+                    else attr_linenum)
 
-                line = self.buffer[file_line_idx]
+                line = buffer[file_line_idx]
 
                 # --- 横スクロール対応: 表示領域に合わせて文字列をスライス ---
                 max_content_width = edit_w - linenum_width
@@ -485,7 +690,8 @@ class EditorDrawMixin:
                 # --- シンタックスハイライト (表示範囲分だけ属性を持つ) ---
                 attr_len = min(len(line),
                                col_offset + max_content_width)
-                line_attrs = [ATTR_NORMAL] * attr_len
+                line_attrs = [(attr_cursor_line if on_cursor_line
+                               else ATTR_NORMAL)] * attr_len
 
                 if is_diff_view:
                     if line.startswith('+'):
@@ -501,9 +707,13 @@ class EditorDrawMixin:
                         for j in range(match.start(), min(match.end(), len(line_attrs))):
                             line_attrs[j] = pat_attr
 
+                if on_cursor_line:
+                    line_attrs = [cursor_line_attr_map.get(a, a)
+                                  for a in line_attrs]
+
                 # 検索ハイライト・選択範囲をこの行の表示列分だけ反映
-                for s0, e0, is_active in search_by_line.get(file_line_idx, ()):
-                    hl = attr_search_active if is_active else attr_search
+                for s0, e0, is_current_match in search_by_line.get(file_line_idx, ()):
+                    hl = attr_search_active if is_current_match else attr_search
                     for j in range(max(s0, col_offset),
                                    min(e0, len(line_attrs))):
                         line_attrs[j] = hl
@@ -574,29 +784,25 @@ class EditorDrawMixin:
                     real_index += len(cluster)
                 flush_run()
 
-        # --- Explorer & Terminal Draw ---
-        if self.show_explorer and self.get_explorer_rect()[3] > 0:
-            ey, ex, eh, ew = self.get_explorer_rect()
-            colors = {
-                "ui_border": curses.color_pair(10),
-                "header": curses.color_pair(1),
-                "dir": curses.color_pair(11),
-                "file": curses.color_pair(12)
-            }
-            if self.active_pane == 'explorer':
-                colors["ui_border"] = colors["ui_border"] | curses.A_BOLD
-            self.explorer.draw(self.stdscr, ey, ex, eh, ew, colors)
-
-        if self.show_terminal:
-            ty, tx, th, tw = self.get_terminal_rect()
-            colors = {
-                "ui_border": curses.color_pair(10),
-                "header": curses.color_pair(1),
-                "bg": curses.color_pair(13)
-            }
-            if self.active_pane == 'terminal':
-                colors["ui_border"] = colors["ui_border"] | curses.A_BOLD
-            self.terminal.draw(self.stdscr, ty, tx, th, tw, colors)
+        if not is_active_pane and len(buffer):
+            # 非アクティブペインのカーソル位置を反転ブロックで示す
+            cy = max(0, min(cursor_y, len(buffer) - 1))
+            screen_y = edit_y + cy - scroll_offset
+            if edit_y <= screen_y < edit_y + edit_h \
+                    and cursor_x >= col_offset:
+                tab_w = self.config.get("tab_width", 4)
+                if not isinstance(tab_w, int) or tab_w < 1:
+                    tab_w = 4
+                screen_x = edit_x + linenum_width + \
+                    display_width_between(
+                        buffer[cy], col_offset, cursor_x, tab_w)
+                if screen_x < edit_x + edit_w:
+                    ch = buffer[cy][cursor_x] \
+                        if cursor_x < len(buffer[cy]) else " "
+                    if ch == "\t" or cluster_display_width(ch) != 1:
+                        ch = " "
+                    self.safe_addstr(screen_y, screen_x, ch,
+                                     curses.A_REVERSE)
 
     def draw_search_ui(self):
         """Draws the search/replace UI at the bottom of the screen."""
@@ -721,6 +927,8 @@ class EditorDrawMixin:
         # --- Tab Bar Drawing ---
         if tab_h:
             self.draw_tab_bar()
+        elif self._vertical_tab_width() > 0:
+            self.draw_vertical_tabs()
 
         # --- Breadcrumb ---
         if breadcrumb_h:
@@ -776,6 +984,11 @@ class EditorDrawMixin:
 
         focus_map = {'editor': 'EDT', 'explorer': 'EXP', 'terminal': 'TRM', 'full_screen_explorer': 'F-EXP'}
         focus_str = f"[{focus_map.get(self.active_pane, '---')}]"
+        if self.active_pane == 'editor' and getattr(
+                self, "split_enabled", False):
+            side = 'L' if getattr(
+                self, "split_active_pane", 0) == 0 else 'R'
+            focus_str = f"[EDT {side}]"
 
         branch_info = f" ({self.git_branch})" if self.git_branch else ""
         header = f" {EDITOR_NAME} v{VERSION}{branch_info} | {self.filename or 'New Buffer'} {mod_char} | {syntax_name} | {focus_str} {mark_status}"
@@ -805,9 +1018,26 @@ class EditorDrawMixin:
         if self.vim_mode:
             vim_status_str = f" -- {self.vim_state.upper()} -- "
 
+        # 現在の関数/クラス名。ブレッドクラムOFFでも見えるよう
+        # ステータスバーにも出す (show_current_function で切替)。
+        func_str = ""
+        if self.config.get("show_current_function", True):
+            try:
+                symbol = self._get_current_symbol()
+            except Exception:
+                symbol = None
+            if symbol:
+                func_str = f" fn:{truncate_to_width(symbol, 24)} "
+
         status_y = max(0, min(status_y, self.height - 1)) \
             if self.height > 0 else 0
-        # 長い確認/案内は位置情報より優先し、末尾 (y/n) 等を残す
+        # 長い確認/案内は位置情報より優先し、末尾 (y/n) 等を残す。
+        # 関数名は最初に落とす。
+        if get_string_display_width(display_msg) > max(
+                0, self.width - get_string_display_width(pos_info)
+                - get_string_display_width(func_str)
+                - get_string_display_width(vim_status_str) - 1):
+            func_str = ""
         if get_string_display_width(display_msg) > max(
                 0, self.width - get_string_display_width(pos_info)
                 - get_string_display_width(vim_status_str) - 1):
@@ -817,11 +1047,16 @@ class EditorDrawMixin:
                 - get_string_display_width(vim_status_str) - 1):
             pos_info = ""
         pos_info = slice_to_width(pos_info, max(0, self.width))
+        func_str = slice_to_width(
+            func_str,
+            max(0, self.width - get_string_display_width(pos_info)))
         vim_status_str = slice_to_width(
             vim_status_str,
-            max(0, self.width - get_string_display_width(pos_info)))
+            max(0, self.width - get_string_display_width(pos_info)
+                - get_string_display_width(func_str)))
         max_msg_w = max(0, self.width
                         - get_string_display_width(pos_info)
+                        - get_string_display_width(func_str)
                         - get_string_display_width(vim_status_str) - 1)
         display_msg = fit_status_message(display_msg, max_msg_w)
 
@@ -835,8 +1070,13 @@ class EditorDrawMixin:
             if pos_info and right_status_x >= 0:
                 self.safe_addstr(status_y, right_status_x, pos_info,
                                  curses.color_pair(1))
+            func_x = right_status_x \
+                - get_string_display_width(func_str)
+            if func_str and func_x >= 0:
+                self.safe_addstr(status_y, func_x, func_str,
+                                 curses.color_pair(1))
             if vim_status_str:
-                vim_x = right_status_x \
+                vim_x = func_x \
                     - get_string_display_width(vim_status_str)
                 if vim_x >= 0:
                     self.safe_addstr(status_y, vim_x, vim_status_str,
@@ -845,20 +1085,16 @@ class EditorDrawMixin:
         if self.search_mode:
             self.draw_search_ui()
 
-    def draw_tab_bar(self):
-        """Draws the tab bar at the top of the screen.
+    def _tab_labels(self):
+        """水平/垂直タブ共通の表示文字列リスト。
 
-        全角ファイル名は表示幅で配置し、アクティブタブが画面外に
-        ならないよう横スクロールする。
+        番号・ピン留め [P]・ファイル名・未保存 *・git 状態 ~ / +
+        を含む。blame:// 等の仮想タブは接頭辞を残す (basename
+        だけだと元ファイルのタブと見分けがつかない)。
         """
-        if self.height <= 0 or self.width <= 0:
-            return
-        self.safe_addstr(0, 0, " " * self.width, curses.color_pair(10))
         labels = []
         for i, tab in enumerate(self.tabs):
             if tab.filename and "://" in tab.filename:
-                # blame://<path> 等の仮想タブは接頭辞を残して表示する
-                # (basename だけだと元ファイルのタブと見分けがつかない)
                 scheme, _, rest = tab.filename.partition("://")
                 name = f"{scheme}:{os.path.basename(rest) or rest}"
             elif tab.filename:
@@ -873,6 +1109,18 @@ class EditorDrawMixin:
                 git_mod = "+"
             pin = "[P]" if getattr(tab, "pinned", False) else ""
             labels.append(f" {i+1}:{pin}{name}{mod}{git_mod} ")
+        return labels
+
+    def draw_tab_bar(self):
+        """Draws the tab bar at the top of the screen.
+
+        全角ファイル名は表示幅で配置し、アクティブタブが画面外に
+        ならないよう横スクロールする。
+        """
+        if self.height <= 0 or self.width <= 0:
+            return
+        self.safe_addstr(0, 0, " " * self.width, curses.color_pair(10))
+        labels = self._tab_labels()
         items, offset = layout_tab_bar(
             labels, self.width, self.active_tab_idx,
             getattr(self, "_tab_bar_offset", 0))
@@ -881,6 +1129,43 @@ class EditorDrawMixin:
             pair = curses.color_pair(14) if i == self.active_tab_idx \
                 else curses.color_pair(15)
             self.safe_addstr(0, x, text, pair)
+
+    def draw_vertical_tabs(self):
+        """左側にタブを縦に並べて描く (tab_layout: vertical)。
+
+        編集領域とターミナルの左に列を取り、1タブ1行。
+        アクティブタブが常に見えるよう縦スクロールし、長い名前は
+        中央省略して未保存マーク等を残す。右端1列は区切り線。
+        """
+        width = self._vertical_tab_width()
+        if width <= 0 or self.height <= 0:
+            return
+        top = sum(self._chrome_heights())
+        bottom = self.height - self._bottom_reserved()
+        height = bottom - top
+        if height <= 0:
+            return
+        labels = self._tab_labels()
+        indices, offset = layout_vertical_tabs(
+            len(labels), height, self.active_tab_idx,
+            getattr(self, "_vertical_tab_offset", 0))
+        self._vertical_tab_offset = offset
+        label_width = max(1, width - 1)
+        for row in range(height):
+            y = top + row
+            idx = offset + row
+            if idx < len(labels):
+                pair = curses.color_pair(14) \
+                    if idx == self.active_tab_idx \
+                    else curses.color_pair(15)
+                text = truncate_tab_label(labels[idx], label_width)
+            else:
+                pair = curses.color_pair(10)
+                text = ""
+            pad = max(0, label_width
+                      - get_string_display_width(text))
+            self.safe_addstr(y, 0, text + " " * pad, pair)
+            self.safe_addstr(y, width - 1, "│", curses.color_pair(10))
 
     def draw_breadcrumb(self):
         """Draws the breadcrumb bar below the header"""

@@ -9,7 +9,7 @@ A text editor that runs in the terminal. Written in Python, distributed on PyPI.
 [![License](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/caffee?period=total&units=INTERNATIONAL_SYSTEM&left_color=GRAY&right_color=GREEN&left_text=TotalDownloads)](https://pepy.tech/projects/caffee)
 
-Total downloads on PyPI passed 20,000. Thanks to everyone who tried it.
+Total downloads on PyPI passed 30,000. Thanks to everyone who tried it.
 
 [日本語](ja-README.md) | [Technical specs (JP)](TECHNICAL_ja.md) | [Plugin development (JP)](PLUGINS_ja.md) | [Nuitka guide](Nuitka_Step.md) | [PATH setup](Setup_PATH.md)
 
@@ -44,15 +44,17 @@ A few things worth knowing about:
 - **Git** — the branch name and file status (`~` modified, `+` new) show in the UI, `Ctrl+D` shows a diff of the current file, and `:blame` opens per-line blame in a read-only tab (shown as `blame:<file>` in the tab bar, so it doesn't look like the file itself; diff/CSV/AI tabs get `diff:`/`csv:`/`ai:` prefixes the same way).
 - **Session restore** — the start screen offers `[^R] Restore Session` to reopen last time's tabs, cursor positions, and pinned tabs (`:restore` does the same from inside the editor). Restoring merges into your current tabs instead of replacing them, so unsaved work isn't thrown away. `session_restore` in the config: `true` (default, offer it on the start screen), `"auto"` (restore on startup when no file is given), `false` (don't save or restore).
 - **Open a whole directory** — `:openall` opens every file in the current directory as a tab (`:openall <dir>` for another directory, `-r` to recurse). Hidden files, `.env*`, binaries, symlinks, and files over 1MB are skipped, as are `node_modules` and similar when recursing. Files already open aren't duplicated, and it asks first when there are more than 50 (hard limit 500 files / 32MB total, refused beyond that). `--recursive` is the long form of `-r`. In the file explorer (side or full-screen), `A` is the non-recursive version: with a directory selected it opens that directory, and with a file selected it opens the files currently shown (only the filtered ones while a search filter is active). `..`, hidden/excluded directories such as `.git`, and symlinked directories are refused. If anything opened, focus moves to the editor; if nothing did or you cancel, you stay in the explorer.
-- **Tabs** — `:pin` pins a tab (it asks before closing), `:tabmove <position>`, `:moveleft`, and `:moveright` reorder them. Recent files are listed on the start screen and under `:recent`. `:ff` opens a file by fuzzy name search.
+- **Tabs** — `:pin` pins a tab (it asks before closing), `:tabmove <position>`, `:moveleft`, and `:moveright` reorder them. Recent files are listed on the start screen and under `:recent`. `:ff` opens a file by fuzzy name search. Tabs normally sit in a bar at the top; `:tablayout vertical` moves them to a column on the left instead (the choice is saved, `:tablayout` alone toggles). The column is `vertical_tab_width` wide (default 20, config range 8–40, capped at a third of the terminal width); on a terminal too narrow to keep 20 columns of editing space it falls back to the top bar. Number, `[P]` pin mark, unsaved `*`, and git `~`/`+` show the same as in the top bar, and the list scrolls so the active tab stays visible.
 - **Editing extras** — `Alt+↑/↓` moves a line, `Alt+Shift+↑/↓` duplicates it. Brackets and quotes auto-close, the matching bracket is highlighted, and the status bar shows the character count (total, and selected when there's a selection). Autosave exists but is off by default (`autosave`, `autosave_interval`).
+- **Split view** — `:vsplit` (or `:split`) splits the editor into left and right panes, each showing its own tab; the active pane is marked `●` in its title bar and `[EDT L]`/`[EDT R]` in the header. With no argument the right pane shows the next tab (or the same buffer when there's only one tab); `:vsplit 2` shows tab 2, and `:vsplit file.py` opens that file in the other pane (paths with spaces work; a file named just `2` needs `./2`). Already split? `:vsplit` again switches panes, and `:vsplit <tab|file>` loads it into the other pane. `Ctrl+\`, `Alt+|`, `F6`, or `:pane [left|right]` moves focus; `:splitclose` closes the active pane and `:only` keeps only it (tabs themselves stay open — `Ctrl+X`/`:close` still closes the tab). The same buffer can sit in both panes with independent cursors and scrolling. Tab switching, opening files, search, and saving act on the active pane. The explorer shrinks to keep both panes at least 20 columns; on a terminal too narrow for that the split hides (state kept) and comes back when there's room. Split state isn't saved in the session.
+- **Cursor line and current function** — the cursor line is highlighted (`highlight_cursor_line`, on by default; colors are `cursor_line_text`/`cursor_line_bg`, and syntax foregrounds, search matches, and the selection still win over it). The status bar shows `fn:<name>` for the function/class you're in (`show_current_function`, on by default), so it stays visible with the breadcrumb off. Detection covers Python, JavaScript/TypeScript (including methods and arrow functions), Go, C/C++, Java, Rust, Ruby, PHP, Lua, shell, and more.
 - **Minimap** — `:minimap` toggles an overview on the right edge. Off by default; the toggle is saved. `minimap_width` defaults to 12 (config range 2–50), but the effective width is capped at a quarter of the terminal width, and on a terminal too narrow for 2 columns it isn't drawn at all.
 - **Vim mode** — optional modal editing (`vim_mode` in the config, or `:set vim_mode true`). Relative line numbers toggle with `Ctrl+U`.
 - **Build & run** — `Ctrl+B` saves the current file if it's modified, then runs it in the integrated terminal using a per-extension build command. There are built-in commands for 17 languages (22 extensions; C++ `.cpp`/`.cc`, TypeScript `.ts`/`.tsx`, shell `.sh`/`.bash`, Kotlin `.kt`/`.kts`, and Elixir `.ex`/`.exs` share one each). Plugins can add more.
 - **Macros and plugins** — CAFFEINE, a small macro language (below), and Python plugins from `~/.caffee_setting/plugins/`.
 - **AI commands** — `:gemini`, `:openai`, `:claude` ask an AI. Only the current selection is sent as context, and only if you have one; with no selection, just your prompt is sent — the buffer is not sent. Needs API keys, see Configuration.
 
-The breadcrumb bar shows the file path and the function/class you're in. If you use a Nerd Font you get proper icons; there's a helper that offers to install one.
+The breadcrumb bar shows the file path and the function/class you're in; the same name also appears in the status bar as `fn:<name>` (see `show_current_function` below), so turning the breadcrumb off doesn't lose it. If you use a Nerd Font you get proper icons; there's a helper that offers to install one.
 
 ### Built-in snippet triggers
 
@@ -78,7 +80,8 @@ The breadcrumb bar shows the file path and the function/class you're in. If you 
 | Key | Action |
 |-----|--------|
 | `Ctrl+O` | Save |
-| `Ctrl+X` | Close tab / exit |
+| `Ctrl+X` | Close tab |
+| `Alt+X` | Quit the editor (asks once about unsaved/pinned tabs) |
 | `Ctrl+S` | New tab / start screen |
 | `Ctrl+L` | Next tab |
 | `Ctrl+Z` / `Ctrl+R` | Undo / redo |
@@ -114,7 +117,7 @@ The breadcrumb bar shows the file path and the function/class you're in. If you 
 | `saveas <file>` | | Save under a new name |
 | `copy` / `paste` | | System clipboard |
 | `close` | `q` | Close the tab |
-| `quit` | `qa` | Exit (asks about unsaved files) |
+| `quit` / `quitall` | `qa` / `qall` / `exit` | Quit the editor. Unsaved tabs are asked about once, up front: save all, discard all, or cancel (cancelling keeps every tab) |
 | `new` | | New empty tab |
 | `set <key> [val]` | | Change a setting, e.g. `set tab_width 2` or `set colors.header_bg RED`. `set <key>` shows the current value. List/dict settings can't be set as a whole (colors go one at a time via `colors.<name>`) |
 | `reload` | | Reload setting.json |
@@ -126,6 +129,10 @@ The breadcrumb bar shows the file path and the function/class you're in. If you 
 | `pin` | | Pin/unpin the tab |
 | `tabmove <position>` / `moveleft` / `moveright` | | Reorder tabs |
 | `minimap` | | Toggle the minimap |
+| `tablayout [horizontal\|vertical]` | | Tab placement: top bar or left column (no argument = toggle; saved) |
+| `vsplit [tab-number\|file]` | `split` | Split into left/right panes (no argument = next tab, or switch panes when already split) |
+| `splitclose` / `only` | | Close the active pane / keep only the active pane (tabs stay open) |
+| `pane [left\|right]` | | Move focus between split panes (also `Ctrl+\`, `Alt+\|`, `F6`) |
 | `restore` | | Restore the previous session |
 | `openall [-r\|--recursive] [directory]` | | Open every file in a directory as tabs |
 | `recent` | | Pick from recent files |
@@ -159,6 +166,7 @@ Settings live in `~/.caffee_setting/setting.json`. Edit it directly, or use the 
   "enable_predictive_text": true,
   "session_restore": true,
   "show_minimap": false,
+  "tab_layout": "horizontal",
   "snippets": {
     "common": {"my-snip": "hello $0"},
     "python": {"def": "def ${1:name}(${2:args}):\n    $0"}
@@ -187,6 +195,8 @@ Options you'll most likely touch:
 
 - `session_restore` — `true` (offer on the start screen), `"auto"`, or `false`; in the settings manager, Space cycles manual/auto/off
 - `show_minimap` / `minimap_width` — minimap on/off and width (default 12, config range 2–50, but capped at a quarter of the terminal width; not drawn if that cap is under 2)
+- `highlight_cursor_line` / `show_current_function` — cursor-line highlight and the status-bar `fn:<name>` display (both `true` by default; toggle with `:set highlight_cursor_line false` etc. or in the settings manager)
+- `tab_layout` / `vertical_tab_width` — `"horizontal"` (default, tabs in the top bar) or `"vertical"` (tabs in a column on the left); `:tablayout` toggles and saves it. The column width defaults to 20 (config range 8–40, capped at a third of the terminal width, and the top bar comes back on terminals too narrow for it)
 - `snippets` — `{"common": {trigger: body}, "<language>": {...}}`; language entries win over common ones
 - `vim_mode` — modal editing; `:set vim_mode true` applies immediately
 - `autosave` / `autosave_interval` — off by default, interval in seconds
@@ -195,7 +205,7 @@ Options you'll most likely touch:
 - `keep_search_highlight` — leave match highlights up after closing search
 - `explorer_show_details` — file size and date in the explorer
 - `displayed_keybindings` — which keys show in the footer bar (edit via Settings → `Keybindings...`, or the list in setting.json)
-- `colors` — UI colors; change one with `:set colors.header_bg RED` (the settings manager has no colors entry), then save with Settings `^O` or edit setting.json. The example above is only a subset — there are also `error_*`, `linenum_*`, `selection_*`, `zenkaku_bg`, `ui_border`, `explorer_dir`/`explorer_file`, `terminal_bg`, `tab_active_*`/`tab_inactive_*`, `breadcrumb_*`, and `search_*`/`active_search_highlight_bg` keys, and entries you write are merged over the defaults, so you only list what you change. `templates` merges the same way (19 built-in templates; the example shows two)
+- `colors` — UI colors; change one with `:set colors.header_bg RED` (the settings manager has no colors entry), then save with Settings `^O` or edit setting.json. The example above is only a subset — there are also `error_*`, `linenum_*`, `selection_*`, `zenkaku_bg`, `ui_border`, `explorer_dir`/`explorer_file`, `terminal_bg`, `tab_active_*`/`tab_inactive_*`, `breadcrumb_*`, `search_*`/`active_search_highlight_bg`, and `cursor_line_text`/`cursor_line_bg` keys, and entries you write are merged over the defaults, so you only list what you change. `templates` merges the same way (19 built-in templates; the example shows two)
 - Other keys: `backup_subdir` (`"backup"`, under `~/.caffee_setting/`), `show_splash` / `start_screen_mode` (both `true`; turning either off also removes the start screen, and with it the full-screen explorer and plugin/settings entry points), `splash_duration` (500 ms, for the non-interactive splash when a file is given), `show_startup_time` (`false`), `explorer_width` (50) / `terminal_height` (7), `explorer_icon_theme` (`"nerd_font"` or `"emoji"`), `show_explorer_default` / `show_terminal_default` (both `true`), `show_relative_linenum` (`false`), `show_breadcrumb` (`true`), `show_char_count` (`true`), `snippet_tab_expand` (`true`)
 
 Numeric values are clamped to sane ranges, so a typo won't break startup.
@@ -285,7 +295,7 @@ Current layout (11 modules):
 
 Distribution is via pip; that's the main route. Copying by hand works too, but you need all the `caffee_*.py` files next to `caffee.py`, not just the one file.
 
-Tests live in `tests/` (636 at the time of writing). Bug fixes come with a regression test. Run them with `python -m unittest discover -s tests`.
+Tests live in `tests/` (691 at the time of writing). Bug fixes come with a regression test. Run them with `python -m unittest discover -s tests`.
 
 Branch flow: work PRs go to `develop`, and releases are a separate PR from `develop` to `main` (a tag on `main` triggers the PyPI publish). Large features grow on a long-lived beta branch first — small fixes keep landing on `develop` meanwhile and get taken into the beta periodically, and the beta merges back into `develop` once it stabilises.
 

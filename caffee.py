@@ -61,6 +61,7 @@ from caffee_draw import (
     EditorDrawMixin,
     syntax_display_name,
     layout_tab_bar,
+    split_pane_rects,
     find_current_symbol,
     start_screen_layout,
     format_recent_label,
@@ -380,6 +381,7 @@ CTRL_W = 23
 CTRL_X = 24 # Close Tab / Exit
 CTRL_Y = 25
 CTRL_Z = 26
+CTRL_BACKSLASH = 28  # Split pane switch
 CTRL_MARK = 30
 CTRL_SLASH = 31
 KEY_TAB = 9
@@ -425,6 +427,8 @@ DEFAULT_CONFIG = {
     "explorer_show_details": True, # エクスプローラーで日付やサイズを表示するか
     "show_relative_linenum": False, # 相対行数を表示するか
     "show_breadcrumb": True, # ファイルパスやシンボルを表示するか
+    "highlight_cursor_line": True, # カーソル行の背景を強調するか
+    "show_current_function": True, # ステータスバーに現在の関数/クラス名を表示するか
     "vim_mode": False, # vimモードを有効にするか
     "session_restore": True, # True=スタート画面で選んで復元 / "auto"=起動時に自動復元 / False=保存も復元もしない
     "autosave": False, # 自動保存を有効にするか
@@ -433,6 +437,8 @@ DEFAULT_CONFIG = {
     "show_char_count": True, # ステータスバーに文字数を表示するか
     "show_minimap": False, # ミニマップを表示するか (:minimap で切替)
     "minimap_width": 12, # ミニマップの幅
+    "tab_layout": "horizontal", # "horizontal"=上部タブバー / "vertical"=左側に縦並び (:tablayout で切替)
+    "vertical_tab_width": 20, # 垂直タブの幅 (tab_layout が vertical のとき)
     "snippet_tab_expand": True, # Tabキーでスニペットを展開するか
     "check_updates": True, # 起動時にPyPIで新しい正式版を確認するか (成功したら24時間、失敗したら1時間空けて起動し直すまで再確認しない)
     "keep_search_highlight": False, # 検索UIを閉じた後もマッチのハイライトを残すか
@@ -440,7 +446,7 @@ DEFAULT_CONFIG = {
     # --------------------------
     # --- Keybinding Display ---
     "displayed_keybindings": [
-        "close_tab", "new_start", "next_tab", "save", "cut", "paste", "search",
+        "close_tab", "quit_editor", "new_start", "next_tab", "save", "cut", "paste", "search",
         "undo", "redo", "copy", "build", "mark", "select_all", "goto",
         "delete_line", "comment", "explorer", "terminal", "line_end", "command", "template", "relative_linenum"
     ],
@@ -571,7 +577,10 @@ Hello.world()"""
         "search_bg": "WHITE",
         "search_text": "BLACK",
         "search_highlight_bg": "YELLOW",
-        "active_search_highlight_bg": "MAGENTA"
+        "active_search_highlight_bg": "MAGENTA",
+        # --- Cursor Line Colors ---
+        "cursor_line_text": "WHITE",
+        "cursor_line_bg": "BLUE"
     }
 }
 
@@ -579,28 +588,32 @@ SETTING_ASSETS = {
     "Color: Default (Coffee)": {
         "colors": {
             "header_text": "BLACK", "header_bg": "WHITE",
-            "linenum_text": "CYAN", "selection_bg": "CYAN"
+            "linenum_text": "CYAN", "selection_bg": "CYAN",
+            "cursor_line_bg": "BLUE"
         }
     },
     "Color: Midnight Blue": {
         "colors": {
             "header_text": "WHITE", "header_bg": "BLUE",
             "linenum_text": "BLUE", "selection_bg": "BLUE",
-            "keyword": "CYAN", "string": "YELLOW"
+            "keyword": "CYAN", "string": "YELLOW",
+            "cursor_line_bg": "BLACK"
         }
     },
     "Color: Emerald Forest": {
         "colors": {
             "header_text": "WHITE", "header_bg": "GREEN",
             "linenum_text": "GREEN", "selection_bg": "GREEN",
-            "keyword": "YELLOW", "string": "CYAN"
+            "keyword": "YELLOW", "string": "CYAN",
+            "cursor_line_bg": "BLACK"
         }
     },
     "Color: Sakura Pink": {
         "colors": {
             "header_text": "BLACK", "header_bg": "MAGENTA",
             "linenum_text": "MAGENTA", "selection_bg": "MAGENTA",
-            "keyword": "RED", "string": "WHITE"
+            "keyword": "RED", "string": "WHITE",
+            "cursor_line_bg": "BLACK"
         }
     },
     "Color: High Contrast": {
@@ -608,7 +621,8 @@ SETTING_ASSETS = {
             "header_text": "BLACK", "header_bg": "WHITE",
             "linenum_text": "WHITE", "linenum_bg": "BLACK",
             "selection_text": "BLACK", "selection_bg": "WHITE",
-            "keyword": "WHITE", "string": "WHITE", "comment": "WHITE"
+            "keyword": "WHITE", "string": "WHITE", "comment": "WHITE",
+            "cursor_line_text": "WHITE", "cursor_line_bg": "BLACK"
         }
     },
     "Style: Vim-like": {
@@ -724,7 +738,7 @@ NERD_FONT_ICONS = {
 DEFAULT_SYNTAX_RULES = {
     "python": {
         "extensions": [".py", ".pyw", ".pyi"],
-        "symbol_pattern": r"^\s*(?:def|class)\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+        "symbol_pattern": r"^\s*(?:async\s+def|def|class)\s+([a-zA-Z_][a-zA-Z0-9_]*)",
         "keywords": r"\b(and|as|assert|break|class|continue|def|del|elif|else|except|finally|for|from|global|if|import|in|is|lambda|not|or|pass|raise|return|try|while|with|yield|None|True|False|self)\b",
         "comments": r"#.*",
         "line_comment": "#",
@@ -733,7 +747,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "javascript": {
         "extensions": [".js", ".json", ".mjs", ".cjs", ".jsx"],
-        "symbol_pattern": r"^\s*(?:function|class|const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*(?:=|\(|{)",
+        "symbol_pattern": r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\*?|class)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)|^\s*(?:export\s+)?(?:const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[a-zA-Z_$][a-zA-Z0-9_$]*)\s*=>|^\s*(?:export\s+)?(?:const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*(?:async\s+)?function\b",
         "keywords": r"\b(function|return|var|let|const|if|else|for|while|break|switch|case|default|import|export|true|false|null)\b",
         "comments": r"//.*",
         "line_comment": "//",
@@ -742,7 +756,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "c_cpp": {
         "extensions": [".c", ".cpp", ".h", ".hpp", ".cc", ".cxx", ".hh", ".hxx"],
-        "symbol_pattern": r"^\s*(?:[\w\s\*&]+?)\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^)]*\)\s*\{?",
+        "symbol_pattern": r"^\s*(?:class|struct|namespace|enum(?:\s+class)?|union)\s+([a-zA-Z_][a-zA-Z0-9_]*)|^\s*(?!(?:if|for|while|switch|catch|return|sizeof)\b)(?:[a-zA-Z_][\w:<>,~*&]*\s+)+(?:[a-zA-Z_]\w*::)*~?([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^;{}]*\)\s*(?:const\s*)?(?:noexcept\s*)?(?:\{.*)?$|^\s*(?:[a-zA-Z_]\w*::)+~?([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^;{}]*\)",
         "keywords": r"\b(int|float|double|char|void|if|else|for|while|return|struct|class|public|private|protected|include)\b",
         "comments": r"//.*",
         "line_comment": "//",
@@ -751,7 +765,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "go": {
         "extensions": [".go"],
-        "symbol_pattern": r"^\s*func\s+(?:\([^)]+\)\s+)?([a-zA-Z_][a-zA-Z0-9_]*)",
+        "symbol_pattern": r"^\s*func\s+(?:\([^)]+\)\s+)?([a-zA-Z_][a-zA-Z0-9_]*)|^\s*type\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+(?:struct|interface)\b",
         "keywords": r"\b(break|case|chan|const|continue|default|defer|else|fallthrough|for|func|go|goto|if|import|interface|map|package|range|return|select|struct|switch|type|var|true|false|nil|append|cap|close|complex|copy|delete|imag|len|make|new|panic|print|println|real|recover|bool|byte|complex64|complex128|error|float32|float64|int|int8|int16|int32|int64|rune|string|uint|uint8|uint16|uint32|uint64|uintptr)\b",
         "comments": r"//.*",
         "line_comment": "//",
@@ -760,7 +774,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "rust": {
         "extensions": [".rs"],
-        "symbol_pattern": r"^\s*(?:fn|struct|enum|trait|impl)\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+        "symbol_pattern": r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+|unsafe\s+|const\s+)*fn\s+([a-zA-Z_][a-zA-Z0-9_]*)|^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|mod|union)\s+([a-zA-Z_][a-zA-Z0-9_]*)|^\s*impl(?:<[^>]*>)?\s+(?:[a-zA-Z_]\w*\s+for\s+)?([a-zA-Z_][a-zA-Z0-9_]*)",
         "keywords": r"\b(as|break|const|continue|crate|else|enum|extern|false|fn|for|if|impl|in|let|loop|match|mod|move|mut|pub|ref|return|self|Self|static|struct|super|trait|true|type|unsafe|use|where|while)\b",
         "comments": r"//.*",
         "line_comment": "//",
@@ -787,7 +801,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "java": {
         "extensions": [".java"],
-        "symbol_pattern": r"^\s*(?:public|private|protected)?\s*(?:static\s+)?\w+\s+([a-zA-Z_]\w*)\s*\(",
+        "symbol_pattern": r"^\s*(?:public|private|protected|static|final|abstract|sealed|strictfp|\s)*(?:class|interface|enum|record)\s+([a-zA-Z_]\w*)|^\s*(?:public|private|protected|static|final|abstract|synchronized|default|native|strictfp|\s)+[\w<>\[\].?]+\s+([a-zA-Z_]\w*)\s*\([^;{}]*\)\s*(?:throws\s+[\w.,\s]+)?(?:\{.*)?$|^\s*(?:public|private|protected)\s+([A-Z]\w*)\s*\([^;{}]*\)\s*(?:throws\s+[\w.,\s]+)?(?:\{.*)?$",
         "keywords": r"\b(abstract|continue|for|new|switch|assert|default|goto|package|synchronized|boolean|do|if|private|this|break|double|implements|protected|throw|byte|else|import|public|throws|case|enum|instanceof|return|transient|catch|extends|int|short|try|char|final|interface|static|void|class|finally|long|strictfp|volatile|const|float|native|super|while|true|false|null)\b",
         "comments": r"//.*|/\*[\s\S]*?\*/",
         "line_comment": "//",
@@ -796,7 +810,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "ruby": {
         "extensions": [".rb"],
-        "symbol_pattern": r"^\s*(?:def|class|module)\s+([a-zA-Z_]\w*)",
+        "symbol_pattern": r"^\s*def\s+(?:[a-zA-Z_]\w*\.)?([a-zA-Z_]\w*[?!=]?)|^\s*(?:class|module)\s+([A-Z]\w*)",
         "keywords": r"\b(BEGIN|END|alias|and|begin|break|case|class|def|defined|do|else|elsif|end|ensure|false|for|if|in|module|next|nil|not|or|redo|rescue|retry|return|self|super|then|true|undef|unless|until|when|while|yield|__FILE__|__LINE__)\b",
         "comments": r"#.*",
         "line_comment": "#",
@@ -805,7 +819,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "php": {
         "extensions": [".php"],
-        "symbol_pattern": r"^\s*(?:function|class|trait|interface)\s+([a-zA-Z_]\w*)",
+        "symbol_pattern": r"^\s*(?:public|private|protected|static|abstract|final|async|\s)*function\s+&?([a-zA-Z_]\w*)|^\s*(?:abstract\s+|final\s+|readonly\s+)*(?:class|trait|interface|enum)\s+([a-zA-Z_]\w*)",
         "keywords": r"\b(abstract|and|array|as|break|case|catch|class|clone|const|continue|declare|default|die|do|echo|else|elseif|empty|enddeclare|endfor|endforeach|endif|endswitch|endwhile|eval|exit|extends|final|for|foreach|function|global|if|implements|include|include_once|instanceof|interface|isset|list|namespace|new|or|print|private|protected|public|require|require_once|return|static|switch|throw|try|unset|use|var|while|xor|__FILE__|__LINE__|__DIR__|__FUNCTION__|__CLASS__|__METHOD__|__NAMESPACE__)\b",
         "comments": r"//.*|#.*|/\*[\s\S]*?\*/",
         "line_comment": "//",
@@ -814,7 +828,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "typescript": {
         "extensions": [".ts", ".tsx", ".mts", ".cts"],
-        "symbol_pattern": r"^\s*(?:export\s+)?(?:abstract\s+)?(?:async\s+)?(?:function|class|interface|enum|type)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)",
+        "symbol_pattern": r"^\s*(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function\*?|class|interface|enum|namespace)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)|^\s*(?:export\s+)?(?:declare\s+)?type\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*(?:<[^>]*>)?\s*=|^\s*(?:export\s+)?(?:const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[a-zA-Z_$][a-zA-Z0-9_$]*)\s*=>",
         "keywords": r"\b(break|case|catch|class|const|continue|debugger|default|delete|do|else|enum|export|extends|false|finally|for|function|if|import|in|instanceof|new|null|return|super|switch|this|throw|true|try|typeof|var|void|while|with|as|implements|interface|let|package|private|protected|public|static|yield|any|boolean|constructor|declare|get|module|require|number|set|string|symbol|type|from|of)\b",
         "comments": r"//.*|/\*[\s\S]*?\*/",
         "line_comment": "//",
@@ -823,6 +837,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "shell": {
         "extensions": [".sh", ".bash", ".zsh"],
+        "symbol_pattern": r"^\s*function\s+([a-zA-Z_][\w-]*)\s*(?:\(\))?\s*\{?|^\s*([a-zA-Z_][\w-]*)\s*\(\)\s*\{",
         "keywords": r"\b(if|then|else|elif|fi|case|esac|for|select|while|until|do|done|in|function|time|coproc|true|false|echo|read|unset|export|declare|let|eval|exec|set|shift|trap|exit|return|break|continue)\b",
         "comments": r"#.*",
         "line_comment": "#",
@@ -838,6 +853,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "lua": {
         "extensions": [".lua"],
+        "symbol_pattern": r"^\s*(?:local\s+function\s+|function\s+(?:[a-zA-Z_]\w*[.:])+)([a-zA-Z_]\w*)|^\s*(?:local\s+)?function\s+([a-zA-Z_]\w*)|^\s*(?:local\s+)?([a-zA-Z_]\w*)\s*=\s*function\b",
         "keywords": r"\b(and|break|do|else|elseif|end|false|for|function|if|in|local|nil|not|or|repeat|return|then|true|until|while)\b",
         "comments": r"--.*",
         "line_comment": "--",
@@ -846,6 +862,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "perl": {
         "extensions": [".pl", ".pm"],
+        "symbol_pattern": r"^\s*sub\s+([a-zA-Z_]\w*)|^\s*package\s+([\w:]+)",
         "keywords": r"\b(my|our|local|sub|if|else|elsif|for|foreach|while|until|use|require|package|print|say)\b",
         "comments": r"#.*",
         "line_comment": "#",
@@ -854,6 +871,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "kotlin": {
         "extensions": [".kt", ".kts"],
+        "symbol_pattern": r"^\s*(?:public|private|protected|internal|open|final|override|suspend|inline|\s)*fun\s+(?:<[^>]*>\s*)?(?:[a-zA-Z_]\w*\.)?([a-zA-Z_]\w*)|^\s*(?:data\s+|sealed\s+|open\s+|abstract\s+)*(?:class|interface|object|enum\s+class)\s+([a-zA-Z_]\w*)",
         "keywords": r"\b(fun|val|var|if|else|when|for|while|return|class|interface|package|import|true|false|null|object|is|in)\b",
         "comments": r"//.*|/\*[\s\S]*?\*/",
         "line_comment": "//",
@@ -862,6 +880,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "swift": {
         "extensions": [".swift"],
+        "symbol_pattern": r"^\s*(?:public|private|internal|fileprivate|open|final|static|class|override|\s)*func\s+([a-zA-Z_]\w*)|^\s*(?:public|private|internal|fileprivate|open|final|\s)*(?:class|struct|enum|protocol|extension|actor)\s+([a-zA-Z_]\w*)",
         "keywords": r"\b(let|var|func|if|else|for|in|while|switch|case|return|class|struct|enum|protocol|import|true|false|nil|public|private|internal|fileprivate|open)\b",
         "comments": r"//.*|/\*[\s\S]*?\*/",
         "line_comment": "//",
@@ -870,6 +889,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "dart": {
         "extensions": [".dart"],
+        "symbol_pattern": r"^\s*(?:abstract\s+|final\s+|sealed\s+|base\s+|interface\s+|mixin\s+)*(?:class|enum|extension|mixin)\s+([a-zA-Z_]\w*)|^\s*(?:static\s+)?[\w<>\[\]?]+\s+([a-zA-Z_]\w*)\s*\([^;{}]*\)\s*(?:async\s*)?(?:\{.*|=>.*)?$",
         "keywords": r"\b(var|final|const|if|else|for|in|while|do|switch|case|break|continue|return|void|import|as|show|hide|true|false|null|class|extends|with|implements|enum|mixin)\b",
         "comments": r"//.*|/\*[\s\S]*?\*/",
         "line_comment": "//",
@@ -878,6 +898,7 @@ DEFAULT_SYNTAX_RULES = {
     },
     "elixir": {
         "extensions": [".ex", ".exs"],
+        "symbol_pattern": r"^\s*(?:defp?|defmodule|defprotocol|defimpl)\s+(?:[A-Z][\w.]*\.)?([a-zA-Z_]\w*[?!=]?)",
         "keywords": r"\b(def|defmodule|defp|if|else|case|cond|fn|end|true|false|nil|do|require|alias|import|use|with)\b|:\w+",
         "comments": r"#.*",
         "line_comment": "#",
@@ -3340,7 +3361,17 @@ class Editor(EditorDrawMixin):
         self.explorer_width = self.config.get("explorer_width", 25)
         self.terminal_height = self.config.get("terminal_height", 10)
         
-        self.active_pane = 'editor' 
+        self.active_pane = 'editor'
+
+        # 左右分割 (エディタペイン2枚)。split_active_pane が
+        # フォーカス中のペイン (0=左, 1=右) で、アクティブペインの
+        # タブは常に current_tab。非アクティブペインはタブと
+        # ビュー (カーソル/スクロール) をここに保持する。
+        # 分割状態はセッションに保存しない。
+        self.split_enabled = False
+        self.split_active_pane = 0
+        self._split_tabs = [None, None]
+        self._split_views = [None, None]
         
         self.explorer = FileExplorer(self, ".")
         # 使わない設定ではシェルを起動しない (初回表示時に起動)
@@ -3416,6 +3447,9 @@ class Editor(EditorDrawMixin):
             'q': self._command_close,
             'quit': self._command_quit,
             'qa': self._command_quit,
+            'quitall': self._command_quit,
+            'qall': self._command_quit,
+            'exit': self._command_quit,
             'new': self._command_new,
             'set': self._command_set,
             'diff': self.show_diff,
@@ -3452,6 +3486,12 @@ class Editor(EditorDrawMixin):
             'moveleft': self._command_moveleft,
             'moveright': self._command_moveright,
             'minimap': self._command_minimap,
+            'tablayout': self._command_tablayout,
+            'vsplit': self._command_vsplit,
+            'split': self._command_vsplit,
+            'splitclose': self._command_splitclose,
+            'only': self._command_only,
+            'pane': self._command_pane,
             'blame': self._command_blame,
             'upgrade': self._command_upgrade,
             'grep': self._command_grep,
@@ -3909,6 +3949,29 @@ class Editor(EditorDrawMixin):
                 # 透過端末でロゴ周りだけ黒矩形にならないようにする。
                 # 行番号ペア (3) は linenum_bg の設定次第で背景色が付く。
                 curses.init_pair(29, self._get_color(c["linenum_text"]), -1)
+
+                # カーソル行: 背景だけ差し替え、シンタックスの
+                # 前景色は保つため前景色ごとにペアを用意する。
+                # 選択 (4) / 検索 (20, 21) / 全角空白 (9) は
+                # 描画順で後から上書きされるので競合しない。
+                cursor_bg = self._get_color(
+                    c.get("cursor_line_bg", "BLUE"))
+                curses.init_pair(30, self._get_color(
+                    c.get("cursor_line_text", "WHITE")), cursor_bg)
+                curses.init_pair(31, self._get_color(
+                    c.get("keyword", "YELLOW")), cursor_bg)
+                curses.init_pair(32, self._get_color(
+                    c.get("string", "GREEN")), cursor_bg)
+                curses.init_pair(33, self._get_color(
+                    c.get("comment", "MAGENTA")), cursor_bg)
+                curses.init_pair(34, self._get_color(
+                    c.get("number", "BLUE")), cursor_bg)
+                curses.init_pair(35, self._get_color(
+                    c["linenum_text"]), cursor_bg)
+                curses.init_pair(36, self._get_color(
+                    c.get("diff_add", "GREEN")), cursor_bg)
+                curses.init_pair(37, self._get_color(
+                    c.get("diff_remove", "RED")), cursor_bg)
 
             except curses.error:
                 pass
@@ -7339,16 +7402,20 @@ class Editor(EditorDrawMixin):
         height = getattr(self, "height", 24)
         search = bool(getattr(self, "tabs", None)
                       and getattr(self, "search_mode", False))
+        # 垂直タブが効いている間は上部タブバーの行を取らない。
+        # 狭くて垂直にできない端末では _vertical_tab_width() が
+        # 0 を返すので、従来の水平タブバーに戻る。
+        tab_h = 0 if self._vertical_tab_width() > 0 else 1
         if height <= 2:
             return 0, 0, 0
         if height == 3:
-            return (0, 0, 0) if search else (1, 0, 0)
+            return (0, 0, 0) if search else (tab_h, 0, 0)
         if height <= 5:
-            return 1, 0, 0
+            return tab_h, 0, 0
         if height <= 8:
-            return 1, 1, 0
+            return tab_h, 1, 0
         breadcrumb = 1 if self.config.get("show_breadcrumb", True) else 0
-        return 1, 1, breadcrumb
+        return tab_h, 1, breadcrumb
 
     def _bottom_reserved(self):
         # ステータス行 + メニュー/検索UI の行数。小さい端末では
@@ -7368,10 +7435,20 @@ class Editor(EditorDrawMixin):
         合計が画面幅ちょうどになり、空白帯ができないよう共通化する。"""
         if not self.show_explorer:
             return 0
-        available = self.width - self._minimap_width() - 20
+        # 分割中は左右ペインが入る幅を編集領域に残し、
+        # エクスプローラー側を縮める (分割が消えないように)。
+        # そもそも分割が入らない狭さでは通常の予約に戻し、
+        # エクスプローラーに編集領域を食わせない。
+        base = self.width - self._vertical_tab_width() \
+            - self._minimap_width()
+        reserve = 41 if getattr(self, "split_enabled", False) \
+            and base >= 41 else 20
+        available = self.width - self._vertical_tab_width() \
+            - self._minimap_width() - reserve
         if available <= 0:
             # 狭い端末では編集領域を最低限残してエクスプローラーを縮める
-            available = max(0, self.width - self._minimap_width() - 10)
+            available = max(0, self.width - self._vertical_tab_width()
+                            - self._minimap_width() - 10)
         return max(0, min(self.explorer_width, available))
 
     def _terminal_effective_height(self, total_h):
@@ -7381,14 +7458,49 @@ class Editor(EditorDrawMixin):
         # (1行だけのターミナルがフッターに重なるのを防ぐ)。
         return max(0, min(self.terminal_height, total_h - 5))
 
-    def get_edit_rect(self):
+    def _get_edit_area_rect(self):
+        """分割前の編集領域全体 (垂直タブ/エクスプローラー/
+        ミニマップ/ターミナルを除いた矩形)。"""
         y = sum(self._chrome_heights())
-        x = 0
+        x = self._vertical_tab_width()
         h = self.height - y - self._bottom_reserved()
         h -= self._terminal_effective_height(h)
-        w = self.width - self._explorer_effective_width() \
+        w = self.width - x - self._explorer_effective_width() \
             - self._minimap_width()
         return y, x, max(1, h), max(1, w)
+
+    def _split_pane_rects(self):
+        """分割が実際に描ける場合の [左, 右] ペイン矩形。
+
+        分割OFF・全画面ペイン・狭い端末では None (単一ペイン
+        表示にフォールバックし、分割状態自体は保持する)。
+        各矩形はタイトル行を含む。
+        """
+        if not getattr(self, "split_enabled", False):
+            return None
+        if getattr(self, "active_pane", "editor") in (
+                "plugin_manager", "settings_manager",
+                "keybinding_settings", "full_screen_explorer",
+                "asset_selector", "template_selector"):
+            return None
+        rects = split_pane_rects(self._get_edit_area_rect())
+        if rects is None:
+            return None
+        self._split_sync()
+        return rects
+
+    def get_edit_rect(self):
+        """アクティブペインの本文矩形 (分割時はタイトル行を除く)。
+
+        カーソル可視化・補完ポップアップ・括弧ハイライト・
+        ハードウェアカーソル配置はすべてこれを使うので、
+        分割中もアクティブペイン内に収まる。
+        """
+        rects = self._split_pane_rects()
+        if not rects:
+            return self._get_edit_area_rect()
+        y, x, h, w = rects[self.split_active_pane]
+        return y + 1, x, max(1, h - 1), w
 
     def get_explorer_rect(self):
         if not self.show_explorer:
@@ -7403,14 +7515,15 @@ class Editor(EditorDrawMixin):
     def get_terminal_rect(self):
         if not self.show_terminal:
             return 0, 0, 0, 0
-        edit_y, _, edit_h, _ = self.get_edit_rect()
+        edit_y, _, edit_h, _ = self._get_edit_area_rect()
         y = edit_y + edit_h
-        # ミニマップは編集領域の横だけ。ターミナルは全幅にして
-        # 右側に空白帯を作らない。
-        w = max(1, self.width)
+        # ミニマップは編集領域の横だけ。ターミナルは (垂直タブ列を
+        # 除いて) 全幅にして右側に空白帯を作らない。
+        x = self._vertical_tab_width()
+        w = max(1, self.width - x)
         total_h = self.height - edit_y - self._bottom_reserved()
         h = self._terminal_effective_height(total_h)
-        return y, 0, h, w
+        return y, x, h, w
 
     def get_edit_height(self):
         _, _, h, _ = self.get_edit_rect()
@@ -8502,7 +8615,8 @@ class Editor(EditorDrawMixin):
         self.terminal.write_input(cmd + "\n")
 
     # 引数をファイルパスとして補完するコマンド
-    _COMPLETION_FILE_COMMANDS = frozenset({"open", "o", "saveas", "macro", "openall"})
+    _COMPLETION_FILE_COMMANDS = frozenset(
+        {"open", "o", "saveas", "macro", "openall", "vsplit", "split"})
 
     def enter_command_mode(self):
         """コマンド入力モードを開始する"""
@@ -8662,10 +8776,10 @@ class Editor(EditorDrawMixin):
         rest = stripped[len(cmd):].strip()
         # ファイル名を取るコマンドは、空白入りパスをそのまま1引数として渡す
         if cmd in ('open', 'o', 'saveas', 'macro', 'grep', 'openall',
-                   'find', 'replace', 'replaceall'):
+                   'find', 'replace', 'replaceall', 'vsplit', 'split'):
             args = [rest] if rest else []
             # 検索系は引用符を引数解釈側で処理するのでここでは剥がさない
-            if (cmd in ('open', 'o', 'saveas', 'macro')
+            if (cmd in ('open', 'o', 'saveas', 'macro', 'vsplit', 'split')
                     and len(args) == 1 and len(args[0]) >= 2
                     and args[0][0] == args[0][-1]
                     and args[0][0] in ('"', "'")):
@@ -9156,27 +9270,70 @@ class Editor(EditorDrawMixin):
         self.set_status(
             f"Deleted comments from {count} lines.", timeout=3)
 
+    def quit_editor(self):
+        """エディタ全体を終了する。終了したら True、中止なら False。
+
+        タブを1つずつ閉じるのではなく、未保存・ピン留めを最初に
+        まとめて確認する。途中でキャンセルしてもタブは減らない
+        (保存済みになったタブの変更だけが残る)。
+        """
+        tabs = list(getattr(self, "tabs", []) or [])
+        unsaved = [i for i, tab in enumerate(tabs)
+                   if getattr(tab, "modified", False)
+                   and not getattr(tab, "read_only", False)]
+        pinned = sum(1 for tab in tabs if getattr(tab, "pinned", False))
+        if unsaved:
+            note = f", {pinned} pinned" if pinned else ""
+            answer = self._prompt_for_confirmation(
+                f"Quit editor: {len(unsaved)} unsaved tab(s){note}. "
+                "Save all and quit? (y/n/Esc)")
+            if answer is None:
+                self.set_status("Cancelled.", timeout=2)
+                return False
+            if answer:
+                if not self._save_all_tabs(unsaved):
+                    return False
+            elif not self._prompt_for_confirmation(
+                    "Discard unsaved changes and quit? (y/n/Esc)"):
+                self.set_status("Cancelled.", timeout=2)
+                return False
+        elif pinned:
+            if not self._prompt_for_confirmation(
+                    f"Quit editor: {pinned} pinned tab(s). "
+                    "Quit anyway? (y/n/Esc)"):
+                self.set_status("Cancelled.", timeout=2)
+                return False
+        # 閉じたタブが次回起動時に蘇らないよう、空のセッションを
+        # 保存してから終了する (最後のタブを閉じた場合と同じ)。
+        self.tabs = []
+        self.active_tab_idx = 0
+        self.split_enabled = False
+        self._split_tabs = [None, None]
+        self._split_views = [None, None]
+        self._save_session_now()
+        self.should_exit = True
+        return True
+
+    def _save_all_tabs(self, indices):
+        """指定タブを順に保存する。失敗・中止で False (タブは残る)。"""
+        original = self.active_tab_idx
+        try:
+            for idx in indices:
+                self._activate_tab(idx)
+                if not self.save_file():
+                    self.set_status(
+                        "Save failed. Editor kept open.", timeout=3)
+                    return False
+            return True
+        finally:
+            if getattr(self, "tabs", None):
+                self._activate_tab(original)
+
     def _command_quit(self, *args):
-        """'quit'コマンド: エディタを終了する"""
+        """'quit'/'quitall'コマンド: エディタ全体を終了する"""
         if self._reject_extra_args(args, "quit"):
             return
-        # Loop until all tabs are closed or the user cancels.
-        while self.tabs:
-            result = self.close_current_tab()
-
-            if result is None:
-                # User cancelled the save prompt. Abort quitting.
-                break
-
-            if result is True:
-                # This was the last tab, editor should exit.
-                self.should_exit = True
-                break
-            
-            # if result is False, a tab was closed, but more remain.
-            # The loop will continue.
-        # 終了/中止時点のタブ構成をセッションへ反映する
-        self._save_session_now()
+        self.quit_editor()
 
     def _command_new(self, *args):
         """'new'コマンド: 新しい空のタブを作成"""
@@ -9314,7 +9471,9 @@ class Editor(EditorDrawMixin):
             manager.sync_values()
         self.set_status(f"Set {key} = {new_value}", timeout=3)
         if key in ("tab_width", "explorer_width", "terminal_height",
-                   "show_minimap", "minimap_width", "show_breadcrumb",
+                   "show_minimap", "minimap_width", "tab_layout",
+                   "vertical_tab_width", "show_breadcrumb",
+                   "highlight_cursor_line", "show_current_function",
                    "show_relative_linenum", "explorer_icon_theme",
                    "explorer_show_details", "show_explorer_default",
                    "show_terminal_default", "vim_mode"):
@@ -10353,6 +10512,13 @@ class Editor(EditorDrawMixin):
             return True
         if self.active_pane != 'editor':
             return True  # 消費して捨てる
+        if char == "|":
+            self.switch_split_pane()
+            return True
+        if char in ("x", "X"):
+            # Ctrl+X (タブを閉じる) に対して Alt+X はエディタ終了
+            self.quit_editor()
+            return True
         if getattr(self, "vim_mode", False) \
                 and getattr(self, "vim_state", "insert") != 'insert':
             return True
@@ -10922,6 +11088,74 @@ class Editor(EditorDrawMixin):
             return
         self._move_current_tab(new_index)
 
+    # --- 垂直タブ ---
+    def _vertical_tab_width(self):
+        """左側垂直タブ列の実効幅。水平レイアウトでは 0。
+
+        tab_layout が "vertical" でも、編集領域を最低20列残して
+        8列確保できない狭い端末では 0 を返し、水平タブバーに
+        フォールバックする。全画面ペイン (設定/プラグイン/
+        フルスクリーンエクスプローラー/セレクタ) でも 0。
+        幅は vertical_tab_width 設定 (8〜40) を画面幅の1/3で
+        頭打ちにしたもの。
+        """
+        config = getattr(self, "config", None) or {}
+        if config.get("tab_layout", "horizontal") != "vertical":
+            return 0
+        if getattr(self, "active_pane", "editor") in (
+                "plugin_manager", "settings_manager",
+                "keybinding_settings", "full_screen_explorer",
+                "asset_selector", "template_selector"):
+            return 0
+        width = config.get("vertical_tab_width", 20)
+        if isinstance(width, bool) or not isinstance(width, int):
+            try:
+                width = int(width)
+            except (TypeError, ValueError):
+                width = 20
+        width = clamp_config_value("vertical_tab_width", width)
+        terminal_width = getattr(self, "width", 80)
+        effective = min(width, max(0, terminal_width // 3))
+        # ミニマップと合わせて編集領域を最低20列残す
+        effective = min(
+            effective,
+            terminal_width - self._minimap_width() - 20)
+        if effective < 8:
+            return 0
+        return effective
+
+    def _command_tablayout(self, layout=None, *args):
+        """'tablayout'コマンド: タブ配置を切り替える。
+
+        引数なしで horizontal/vertical をトグルし、
+        :tablayout vertical のように直接指定もできる。
+        切替は setting.json に保存される。
+        """
+        if args:
+            self.set_status(
+                "Usage: tablayout [horizontal|vertical]", timeout=3)
+            return
+        current = self.config.get("tab_layout", "horizontal")
+        if layout is None:
+            new_layout = "horizontal" if current == "vertical" \
+                else "vertical"
+        elif layout in ("horizontal", "vertical"):
+            new_layout = layout
+        else:
+            self.set_status(
+                "Usage: tablayout [horizontal|vertical]", timeout=3)
+            return
+        self.config["tab_layout"] = new_layout
+        self._update_and_save_user_config({"tab_layout": new_layout})
+        if new_layout == "vertical" and self._vertical_tab_width() == 0:
+            self.set_status(
+                "Tab layout: vertical "
+                "(terminal too narrow, showing horizontal for now).",
+                timeout=4)
+        else:
+            self.set_status(f"Tab layout: {new_layout}.", timeout=2)
+        self._ensure_cursor_visible()
+
     # --- ミニマップ ---
     def _minimap_width(self):
         """ミニマップの実効幅。表示しない場合は 0。
@@ -10960,6 +11194,246 @@ class Editor(EditorDrawMixin):
             {"show_minimap": bool(self.config["show_minimap"])})
         self.set_status(f"Minimap {'on' if self.config['show_minimap'] else 'off'}.", timeout=2)
         self._ensure_cursor_visible()
+
+    # --- 左右分割 ---
+    def _capture_pane_view(self, tab):
+        """ペインのビュー (カーソル/スクロール/マーク) を控える。"""
+        return {
+            "cursor_y": getattr(tab, "cursor_y", 0),
+            "cursor_x": getattr(tab, "cursor_x", 0),
+            "scroll_offset": getattr(tab, "scroll_offset", 0),
+            "col_offset": getattr(tab, "col_offset", 0),
+            "desired_x": getattr(tab, "desired_x", 0),
+            "mark_pos": getattr(tab, "mark_pos", None),
+        }
+
+    def _apply_pane_view(self, tab, view):
+        """控えたビューをタブへ戻す (バッファ範囲にクランプ)。"""
+        if not view:
+            return
+        lines = tab.buffer.lines or [""]
+        tab.cursor_y = max(0, min(view.get("cursor_y", 0),
+                                  len(lines) - 1))
+        tab.cursor_x = max(0, min(view.get("cursor_x", 0),
+                                  len(lines[tab.cursor_y])))
+        tab.scroll_offset = max(0, min(view.get("scroll_offset", 0),
+                                       len(lines) - 1))
+        tab.col_offset = max(0, view.get("col_offset", 0))
+        tab.desired_x = max(0, view.get("desired_x", 0))
+        tab.mark_pos = view.get("mark_pos")
+
+    def _split_sync(self):
+        """分割状態を現在のタブ構成に合わせる。
+
+        アクティブペインのタブは常に current_tab (タブ切替・
+        ファイルを開く等はアクティブペインに反映される)。
+        非アクティブペインのタブが閉じられていたら現在の
+        タブに寄せる。分割OFFなら何もしない。
+        """
+        if not getattr(self, "split_enabled", False):
+            return False
+        tabs = getattr(self, "tabs", None)
+        if not tabs:
+            return False
+        if not isinstance(getattr(self, "_split_tabs", None), list) \
+                or len(self._split_tabs) != 2:
+            self._split_tabs = [None, None]
+        if not isinstance(getattr(self, "_split_views", None), list) \
+                or len(self._split_views) != 2:
+            self._split_views = [None, None]
+        self.split_active_pane = getattr(
+            self, "split_active_pane", 0)
+        if self.split_active_pane not in (0, 1):
+            self.split_active_pane = 0
+        current = self.current_tab
+        self._split_tabs[self.split_active_pane] = current
+        other = 1 - self.split_active_pane
+        if not any(tab is self._split_tabs[other] for tab in tabs):
+            self._split_tabs[other] = current
+            self._split_views[other] = self._capture_pane_view(current)
+        return True
+
+    def _split_status_suffix(self):
+        if self._split_pane_rects() is None:
+            return " (terminal too narrow; split hidden for now)"
+        return ""
+
+    def switch_split_pane(self, target=None):
+        """反対側のペインへフォーカスを移す。成功したら True。
+
+        同じタブが両ペインにある場合も、ペインごとに控えた
+        カーソル/スクロールを入れ替えるので独立に編集できる。
+        """
+        if not getattr(self, "split_enabled", False):
+            self.set_status(
+                "Split is off. Use :vsplit to split.", timeout=3)
+            return False
+        self._split_sync()
+        active = self.split_active_pane
+        if target is None:
+            target = 1 - active
+        if target not in (0, 1) or target == active:
+            return False
+        # 現在ペインのビューを控えてから切り替える
+        self._split_views[active] = self._capture_pane_view(
+            self.current_tab)
+        self._clear_suggestions(self.current_tab)
+        self._clear_snippet_selection(self.current_tab)
+        self.split_active_pane = target
+        target_tab = self._split_tabs[target]
+        index = next((i for i, tab in enumerate(self.tabs)
+                      if tab is target_tab), self.active_tab_idx)
+        if index != self.active_tab_idx:
+            self._activate_tab(index)
+        self._apply_pane_view(self.current_tab,
+                              self._split_views[target])
+        self._clear_suggestions(self.current_tab)
+        self._clear_snippet_selection(self.current_tab)
+        self._ensure_cursor_visible()
+        name = os.path.basename(self.filename) \
+            if self.filename else "untitled"
+        self.set_status(
+            f"Pane {'left' if target == 0 else 'right'}: {name}"
+            + self._split_status_suffix(), timeout=2)
+        return True
+
+    def _command_pane(self, where=None, *args):
+        """'pane'コマンド: ペイン移動 (:pane [left|right])。"""
+        if args or where not in (None, "left", "right"):
+            self.set_status("Usage: pane [left|right]", timeout=3)
+            return
+        target = {"left": 0, "right": 1}.get(where)
+        self.switch_split_pane(target)
+
+    def _command_vsplit(self, arg=None, *args):
+        """'vsplit'/'split'コマンド: 左右2分割する。
+
+        引数なし: 次のタブ (なければ同じタブ) を右ペインに出す。
+        数字: その番号のタブ。ファイル名: 開いて右ペインに出す
+        (空白入りパス可、数字だけのファイル名は ./2 のように)。
+        既に分割中なら反対ペインへ出し、引数なしはペイン移動。
+        フォーカスは新しいペインへ移る。分割状態はセッションに
+        保存しない。
+        """
+        if args:
+            self.set_status("Usage: vsplit [tab-number|file]",
+                            timeout=3)
+            return
+        if arg is not None:
+            arg = arg.strip() or None
+        was_split = bool(getattr(self, "split_enabled", False))
+        if was_split:
+            self._split_sync()
+        if arg is None and was_split:
+            self.switch_split_pane()
+            return
+        prev_tab = self.current_tab
+        prev_view = self._capture_pane_view(prev_tab)
+        prev_pane = self.split_active_pane if was_split else 0
+
+        if arg is None:
+            if len(self.tabs) > 1:
+                target = self.tabs[
+                    (self.active_tab_idx + 1) % len(self.tabs)]
+            else:
+                target = prev_tab
+        elif arg.isdigit():
+            number = int(arg)
+            if not 1 <= number <= len(self.tabs):
+                self.set_status(
+                    f"vsplit: no tab {number} "
+                    f"(1-{len(self.tabs)}).", timeout=3)
+                return
+            target = self.tabs[number - 1]
+        else:
+            # ファイルを開く (既存タブならそのタブへ切替)。
+            # 空の無名タブが差し替えで消えた場合は左ペインも
+            # 開いたタブに寄せる。
+            if not self._command_open(arg):
+                return
+            target = self.current_tab
+            if not any(tab is prev_tab for tab in self.tabs):
+                prev_tab = target
+                prev_view = self._capture_pane_view(target)
+
+        if was_split:
+            other = 1 - prev_pane
+            self._split_tabs[prev_pane] = prev_tab
+            self._split_views[prev_pane] = prev_view
+            self._split_tabs[other] = target
+            self._split_views[other] = (
+                dict(prev_view) if target is prev_tab
+                else self._capture_pane_view(target))
+            if self.current_tab is target:
+                # ファイルを開いた直後は既に target が現在タブ
+                self.split_active_pane = other
+                self._apply_pane_view(target,
+                                      self._split_views[other])
+                self._ensure_cursor_visible()
+            else:
+                self.switch_split_pane(other)
+                return
+        else:
+            self.split_enabled = True
+            self.split_active_pane = 1
+            self._split_tabs = [prev_tab, target]
+            self._split_views = [
+                prev_view,
+                dict(prev_view) if target is prev_tab
+                else self._capture_pane_view(target)]
+            if target is not prev_tab:
+                index = next(i for i, tab in enumerate(self.tabs)
+                             if tab is target)
+                self._activate_tab(index)
+            self._apply_pane_view(self.current_tab,
+                                  self._split_views[1])
+            self._ensure_cursor_visible()
+        name = os.path.basename(target.filename) \
+            if target.filename else "untitled"
+        self.set_status(
+            f"Split: right pane shows {name}. "
+            "Ctrl+\\ switches panes."
+            + self._split_status_suffix(), timeout=3)
+
+    def _close_split(self, keep_active):
+        """分割を閉じて単一ペインに戻す (タブは閉じない)。"""
+        if not getattr(self, "split_enabled", False):
+            self.set_status("Split is off.", timeout=2)
+            return False
+        self._split_sync()
+        active = self.split_active_pane
+        if keep_active:
+            keep_tab = self.current_tab
+            keep_view = self._capture_pane_view(keep_tab)
+        else:
+            keep_tab = self._split_tabs[1 - active]
+            keep_view = self._split_views[1 - active] \
+                or self._capture_pane_view(keep_tab)
+        if not any(tab is keep_tab for tab in self.tabs):
+            keep_tab = self.current_tab
+            keep_view = self._capture_pane_view(keep_tab)
+        self.split_enabled = False
+        self.split_active_pane = 0
+        self._split_tabs = [None, None]
+        self._split_views = [None, None]
+        index = next(i for i, tab in enumerate(self.tabs)
+                     if tab is keep_tab)
+        if index != self.active_tab_idx:
+            self._activate_tab(index)
+        self._apply_pane_view(self.current_tab, keep_view)
+        self._ensure_cursor_visible()
+        self.set_status("Split closed.", timeout=2)
+        return True
+
+    def _command_splitclose(self, *args):
+        """'splitclose'コマンド: アクティブペインを閉じる。"""
+        if not self._reject_extra_args(args, "splitclose"):
+            self._close_split(keep_active=False)
+
+    def _command_only(self, *args):
+        """'only'コマンド: アクティブペインだけ残す。"""
+        if not self._reject_extra_args(args, "only"):
+            self._close_split(keep_active=True)
 
     # --- Git blame ---
     def _command_blame(self, *args):
@@ -11238,6 +11712,9 @@ class Editor(EditorDrawMixin):
             return 'terminal'
         if pane != 'editor':
             return None
+        if key_code == CTRL_BACKSLASH or key_code == getattr(
+                curses, "KEY_F6", -999):
+            return 'split_pane'
         return {
             CTRL_T: 'template',
             CTRL_B: 'build',
@@ -11525,6 +12002,9 @@ class Editor(EditorDrawMixin):
                 continue
             elif global_action == 'next_tab':
                 self.next_tab()
+                continue
+            elif global_action == 'split_pane':
+                self.switch_split_pane()
                 continue
 
             

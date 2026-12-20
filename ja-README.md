@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/caffee?period=total&units=INTERNATIONAL_SYSTEM&left_color=GRAY&right_color=GREEN&left_text=TotalDownloads)](https://pepy.tech/projects/caffee)
 
-PyPIのダウンロード数が2万を超えました。使ってくれている人、ありがとうございます。
+PyPIのダウンロード数が3万を超えました。使ってくれている人、ありがとうございます。
 
 [English](README.md) | [技術仕様書](TECHNICAL_ja.md) | [プラグイン開発](PLUGINS_ja.md) | [Nuitkaによる高速化](Nuitka_Step.md) | [PATHのセットアップ](Setup_PATH.md)
 
@@ -44,15 +44,17 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 - **Git** — ブランチ名とファイル状態（`~` 変更あり、`+` 新規）が表示され、`Ctrl+D` で現在のファイルの差分、`:blame` で行ごとのblameを読み取り専用タブに開けます（タブバーでは `blame:<ファイル名>` と表示されるので、元のファイルと見分けがつきます。差分/CSV/AIのタブも同様に `diff:` / `csv:` / `ai:` が付きます）。
 - **セッション復元** — スタート画面の `[^R] Restore Session` で、前回のタブ・カーソル位置・ピン状態を戻せます（エディタ内では `:restore`）。復元は今のタブへのマージなので、未保存のタブが消えることはありません。configの `session_restore` は `true`（デフォルト、スタート画面で選択）、`"auto"`（ファイル指定なしの起動時に自動復元）、`false`（保存も復元もしない）。
 - **ディレクトリをまとめて開く** — `:openall` でカレントディレクトリのファイル全部をタブで開きます（`:openall <dir>` で別のディレクトリ、`-r` で再帰）。隠しファイル、`.env*`、バイナリ、シンボリックリンク、1MB超のファイルは除外。再帰時は `node_modules` 等も除きます。既に開いているファイルは重複させず、50件を超える時は確認します（上限500件・合計32MB、超えたら開きません）。`-r` の長い形式は `--recursive` です。ファイルエクスプローラー（サイドでもフルスクリーンでも）では `A` が再帰なし版で、ディレクトリを選択していればその中を、ファイルを選択していれば今表示しているファイル全部を開けます（検索で絞り込み中は表示中の分だけ）。`..` や `.git` 等の除外ディレクトリ、シンボリックリンクのディレクトリでは開けません。1件以上開けばエディタへ移り、開けるものがない時やキャンセルした時はエクスプローラーに留まります。
-- **タブまわり** — `:pin` でピン留め（閉じるときに確認が入ります）、`:tabmove <位置>` / `:moveleft` / `:moveright` で並び替え。最近開いたファイルはスタート画面と `:recent` に出ます。`:ff` はファイル名のあいまい検索で開くやつです。
+- **タブまわり** — `:pin` でピン留め（閉じるときに確認が入ります）、`:tabmove <位置>` / `:moveleft` / `:moveright` で並び替え。最近開いたファイルはスタート画面と `:recent` に出ます。`:ff` はファイル名のあいまい検索で開くやつです。タブは通常上部のバーに出ますが、`:tablayout vertical` で左側に縦並びにできます（切り替えは保存され、`:tablayout` だけでもトグルします）。列の幅は `vertical_tab_width`（デフォルト20、configの範囲は8〜40、画面幅の1/3で頭打ち）で、編集領域を20列残せない狭い端末では上部バーに戻ります。番号・ピン留め `[P]`・未保存 `*`・git状態 `~`/`+` は上部バーと同じ表示で、アクティブタブが見えるよう縦スクロールします。
 - **編集の小物** — `Alt+↑/↓` で行移動、`Alt+Shift+↑/↓` で行複製。括弧とクォートは自動で閉じて、対応する括弧がハイライトされます。ステータスバーには文字数（総数と、選択中は選択範囲分）が出ます。自動保存もありますがデフォルトはOFF（`autosave`、`autosave_interval`）。
+- **画面分割** — `:vsplit`（`:split` でも可）で編集領域を左右2ペインに分け、それぞれ別のタブを表示・編集できます。アクティブペインはタイトルバーの `●` とヘッダーの `[EDT L]` / `[EDT R]` で分かります。引数なしだと右ペインに次のタブ（タブが1つだけなら同じバッファ）、`:vsplit 2` で2番のタブ、`:vsplit file.py` でそのファイルを開いて反対ペインに出します（空白入りパス可。数字だけのファイル名は `./2` のように）。分割中に `:vsplit` だけ打つとペイン移動、`:vsplit <タブ|ファイル>` は反対ペインへ読み込みます。ペイン移動は `Ctrl+\` / `Alt+|` / `F6` / `:pane [left|right]`、`:splitclose` でアクティブペインを閉じ、`:only` でアクティブペインだけ残します（タブ自体は閉じません。タブを閉じるのは従来通り `Ctrl+X` / `:close`）。同じバッファを両ペインに出してもカーソルとスクロールは独立です。タブ切替・ファイルを開く・検索・保存はアクティブペインに対して効きます。エクスプローラーは両ペイン20列を保てるよう縮み、それでも足りない狭い端末では分割表示だけ隠れて（状態は保持）広くなると戻ります。分割状態はセッションに保存されません。
+- **カーソル行と現在の関数** — カーソル行の背景が強調されます（`highlight_cursor_line`、デフォルトON。色は `cursor_line_text` / `cursor_line_bg` で、シンタックスの前景色・検索マッチ・選択範囲が優先されます）。ステータスバーには今いる関数/クラス名が `fn:<名前>` と出るので（`show_current_function`、デフォルトON）、ブレッドクラムを切っても見えます。判定はPython、JavaScript/TypeScript（メソッドやアロー関数含む）、Go、C/C++、Java、Rust、Ruby、PHP、Lua、shellなどに対応しています。
 - **ミニマップ** — `:minimap` で右端に全体の縮小表示。デフォルトOFFで、切り替えは保存されます。`minimap_width` のデフォルトは12（configの範囲は2〜50）ですが、実際の幅は画面幅の1/4で頭打ちで、その上限が2列未満になる狭い端末では表示されません。
 - **Vimモード** — モーダル編集が使えます（configの `vim_mode`、または `:set vim_mode true`）。相対行番号は `Ctrl+U`。
 - **ビルド&実行** — `Ctrl+B` で、未保存なら保存してから、現在のファイルを統合ターミナルで実行します。拡張子ごとの実行コマンドが17言語・22拡張子分あります（C++の `.cpp`/`.cc`、TypeScriptの `.ts`/`.tsx`、シェルの `.sh`/`.bash`、Kotlinの `.kt`/`.kts`、Elixirの `.ex`/`.exs` はそれぞれ同じコマンドです）。プラグインで追加もできます。
 - **マクロとプラグイン** — 小さなマクロ言語CAFFEINE（後述）と、`~/.caffee_setting/plugins/` のPythonプラグイン。
 - **AIコマンド** — `:gemini`、`:openai`、`:claude` でAIに質問できます。コンテキストとして送られるのは選択範囲がある時だけで、選択がなければプロンプトだけが送られます。バッファ全体は送られません。APIキーが要ります。設定の項を参照。
 
-ブレッドクラムバーにはファイルパスと、今いる関数/クラスが出ます。Nerd Fontがあればアイコンもまともに出ます。入っていない場合はインストールを手伝う表示が出ます。
+ブレッドクラムバーにはファイルパスと、今いる関数/クラスが出ます。同じ名前はステータスバーにも `fn:<名前>` と出るので（下の `show_current_function` 参照）、ブレッドクラムを切っても消えません。Nerd Fontがあればアイコンもまともに出ます。入っていない場合はインストールを手伝う表示が出ます。
 
 ### 組み込みスニペットのトリガー一覧
 
@@ -78,7 +80,8 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 | キー | 動作 |
 |------|------|
 | `Ctrl+O` | 保存 |
-| `Ctrl+X` | タブを閉じる / 終了 |
+| `Ctrl+X` | タブを閉じる |
+| `Alt+X` | エディタを終了（未保存・ピン留めタブはまとめて確認） |
 | `Ctrl+S` | 新規タブ / スタート画面 |
 | `Ctrl+L` | 次のタブ |
 | `Ctrl+Z` / `Ctrl+R` | Undo / Redo |
@@ -114,7 +117,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 | `saveas <file>` | | 名前を付けて保存 |
 | `copy` / `paste` | | システムクリップボード |
 | `close` | `q` | タブを閉じる |
-| `quit` | `qa` | 終了（未保存ファイルは確認） |
+| `quit` / `quitall` | `qa` / `qall` / `exit` | エディタを終了。未保存タブは最初にまとめて確認（全部保存 / 全部破棄 / キャンセル。キャンセルしてもタブは減りません） |
 | `new` | | 空のタブを作る |
 | `set <key> [val]` | | 設定変更。例: `set tab_width 2`、`set colors.header_bg RED`。`set <key>` で現在値を表示。リスト/dictの項目は丸ごと設定できません（色は `colors.<名前>` で1つずつ） |
 | `reload` | | setting.json を再読み込み |
@@ -126,6 +129,10 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 | `pin` | | タブのピン留め/解除 |
 | `tabmove <位置>` / `moveleft` / `moveright` | | タブの並び替え |
 | `minimap` | | ミニマップ切り替え |
+| `tablayout [horizontal\|vertical]` | | タブ配置（上部バー/左側の縦並び。引数なしでトグル、保存されます） |
+| `vsplit [タブ番号\|ファイル]` | `split` | 左右2分割（引数なしで次のタブ、分割中ならペイン移動） |
+| `splitclose` / `only` | | アクティブペインを閉じる / アクティブペインだけ残す（タブは閉じません） |
+| `pane [left\|right]` | | 分割ペイン間のフォーカス移動（`Ctrl+\` / `Alt+\|` / `F6` でも可） |
 | `restore` | | 前回セッションを復元 |
 | `openall [-r\|--recursive] [directory]` | | ディレクトリ内のファイル全部をタブで開く |
 | `recent` | | 最近開いたファイルから選ぶ |
@@ -159,6 +166,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
   "enable_predictive_text": true,
   "session_restore": true,
   "show_minimap": false,
+  "tab_layout": "horizontal",
   "snippets": {
     "common": {"my-snip": "hello $0"},
     "python": {"def": "def ${1:name}(${2:args}):\n    $0"}
@@ -187,6 +195,8 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 
 - `session_restore` — `true`（スタート画面で選択）、`"auto"`、`false`。設定画面ではSpaceで manual/auto/off を巡回
 - `show_minimap` / `minimap_width` — ミニマップの表示と幅（デフォルト12、configの範囲は2〜50。ただし実際の幅は画面幅の1/4で頭打ちで、上限が2未満なら表示されません）
+- `highlight_cursor_line` / `show_current_function` — カーソル行の強調とステータスバーの `fn:<名前>` 表示（どちらもデフォルト `true`。`:set highlight_cursor_line false` 等や設定画面で切替）
+- `tab_layout` / `vertical_tab_width` — `"horizontal"`（デフォルト、上部バー）か `"vertical"`（左側に縦並び）。`:tablayout` で切り替えて保存されます。列の幅はデフォルト20（configの範囲は8〜40、画面幅の1/3で頭打ち。狭すぎる端末では上部バーに戻ります）
 - `snippets` — `{"common": {トリガー: 本文}, "<言語>": {...}}`。言語固有の定義がcommonを上書きします
 - `vim_mode` — モーダル編集。`:set vim_mode true` で即時反映
 - `autosave` / `autosave_interval` — デフォルトOFF、間隔は秒
@@ -195,7 +205,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 - `keep_search_highlight` — 検索を閉じた後もハイライトを残す
 - `explorer_show_details` — エクスプローラーでサイズと更新日時を表示
 - `displayed_keybindings` — フッターに出すキー表示（設定画面の `Keybindings...` か、setting.jsonのリストで編集）
-- `colors` — UIの色。`:set colors.header_bg RED` で個別変更できます（設定画面にcolors項目はありません）。保存は設定画面の `^O` か setting.json の直接編集で。上の例は一部だけで、`error_*`、`linenum_*`、`selection_*`、`zenkaku_bg`、`ui_border`、`explorer_dir` / `explorer_file`、`terminal_bg`、`tab_active_*` / `tab_inactive_*`、`breadcrumb_*`、`search_*` / `active_search_highlight_bg` といったキーもあります。書いた分だけデフォルトに重ねて適用されるので、変えたいものだけ書けば大丈夫です。`templates` も同じ仕組みです（組み込みは19件で、例は2件だけ）
+- `colors` — UIの色。`:set colors.header_bg RED` で個別変更できます（設定画面にcolors項目はありません）。保存は設定画面の `^O` か setting.json の直接編集で。上の例は一部だけで、`error_*`、`linenum_*`、`selection_*`、`zenkaku_bg`、`ui_border`、`explorer_dir` / `explorer_file`、`terminal_bg`、`tab_active_*` / `tab_inactive_*`、`breadcrumb_*`、`search_*` / `active_search_highlight_bg`、`cursor_line_text` / `cursor_line_bg` といったキーもあります。書いた分だけデフォルトに重ねて適用されるので、変えたいものだけ書けば大丈夫です。`templates` も同じ仕組みです（組み込みは19件で、例は2件だけ）
 - その他の項目: `backup_subdir`（`"backup"`、`~/.caffee_setting/` の下）、`show_splash` / `start_screen_mode`（どちらも `true`。どちらかを切るとスタート画面自体が出なくなり、フルスクリーンエクスプローラーやプラグイン/設定への入口もなくなります）、`splash_duration`（500ミリ秒。ファイル指定時の非対話スプラッシュ用）、`show_startup_time`（`false`）、`explorer_width`（50）/ `terminal_height`（7）、`explorer_icon_theme`（`"nerd_font"` か `"emoji"`）、`show_explorer_default` / `show_terminal_default`（どちらも `true`）、`show_relative_linenum`（`false`）、`show_breadcrumb`（`true`）、`show_char_count`（`true`）、`snippet_tab_expand`（`true`）
 
 数値項目は安全な範囲に丸められるので、打ち間違えても起動できなくなることはありません。
@@ -285,7 +295,7 @@ ENDIF
 
 配布はpipが主です。手動でコピーする場合は `caffee.py` だけでなく `caffee_*.py` 全部を同じ場所に置いてください。
 
-テストは `tests/` にあります（執筆時点で636件）。バグ修正には回帰テストを付けます。実行は `python -m unittest discover -s tests`。
+テストは `tests/` にあります（執筆時点で691件）。バグ修正には回帰テストを付けます。実行は `python -m unittest discover -s tests`。
 
 ブランチ運用: 作業PRは `develop` 宛て、リリースは `develop` から `main` への別PRです（`main` にタグを打つとPyPIへ自動で出ます）。大きな機能は長期のbetaブランチで育てます。その間も細かい修正は `develop` に入れ、定期的にbetaへ取り込み、安定したらbetaを `develop` に合流させます。
 
