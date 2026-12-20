@@ -6,6 +6,7 @@ VERSION = "2.13.4"
 # --- デフォルトのキーバインディング定義 ---
 DEFAULT_KEYBINDINGS = {
     "close_tab": {"key": "^X", "label": "CloseTab"},
+    "quit_editor": {"key": "M-X", "label": "Quit"},
     "new_start": {"key": "^S", "label": "New/Start"},
     "next_tab": {"key": "^L", "label": "NextTab"},
     "save": {"key": "^O", "label": "Save"},

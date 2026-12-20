@@ -80,7 +80,8 @@ The breadcrumb bar shows the file path and the function/class you're in; the sam
 | Key | Action |
 |-----|--------|
 | `Ctrl+O` | Save |
-| `Ctrl+X` | Close tab / exit |
+| `Ctrl+X` | Close tab |
+| `Alt+X` | Quit the editor (asks once about unsaved/pinned tabs) |
 | `Ctrl+S` | New tab / start screen |
 | `Ctrl+L` | Next tab |
 | `Ctrl+Z` / `Ctrl+R` | Undo / redo |
@@ -116,7 +117,7 @@ The breadcrumb bar shows the file path and the function/class you're in; the sam
 | `saveas <file>` | | Save under a new name |
 | `copy` / `paste` | | System clipboard |
 | `close` | `q` | Close the tab |
-| `quit` | `qa` | Exit (asks about unsaved files) |
+| `quit` / `quitall` | `qa` / `qall` / `exit` | Quit the editor. Unsaved tabs are asked about once, up front: save all, discard all, or cancel (cancelling keeps every tab) |
 | `new` | | New empty tab |
 | `set <key> [val]` | | Change a setting, e.g. `set tab_width 2` or `set colors.header_bg RED`. `set <key>` shows the current value. List/dict settings can't be set as a whole (colors go one at a time via `colors.<name>`) |
 | `reload` | | Reload setting.json |
@@ -294,7 +295,7 @@ Current layout (11 modules):
 
 Distribution is via pip; that's the main route. Copying by hand works too, but you need all the `caffee_*.py` files next to `caffee.py`, not just the one file.
 
-Tests live in `tests/` (680 at the time of writing). Bug fixes come with a regression test. Run them with `python -m unittest discover -s tests`.
+Tests live in `tests/` (691 at the time of writing). Bug fixes come with a regression test. Run them with `python -m unittest discover -s tests`.
 
 Branch flow: work PRs go to `develop`, and releases are a separate PR from `develop` to `main` (a tag on `main` triggers the PyPI publish). Large features grow on a long-lived beta branch first — small fixes keep landing on `develop` meanwhile and get taken into the beta periodically, and the beta merges back into `develop` once it stabilises.
 
