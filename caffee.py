@@ -433,6 +433,8 @@ DEFAULT_CONFIG = {
     "show_char_count": True, # ステータスバーに文字数を表示するか
     "show_minimap": False, # ミニマップを表示するか (:minimap で切替)
     "minimap_width": 12, # ミニマップの幅
+    "tab_layout": "horizontal", # "horizontal"=上部タブバー / "vertical"=左側に縦並び (:tablayout で切替)
+    "vertical_tab_width": 20, # 垂直タブの幅 (tab_layout が vertical のとき)
     "snippet_tab_expand": True, # Tabキーでスニペットを展開するか
     "check_updates": True, # 起動時にPyPIで新しい正式版を確認するか (成功したら24時間、失敗したら1時間空けて起動し直すまで再確認しない)
     "keep_search_highlight": False, # 検索UIを閉じた後もマッチのハイライトを残すか
@@ -3452,6 +3454,7 @@ class Editor(EditorDrawMixin):
             'moveleft': self._command_moveleft,
             'moveright': self._command_moveright,
             'minimap': self._command_minimap,
+            'tablayout': self._command_tablayout,
             'blame': self._command_blame,
             'upgrade': self._command_upgrade,
             'grep': self._command_grep,
@@ -7339,16 +7342,20 @@ class Editor(EditorDrawMixin):
         height = getattr(self, "height", 24)
         search = bool(getattr(self, "tabs", None)
                       and getattr(self, "search_mode", False))
+        # 垂直タブが効いている間は上部タブバーの行を取らない。
+        # 狭くて垂直にできない端末では _vertical_tab_width() が
+        # 0 を返すので、従来の水平タブバーに戻る。
+        tab_h = 0 if self._vertical_tab_width() > 0 else 1
         if height <= 2:
             return 0, 0, 0
         if height == 3:
-            return (0, 0, 0) if search else (1, 0, 0)
+            return (0, 0, 0) if search else (tab_h, 0, 0)
         if height <= 5:
-            return 1, 0, 0
+            return tab_h, 0, 0
         if height <= 8:
-            return 1, 1, 0
+            return tab_h, 1, 0
         breadcrumb = 1 if self.config.get("show_breadcrumb", True) else 0
-        return 1, 1, breadcrumb
+        return tab_h, 1, breadcrumb
 
     def _bottom_reserved(self):
         # ステータス行 + メニュー/検索UI の行数。小さい端末では
@@ -7368,10 +7375,12 @@ class Editor(EditorDrawMixin):
         合計が画面幅ちょうどになり、空白帯ができないよう共通化する。"""
         if not self.show_explorer:
             return 0
-        available = self.width - self._minimap_width() - 20
+        available = self.width - self._vertical_tab_width() \
+            - self._minimap_width() - 20
         if available <= 0:
             # 狭い端末では編集領域を最低限残してエクスプローラーを縮める
-            available = max(0, self.width - self._minimap_width() - 10)
+            available = max(0, self.width - self._vertical_tab_width()
+                            - self._minimap_width() - 10)
         return max(0, min(self.explorer_width, available))
 
     def _terminal_effective_height(self, total_h):
@@ -7383,10 +7392,10 @@ class Editor(EditorDrawMixin):
 
     def get_edit_rect(self):
         y = sum(self._chrome_heights())
-        x = 0
+        x = self._vertical_tab_width()
         h = self.height - y - self._bottom_reserved()
         h -= self._terminal_effective_height(h)
-        w = self.width - self._explorer_effective_width() \
+        w = self.width - x - self._explorer_effective_width() \
             - self._minimap_width()
         return y, x, max(1, h), max(1, w)
 
@@ -7405,12 +7414,13 @@ class Editor(EditorDrawMixin):
             return 0, 0, 0, 0
         edit_y, _, edit_h, _ = self.get_edit_rect()
         y = edit_y + edit_h
-        # ミニマップは編集領域の横だけ。ターミナルは全幅にして
-        # 右側に空白帯を作らない。
-        w = max(1, self.width)
+        # ミニマップは編集領域の横だけ。ターミナルは (垂直タブ列を
+        # 除いて) 全幅にして右側に空白帯を作らない。
+        x = self._vertical_tab_width()
+        w = max(1, self.width - x)
         total_h = self.height - edit_y - self._bottom_reserved()
         h = self._terminal_effective_height(total_h)
-        return y, 0, h, w
+        return y, x, h, w
 
     def get_edit_height(self):
         _, _, h, _ = self.get_edit_rect()
@@ -9314,7 +9324,8 @@ class Editor(EditorDrawMixin):
             manager.sync_values()
         self.set_status(f"Set {key} = {new_value}", timeout=3)
         if key in ("tab_width", "explorer_width", "terminal_height",
-                   "show_minimap", "minimap_width", "show_breadcrumb",
+                   "show_minimap", "minimap_width", "tab_layout",
+                   "vertical_tab_width", "show_breadcrumb",
                    "show_relative_linenum", "explorer_icon_theme",
                    "explorer_show_details", "show_explorer_default",
                    "show_terminal_default", "vim_mode"):
@@ -10921,6 +10932,74 @@ class Editor(EditorDrawMixin):
             self.set_status("Usage: tabmove <position>", timeout=3)
             return
         self._move_current_tab(new_index)
+
+    # --- 垂直タブ ---
+    def _vertical_tab_width(self):
+        """左側垂直タブ列の実効幅。水平レイアウトでは 0。
+
+        tab_layout が "vertical" でも、編集領域を最低20列残して
+        8列確保できない狭い端末では 0 を返し、水平タブバーに
+        フォールバックする。全画面ペイン (設定/プラグイン/
+        フルスクリーンエクスプローラー/セレクタ) でも 0。
+        幅は vertical_tab_width 設定 (8〜40) を画面幅の1/3で
+        頭打ちにしたもの。
+        """
+        config = getattr(self, "config", None) or {}
+        if config.get("tab_layout", "horizontal") != "vertical":
+            return 0
+        if getattr(self, "active_pane", "editor") in (
+                "plugin_manager", "settings_manager",
+                "keybinding_settings", "full_screen_explorer",
+                "asset_selector", "template_selector"):
+            return 0
+        width = config.get("vertical_tab_width", 20)
+        if isinstance(width, bool) or not isinstance(width, int):
+            try:
+                width = int(width)
+            except (TypeError, ValueError):
+                width = 20
+        width = clamp_config_value("vertical_tab_width", width)
+        terminal_width = getattr(self, "width", 80)
+        effective = min(width, max(0, terminal_width // 3))
+        # ミニマップと合わせて編集領域を最低20列残す
+        effective = min(
+            effective,
+            terminal_width - self._minimap_width() - 20)
+        if effective < 8:
+            return 0
+        return effective
+
+    def _command_tablayout(self, layout=None, *args):
+        """'tablayout'コマンド: タブ配置を切り替える。
+
+        引数なしで horizontal/vertical をトグルし、
+        :tablayout vertical のように直接指定もできる。
+        切替は setting.json に保存される。
+        """
+        if args:
+            self.set_status(
+                "Usage: tablayout [horizontal|vertical]", timeout=3)
+            return
+        current = self.config.get("tab_layout", "horizontal")
+        if layout is None:
+            new_layout = "horizontal" if current == "vertical" \
+                else "vertical"
+        elif layout in ("horizontal", "vertical"):
+            new_layout = layout
+        else:
+            self.set_status(
+                "Usage: tablayout [horizontal|vertical]", timeout=3)
+            return
+        self.config["tab_layout"] = new_layout
+        self._update_and_save_user_config({"tab_layout": new_layout})
+        if new_layout == "vertical" and self._vertical_tab_width() == 0:
+            self.set_status(
+                "Tab layout: vertical "
+                "(terminal too narrow, showing horizontal for now).",
+                timeout=4)
+        else:
+            self.set_status(f"Tab layout: {new_layout}.", timeout=2)
+        self._ensure_cursor_visible()
 
     # --- ミニマップ ---
     def _minimap_width(self):

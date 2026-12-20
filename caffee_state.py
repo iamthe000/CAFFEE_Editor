@@ -274,11 +274,13 @@ CONFIG_RANGES = {
     "terminal_height": (1, 100),
     "autosave_interval": (1, 3600),
     "minimap_width": (2, 50),
+    "vertical_tab_width": (8, 40),
 }
 
 
 CONFIG_ENUMS = {
     "explorer_icon_theme": ("emoji", "nerd_font"),
+    "tab_layout": ("horizontal", "vertical"),
 }
 
 
