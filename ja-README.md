@@ -9,7 +9,7 @@
 [![License](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/caffee?period=total&units=INTERNATIONAL_SYSTEM&left_color=GRAY&right_color=GREEN&left_text=TotalDownloads)](https://pepy.tech/projects/caffee)
 
-PyPIのダウンロード数が2万を超えました。使ってくれている人、ありがとうございます。
+PyPIのダウンロード数が3万を超えました。使ってくれている人、ありがとうございます。
 
 [English](README.md) | [技術仕様書](TECHNICAL_ja.md) | [プラグイン開発](PLUGINS_ja.md) | [Nuitkaによる高速化](Nuitka_Step.md) | [PATHのセットアップ](Setup_PATH.md)
 
