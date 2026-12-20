@@ -260,6 +260,40 @@ def layout_tab_bar(labels, width, active_idx, offset=0):
     return items, offset
 
 
+def truncate_tab_label(label, width):
+    """タブ表示文字列を width 列に収める。
+
+    水平タブバーと同じく、長い名前は中央を省略して末尾の
+    変更マーク (*) やファイル名末尾が見えるようにする。
+    """
+    if width <= 0:
+        return ""
+    if get_string_display_width(label) <= width:
+        return label
+    if width < 8:
+        return slice_to_width(label, width)
+    return (slice_to_width(label, max(1, width // 2)) + "…"
+            + visible_tail(label, width - width // 2)[1:])
+
+
+def layout_vertical_tabs(count, height, active_idx, offset=0):
+    """垂直タブ列の (表示する index リスト, 新しい offset) を返す。
+
+    1タブ1行で、アクティブタブが常に見えるよう縦スクロールする。
+    """
+    if count <= 0 or height <= 0:
+        return [], 0
+    active_idx = max(0, min(active_idx, count - 1))
+    offset = max(0, min(offset, max(0, count - height)))
+    if active_idx < offset:
+        offset = active_idx
+    elif active_idx >= offset + height:
+        offset = active_idx - height + 1
+    offset = max(0, min(offset, max(0, count - height)))
+    end = min(count, offset + height)
+    return list(range(offset, end)), offset
+
+
 def syntax_display_name(filename, rules):
     """ヘッダーに出す言語名。JSON を JS、Makefile を MK と出さない。"""
     if filename:
@@ -721,6 +755,8 @@ class EditorDrawMixin:
         # --- Tab Bar Drawing ---
         if tab_h:
             self.draw_tab_bar()
+        elif self._vertical_tab_width() > 0:
+            self.draw_vertical_tabs()
 
         # --- Breadcrumb ---
         if breadcrumb_h:
@@ -845,20 +881,16 @@ class EditorDrawMixin:
         if self.search_mode:
             self.draw_search_ui()
 
-    def draw_tab_bar(self):
-        """Draws the tab bar at the top of the screen.
+    def _tab_labels(self):
+        """水平/垂直タブ共通の表示文字列リスト。
 
-        全角ファイル名は表示幅で配置し、アクティブタブが画面外に
-        ならないよう横スクロールする。
+        番号・ピン留め [P]・ファイル名・未保存 *・git 状態 ~ / +
+        を含む。blame:// 等の仮想タブは接頭辞を残す (basename
+        だけだと元ファイルのタブと見分けがつかない)。
         """
-        if self.height <= 0 or self.width <= 0:
-            return
-        self.safe_addstr(0, 0, " " * self.width, curses.color_pair(10))
         labels = []
         for i, tab in enumerate(self.tabs):
             if tab.filename and "://" in tab.filename:
-                # blame://<path> 等の仮想タブは接頭辞を残して表示する
-                # (basename だけだと元ファイルのタブと見分けがつかない)
                 scheme, _, rest = tab.filename.partition("://")
                 name = f"{scheme}:{os.path.basename(rest) or rest}"
             elif tab.filename:
@@ -873,6 +905,18 @@ class EditorDrawMixin:
                 git_mod = "+"
             pin = "[P]" if getattr(tab, "pinned", False) else ""
             labels.append(f" {i+1}:{pin}{name}{mod}{git_mod} ")
+        return labels
+
+    def draw_tab_bar(self):
+        """Draws the tab bar at the top of the screen.
+
+        全角ファイル名は表示幅で配置し、アクティブタブが画面外に
+        ならないよう横スクロールする。
+        """
+        if self.height <= 0 or self.width <= 0:
+            return
+        self.safe_addstr(0, 0, " " * self.width, curses.color_pair(10))
+        labels = self._tab_labels()
         items, offset = layout_tab_bar(
             labels, self.width, self.active_tab_idx,
             getattr(self, "_tab_bar_offset", 0))
@@ -881,6 +925,43 @@ class EditorDrawMixin:
             pair = curses.color_pair(14) if i == self.active_tab_idx \
                 else curses.color_pair(15)
             self.safe_addstr(0, x, text, pair)
+
+    def draw_vertical_tabs(self):
+        """左側にタブを縦に並べて描く (tab_layout: vertical)。
+
+        編集領域とターミナルの左に列を取り、1タブ1行。
+        アクティブタブが常に見えるよう縦スクロールし、長い名前は
+        中央省略して未保存マーク等を残す。右端1列は区切り線。
+        """
+        width = self._vertical_tab_width()
+        if width <= 0 or self.height <= 0:
+            return
+        top = sum(self._chrome_heights())
+        bottom = self.height - self._bottom_reserved()
+        height = bottom - top
+        if height <= 0:
+            return
+        labels = self._tab_labels()
+        indices, offset = layout_vertical_tabs(
+            len(labels), height, self.active_tab_idx,
+            getattr(self, "_vertical_tab_offset", 0))
+        self._vertical_tab_offset = offset
+        label_width = max(1, width - 1)
+        for row in range(height):
+            y = top + row
+            idx = offset + row
+            if idx < len(labels):
+                pair = curses.color_pair(14) \
+                    if idx == self.active_tab_idx \
+                    else curses.color_pair(15)
+                text = truncate_tab_label(labels[idx], label_width)
+            else:
+                pair = curses.color_pair(10)
+                text = ""
+            pad = max(0, label_width
+                      - get_string_display_width(text))
+            self.safe_addstr(y, 0, text + " " * pad, pair)
+            self.safe_addstr(y, width - 1, "│", curses.color_pair(10))
 
     def draw_breadcrumb(self):
         """Draws the breadcrumb bar below the header"""

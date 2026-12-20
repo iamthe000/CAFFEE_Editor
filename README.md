@@ -44,7 +44,7 @@ A few things worth knowing about:
 - **Git** — the branch name and file status (`~` modified, `+` new) show in the UI, `Ctrl+D` shows a diff of the current file, and `:blame` opens per-line blame in a read-only tab (shown as `blame:<file>` in the tab bar, so it doesn't look like the file itself; diff/CSV/AI tabs get `diff:`/`csv:`/`ai:` prefixes the same way).
 - **Session restore** — the start screen offers `[^R] Restore Session` to reopen last time's tabs, cursor positions, and pinned tabs (`:restore` does the same from inside the editor). Restoring merges into your current tabs instead of replacing them, so unsaved work isn't thrown away. `session_restore` in the config: `true` (default, offer it on the start screen), `"auto"` (restore on startup when no file is given), `false` (don't save or restore).
 - **Open a whole directory** — `:openall` opens every file in the current directory as a tab (`:openall <dir>` for another directory, `-r` to recurse). Hidden files, `.env*`, binaries, symlinks, and files over 1MB are skipped, as are `node_modules` and similar when recursing. Files already open aren't duplicated, and it asks first when there are more than 50 (hard limit 500 files / 32MB total, refused beyond that). `--recursive` is the long form of `-r`. In the file explorer (side or full-screen), `A` is the non-recursive version: with a directory selected it opens that directory, and with a file selected it opens the files currently shown (only the filtered ones while a search filter is active). `..`, hidden/excluded directories such as `.git`, and symlinked directories are refused. If anything opened, focus moves to the editor; if nothing did or you cancel, you stay in the explorer.
-- **Tabs** — `:pin` pins a tab (it asks before closing), `:tabmove <position>`, `:moveleft`, and `:moveright` reorder them. Recent files are listed on the start screen and under `:recent`. `:ff` opens a file by fuzzy name search.
+- **Tabs** — `:pin` pins a tab (it asks before closing), `:tabmove <position>`, `:moveleft`, and `:moveright` reorder them. Recent files are listed on the start screen and under `:recent`. `:ff` opens a file by fuzzy name search. Tabs normally sit in a bar at the top; `:tablayout vertical` moves them to a column on the left instead (the choice is saved, `:tablayout` alone toggles). The column is `vertical_tab_width` wide (default 20, config range 8–40, capped at a third of the terminal width); on a terminal too narrow to keep 20 columns of editing space it falls back to the top bar. Number, `[P]` pin mark, unsaved `*`, and git `~`/`+` show the same as in the top bar, and the list scrolls so the active tab stays visible.
 - **Editing extras** — `Alt+↑/↓` moves a line, `Alt+Shift+↑/↓` duplicates it. Brackets and quotes auto-close, the matching bracket is highlighted, and the status bar shows the character count (total, and selected when there's a selection). Autosave exists but is off by default (`autosave`, `autosave_interval`).
 - **Minimap** — `:minimap` toggles an overview on the right edge. Off by default; the toggle is saved. `minimap_width` defaults to 12 (config range 2–50), but the effective width is capped at a quarter of the terminal width, and on a terminal too narrow for 2 columns it isn't drawn at all.
 - **Vim mode** — optional modal editing (`vim_mode` in the config, or `:set vim_mode true`). Relative line numbers toggle with `Ctrl+U`.
@@ -126,6 +126,7 @@ The breadcrumb bar shows the file path and the function/class you're in. If you 
 | `pin` | | Pin/unpin the tab |
 | `tabmove <position>` / `moveleft` / `moveright` | | Reorder tabs |
 | `minimap` | | Toggle the minimap |
+| `tablayout [horizontal\|vertical]` | | Tab placement: top bar or left column (no argument = toggle; saved) |
 | `restore` | | Restore the previous session |
 | `openall [-r\|--recursive] [directory]` | | Open every file in a directory as tabs |
 | `recent` | | Pick from recent files |
@@ -159,6 +160,7 @@ Settings live in `~/.caffee_setting/setting.json`. Edit it directly, or use the 
   "enable_predictive_text": true,
   "session_restore": true,
   "show_minimap": false,
+  "tab_layout": "horizontal",
   "snippets": {
     "common": {"my-snip": "hello $0"},
     "python": {"def": "def ${1:name}(${2:args}):\n    $0"}
@@ -187,6 +189,7 @@ Options you'll most likely touch:
 
 - `session_restore` — `true` (offer on the start screen), `"auto"`, or `false`; in the settings manager, Space cycles manual/auto/off
 - `show_minimap` / `minimap_width` — minimap on/off and width (default 12, config range 2–50, but capped at a quarter of the terminal width; not drawn if that cap is under 2)
+- `tab_layout` / `vertical_tab_width` — `"horizontal"` (default, tabs in the top bar) or `"vertical"` (tabs in a column on the left); `:tablayout` toggles and saves it. The column width defaults to 20 (config range 8–40, capped at a third of the terminal width, and the top bar comes back on terminals too narrow for it)
 - `snippets` — `{"common": {trigger: body}, "<language>": {...}}`; language entries win over common ones
 - `vim_mode` — modal editing; `:set vim_mode true` applies immediately
 - `autosave` / `autosave_interval` — off by default, interval in seconds
@@ -285,7 +288,7 @@ Current layout (11 modules):
 
 Distribution is via pip; that's the main route. Copying by hand works too, but you need all the `caffee_*.py` files next to `caffee.py`, not just the one file.
 
-Tests live in `tests/` (636 at the time of writing). Bug fixes come with a regression test. Run them with `python -m unittest discover -s tests`.
+Tests live in `tests/` (652 at the time of writing). Bug fixes come with a regression test. Run them with `python -m unittest discover -s tests`.
 
 Branch flow: work PRs go to `develop`, and releases are a separate PR from `develop` to `main` (a tag on `main` triggers the PyPI publish). Large features grow on a long-lived beta branch first — small fixes keep landing on `develop` meanwhile and get taken into the beta periodically, and the beta merges back into `develop` once it stabilises.
 
