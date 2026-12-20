@@ -29,4 +29,5 @@ DEFAULT_KEYBINDINGS = {
     "diff": {"key": "^D", "label": "Diff"},
     "template": {"key": "^T", "label": "Template"},
     "relative_linenum": {"key": "^U", "label": "RelNum"},
+    "split_pane": {"key": "^\\", "label": "Pane"},
 }
