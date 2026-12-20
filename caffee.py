@@ -446,7 +446,7 @@ DEFAULT_CONFIG = {
     # --------------------------
     # --- Keybinding Display ---
     "displayed_keybindings": [
-        "close_tab", "new_start", "next_tab", "save", "cut", "paste", "search",
+        "close_tab", "quit_editor", "new_start", "next_tab", "save", "cut", "paste", "search",
         "undo", "redo", "copy", "build", "mark", "select_all", "goto",
         "delete_line", "comment", "explorer", "terminal", "line_end", "command", "template", "relative_linenum"
     ],
@@ -3447,6 +3447,9 @@ class Editor(EditorDrawMixin):
             'q': self._command_close,
             'quit': self._command_quit,
             'qa': self._command_quit,
+            'quitall': self._command_quit,
+            'qall': self._command_quit,
+            'exit': self._command_quit,
             'new': self._command_new,
             'set': self._command_set,
             'diff': self.show_diff,
@@ -9267,27 +9270,70 @@ class Editor(EditorDrawMixin):
         self.set_status(
             f"Deleted comments from {count} lines.", timeout=3)
 
+    def quit_editor(self):
+        """エディタ全体を終了する。終了したら True、中止なら False。
+
+        タブを1つずつ閉じるのではなく、未保存・ピン留めを最初に
+        まとめて確認する。途中でキャンセルしてもタブは減らない
+        (保存済みになったタブの変更だけが残る)。
+        """
+        tabs = list(getattr(self, "tabs", []) or [])
+        unsaved = [i for i, tab in enumerate(tabs)
+                   if getattr(tab, "modified", False)
+                   and not getattr(tab, "read_only", False)]
+        pinned = sum(1 for tab in tabs if getattr(tab, "pinned", False))
+        if unsaved:
+            note = f", {pinned} pinned" if pinned else ""
+            answer = self._prompt_for_confirmation(
+                f"Quit editor: {len(unsaved)} unsaved tab(s){note}. "
+                "Save all and quit? (y/n/Esc)")
+            if answer is None:
+                self.set_status("Cancelled.", timeout=2)
+                return False
+            if answer:
+                if not self._save_all_tabs(unsaved):
+                    return False
+            elif not self._prompt_for_confirmation(
+                    "Discard unsaved changes and quit? (y/n/Esc)"):
+                self.set_status("Cancelled.", timeout=2)
+                return False
+        elif pinned:
+            if not self._prompt_for_confirmation(
+                    f"Quit editor: {pinned} pinned tab(s). "
+                    "Quit anyway? (y/n/Esc)"):
+                self.set_status("Cancelled.", timeout=2)
+                return False
+        # 閉じたタブが次回起動時に蘇らないよう、空のセッションを
+        # 保存してから終了する (最後のタブを閉じた場合と同じ)。
+        self.tabs = []
+        self.active_tab_idx = 0
+        self.split_enabled = False
+        self._split_tabs = [None, None]
+        self._split_views = [None, None]
+        self._save_session_now()
+        self.should_exit = True
+        return True
+
+    def _save_all_tabs(self, indices):
+        """指定タブを順に保存する。失敗・中止で False (タブは残る)。"""
+        original = self.active_tab_idx
+        try:
+            for idx in indices:
+                self._activate_tab(idx)
+                if not self.save_file():
+                    self.set_status(
+                        "Save failed. Editor kept open.", timeout=3)
+                    return False
+            return True
+        finally:
+            if getattr(self, "tabs", None):
+                self._activate_tab(original)
+
     def _command_quit(self, *args):
-        """'quit'コマンド: エディタを終了する"""
+        """'quit'/'quitall'コマンド: エディタ全体を終了する"""
         if self._reject_extra_args(args, "quit"):
             return
-        # Loop until all tabs are closed or the user cancels.
-        while self.tabs:
-            result = self.close_current_tab()
-
-            if result is None:
-                # User cancelled the save prompt. Abort quitting.
-                break
-
-            if result is True:
-                # This was the last tab, editor should exit.
-                self.should_exit = True
-                break
-            
-            # if result is False, a tab was closed, but more remain.
-            # The loop will continue.
-        # 終了/中止時点のタブ構成をセッションへ反映する
-        self._save_session_now()
+        self.quit_editor()
 
     def _command_new(self, *args):
         """'new'コマンド: 新しい空のタブを作成"""
@@ -10468,6 +10514,10 @@ class Editor(EditorDrawMixin):
             return True  # 消費して捨てる
         if char == "|":
             self.switch_split_pane()
+            return True
+        if char in ("x", "X"):
+            # Ctrl+X (タブを閉じる) に対して Alt+X はエディタ終了
+            self.quit_editor()
             return True
         if getattr(self, "vim_mode", False) \
                 and getattr(self, "vim_state", "insert") != 'insert':

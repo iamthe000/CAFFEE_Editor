@@ -80,7 +80,8 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 | キー | 動作 |
 |------|------|
 | `Ctrl+O` | 保存 |
-| `Ctrl+X` | タブを閉じる / 終了 |
+| `Ctrl+X` | タブを閉じる |
+| `Alt+X` | エディタを終了（未保存・ピン留めタブはまとめて確認） |
 | `Ctrl+S` | 新規タブ / スタート画面 |
 | `Ctrl+L` | 次のタブ |
 | `Ctrl+Z` / `Ctrl+R` | Undo / Redo |
@@ -116,7 +117,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 | `saveas <file>` | | 名前を付けて保存 |
 | `copy` / `paste` | | システムクリップボード |
 | `close` | `q` | タブを閉じる |
-| `quit` | `qa` | 終了（未保存ファイルは確認） |
+| `quit` / `quitall` | `qa` / `qall` / `exit` | エディタを終了。未保存タブは最初にまとめて確認（全部保存 / 全部破棄 / キャンセル。キャンセルしてもタブは減りません） |
 | `new` | | 空のタブを作る |
 | `set <key> [val]` | | 設定変更。例: `set tab_width 2`、`set colors.header_bg RED`。`set <key>` で現在値を表示。リスト/dictの項目は丸ごと設定できません（色は `colors.<名前>` で1つずつ） |
 | `reload` | | setting.json を再読み込み |
@@ -294,7 +295,7 @@ ENDIF
 
 配布はpipが主です。手動でコピーする場合は `caffee.py` だけでなく `caffee_*.py` 全部を同じ場所に置いてください。
 
-テストは `tests/` にあります（執筆時点で680件）。バグ修正には回帰テストを付けます。実行は `python -m unittest discover -s tests`。
+テストは `tests/` にあります（執筆時点で691件）。バグ修正には回帰テストを付けます。実行は `python -m unittest discover -s tests`。
 
 ブランチ運用: 作業PRは `develop` 宛て、リリースは `develop` から `main` への別PRです（`main` にタグを打つとPyPIへ自動で出ます）。大きな機能は長期のbetaブランチで育てます。その間も細かい修正は `develop` に入れ、定期的にbetaへ取り込み、安定したらbetaを `develop` に合流させます。
 
