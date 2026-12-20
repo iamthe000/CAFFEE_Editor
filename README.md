@@ -9,7 +9,7 @@ A text editor that runs in the terminal. Written in Python, distributed on PyPI.
 [![License](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/caffee?period=total&units=INTERNATIONAL_SYSTEM&left_color=GRAY&right_color=GREEN&left_text=TotalDownloads)](https://pepy.tech/projects/caffee)
 
-Total downloads on PyPI passed 20,000. Thanks to everyone who tried it.
+Total downloads on PyPI passed 30,000. Thanks to everyone who tried it.
 
 [日本語](ja-README.md) | [Technical specs (JP)](TECHNICAL_ja.md) | [Plugin development (JP)](PLUGINS_ja.md) | [Nuitka guide](Nuitka_Step.md) | [PATH setup](Setup_PATH.md)
 
