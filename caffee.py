@@ -12278,6 +12278,7 @@ def main(stdscr, start_time):
 
     fn = sys.argv[1] if len(sys.argv) > 1 else None
     editor = None
+    exit_code = 0
     try:
         editor = Editor(stdscr, fn, start_time=start_time)
         editor.main_loop()
@@ -12286,6 +12287,7 @@ def main(stdscr, start_time):
         curses.endwin()
         print(f"An unexpected error occurred: {e}", file=sys.stderr)
         traceback.print_exc(file=sys.stderr)
+        exit_code = 1
     finally:
         if editor is not None:
             try:
@@ -12296,6 +12298,7 @@ def main(stdscr, start_time):
         # ブラケットペーストモードを無効化
         sys.stdout.write("\x1b[?200l")
         sys.stdout.flush()
+    return exit_code
 
 def start_app():
     # curses初期化 (initscr) より前に設定しないとESCDELAYは効かない
@@ -12307,18 +12310,23 @@ def start_app():
         os.environ['TERM'] = 'xterm'
     elif "dumb" in term:
         print("Caffee editor is not supported in 'dumb' terminal environments.", file=sys.stderr)
-        return
+        return 1
 
     try:
-        curses.wrapper(main, start_time)
+        # main() の戻り値 (正常終了0 / 例外1) をそのまま終了コードにする。
+        # console script (caffee = caffee:start_app) でも戻り値が
+        # sys.exit() に渡るため、両方の起動方法で効く。
+        return curses.wrapper(main, start_time) or 0
     except curses.error as e:
         print(f"Failed to start Caffee editor due to a curses error: {e}", file=sys.stderr)
         print("Your terminal might not be fully compatible.", file=sys.stderr)
+        return 1
     except Exception as e:
         # Fallback for other exceptions
         print(f"An unexpected error occurred: {e}", file=sys.stderr)
         traceback.print_exc(file=sys.stderr)
+        return 1
 
 if __name__ == "__main__":
-    start_app()
+    sys.exit(start_app())
 
