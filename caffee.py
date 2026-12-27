@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import ast
 import bisect
 try:
     import curses
@@ -16,6 +17,7 @@ import sys
 import os
 import re
 import json
+import math
 import importlib.util
 import glob
 import datetime
@@ -1421,21 +1423,131 @@ class MacroManager:
         self.editor = editor
         self.variables = {}
 
+    # マクロ式の数値上限。9**9**9 のような冪乗で巨大整数を
+    # 計算してエディタが固まるのを防ぐ (他人からもらった
+    # .caffeine を実行する経路があるため)。
+    _EXPR_MAX_LENGTH = 200
+    _EXPR_MAX_NODES = 100
+    _EXPR_MAX_ABS = 10 ** 18
+
     def _eval_expression(self, expr):
-        """式を評価して値を返す。変数展開も行う。"""
+        """式を評価して値を返す。変数展開も行う。
+
+        eval は使わず、AST を辿って四則演算・比較・論理演算だけを
+        許可する。冪乗や中間結果には上限があり、上限を超えた式や
+        評価できない式は、従来どおり文字列のまま返す。
+        """
         # 変数をその値で置換（長い名前から順に置換して部分一致を避ける）
         processed_expr = expr
         for var in sorted(self.variables.keys(), key=len, reverse=True):
             # 単語境界を考慮して置換
             processed_expr = re.sub(r'\b' + re.escape(var) + r'\b', str(self.variables[var]), processed_expr)
-        
+
+        if len(processed_expr) > self._EXPR_MAX_LENGTH:
+            return processed_expr
+        # 許可される文字のみが含まれているか確認（セキュリティのため）
+        if not re.match(r'^[0-9\s\+\-\*\/\(\)\%\>\<\=\!\&\|\.]+$', processed_expr):
+            return processed_expr
         try:
-            # 許可される文字のみが含まれているか確認（セキュリティのため）
-            if re.match(r'^[0-9\s\+\-\*\/\(\)\%\>\<\=\!\&\|\.]+$', processed_expr):
-                return eval(processed_expr)
+            tree = ast.parse(processed_expr, mode='eval')
+            if sum(1 for _ in ast.walk(tree)) > self._EXPR_MAX_NODES:
+                return processed_expr
+            return self._eval_ast_node(tree.body)
         except Exception:
-            pass
-        return processed_expr
+            return processed_expr
+
+    def _check_expr_number(self, value):
+        """マクロ式の中間結果が上限内か確認して返す。"""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            if abs(value) > self._EXPR_MAX_ABS:
+                raise ValueError("macro expression result too large")
+            return value
+        if isinstance(value, float):
+            if not math.isfinite(value) or abs(value) > self._EXPR_MAX_ABS:
+                raise ValueError("macro expression result too large")
+            return value
+        raise ValueError("unsupported macro expression value")
+
+    def _eval_ast_node(self, node):
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+                return self._check_expr_number(node.value)
+            raise ValueError("unsupported constant")
+        if isinstance(node, ast.UnaryOp):
+            operand = self._eval_ast_node(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return self._check_expr_number(+operand)
+            if isinstance(node.op, ast.USub):
+                return self._check_expr_number(-operand)
+            if isinstance(node.op, ast.Not):
+                return not operand
+            raise ValueError("unsupported unary operator")
+        if isinstance(node, ast.BoolOp):
+            result = self._eval_ast_node(node.values[0])
+            for value_node in node.values[1:]:
+                if isinstance(node.op, ast.And) and not result:
+                    return result
+                if isinstance(node.op, ast.Or) and result:
+                    return result
+                result = self._eval_ast_node(value_node)
+            return result
+        if isinstance(node, ast.Compare):
+            left = self._eval_ast_node(node.left)
+            for op, comparator in zip(node.ops, node.comparators):
+                right = self._eval_ast_node(comparator)
+                if isinstance(op, ast.Eq):
+                    ok = left == right
+                elif isinstance(op, ast.NotEq):
+                    ok = left != right
+                elif isinstance(op, ast.Lt):
+                    ok = left < right
+                elif isinstance(op, ast.LtE):
+                    ok = left <= right
+                elif isinstance(op, ast.Gt):
+                    ok = left > right
+                elif isinstance(op, ast.GtE):
+                    ok = left >= right
+                else:
+                    raise ValueError("unsupported comparison")
+                if not ok:
+                    return False
+                left = right
+            return True
+        if isinstance(node, ast.BinOp):
+            left = self._eval_ast_node(node.left)
+            right = self._eval_ast_node(node.right)
+            if isinstance(node.op, ast.Pow):
+                # 計算前に結果の桁数を見積もる。9**9**9 は
+                # 内側の 9**9 の時点で上限を超えて弾かれる。
+                if abs(right) > 64:
+                    raise ValueError("macro exponent too large")
+                if abs(left) > 1 and right > 0:
+                    digits = right * math.log10(abs(left))
+                    if digits > 18:
+                        raise ValueError("macro expression result too large")
+                return self._check_expr_number(left ** right)
+            if isinstance(node.op, ast.Add):
+                result = left + right
+            elif isinstance(node.op, ast.Sub):
+                result = left - right
+            elif isinstance(node.op, ast.Mult):
+                result = left * right
+            elif isinstance(node.op, ast.Div):
+                result = left / right
+            elif isinstance(node.op, ast.FloorDiv):
+                result = left // right
+            elif isinstance(node.op, ast.Mod):
+                result = left % right
+            elif isinstance(node.op, ast.BitAnd):
+                result = left & right
+            elif isinstance(node.op, ast.BitOr):
+                result = left | right
+            else:
+                raise ValueError("unsupported binary operator")
+            return self._check_expr_number(result)
+        raise ValueError("unsupported macro expression")
 
     def _substitute_vars(self, text):
         """文字列内の {var} を変数の値で置換する"""
@@ -4571,38 +4683,75 @@ class Editor(EditorDrawMixin):
         return False
 
     def _install_nerd_font(self):
-        """Downloads and installs Hack Nerd Font for the current user."""
-        font_url = "https://github.com/ryanoasis/nerd-fonts/raw/master/patched-fonts/Hack/Regular/HackNerdFont-Regular.ttf"
+        """Downloads and installs Hack Nerd Font for the current user.
+
+        Returns True only when the font file was actually installed.
+        The download goes to a temporary file first and is moved into
+        place after a sanity check, so a failed or truncated download
+        never leaves a broken font behind (or destroys a working one).
+        """
+        # 注意: patched-fonts/Hack/Regular/... という旧パスは
+        # Nerd Fonts 側の構成変更で 404 になっている (Linux Mint で
+        # 「使えなかった」原因)。現在のパスを使う。
+        font_url = ("https://raw.githubusercontent.com/ryanoasis/nerd-fonts/"
+                    "master/patched-fonts/Hack/HackNerdFont-Regular.ttf")
         font_filename = "HackNerdFont-Regular.ttf"
         system = platform.system()
-        font_dir = ""
 
         if system == "Linux":
-            font_dir = os.path.join(os.path.expanduser("~"), ".local", "share", "fonts")
-        elif system == "Darwin": # macOS
+            # fontconfig が見る場所。XDG_DATA_HOME が設定されている
+            # 環境ではそちらが正になる。
+            data_home = os.environ.get("XDG_DATA_HOME") or os.path.join(
+                os.path.expanduser("~"), ".local", "share")
+            font_dir = os.path.join(data_home, "fonts")
+        elif system == "Darwin":  # macOS
             font_dir = os.path.join(os.path.expanduser("~"), "Library", "Fonts")
         else:
-            self._draw_message("Automatic font installation not supported on this OS.", 5)
-            return
+            self._draw_message(
+                "Automatic font installation not supported on this OS.", 5)
+            return False
 
-        os.makedirs(font_dir, exist_ok=True)
         font_path = os.path.join(font_dir, font_filename)
-
-        self._draw_message(f"Downloading {font_filename}...", delay_seconds=1)
+        tmp_path = None
         try:
-            with urllib.request.urlopen(font_url) as response, open(font_path, 'wb') as out_file:
+            os.makedirs(font_dir, exist_ok=True)
+            self._draw_message(f"Downloading {font_filename}...", delay_seconds=1)
+            fd, tmp_path = tempfile.mkstemp(
+                dir=font_dir, prefix=".HackNerdFont-", suffix=".tmp")
+            with os.fdopen(fd, 'wb') as out_file, \
+                    urllib.request.urlopen(font_url, timeout=30) as response:
                 shutil.copyfileobj(response, out_file)
-            
+            # 404 の HTML 等をフォントとして置かないための最低限の確認
+            with open(tmp_path, 'rb') as f:
+                magic = f.read(4)
+            if magic not in (b'\x00\x01\x00\x00', b'true', b'OTTO', b'ttcf'):
+                raise ValueError("downloaded file is not a font")
+            os.replace(tmp_path, font_path)
+            tmp_path = None
+
             if system == "Linux":
                 self._draw_message("Updating font cache...", delay_seconds=1)
                 try:
-                    subprocess.run(['fc-cache', '-f', '-v'], check=True, capture_output=True)
-                except (subprocess.CalledProcessError, FileNotFoundError):
-                    self._draw_message("fc-cache failed. Please run it manually.", 5)
-            
-            self._draw_message("Font installed! Please set it in your terminal settings.", 5)
+                    subprocess.run(['fc-cache', '-f', font_dir],
+                                   check=True, capture_output=True, timeout=60)
+                except (subprocess.CalledProcessError, FileNotFoundError,
+                        subprocess.TimeoutExpired):
+                    self._draw_message(
+                        "fc-cache failed. Please run it manually.", 5)
+
+            self._draw_message(
+                "Font installed! Set 'Hack Nerd Font' in your terminal "
+                "settings.", 5)
+            return True
         except Exception as e:
             self._draw_message(f"Error installing font: {e}", 5)
+            return False
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def _draw_message(self, message, delay_seconds=0):
         """Helper to draw a centered message and wait."""
@@ -4639,9 +4788,14 @@ class Editor(EditorDrawMixin):
             if install_font is None:
                 return
             if install_font:
-                self._install_nerd_font()
-                self.config["explorer_icon_theme"] = "nerd_font"
-                updates_to_save["explorer_icon_theme"] = "nerd_font"
+                if self._install_nerd_font():
+                    self.config["explorer_icon_theme"] = "nerd_font"
+                    updates_to_save["explorer_icon_theme"] = "nerd_font"
+                else:
+                    # インストールに失敗したのにアイコンだけ
+                    # Nerd Font にすると豆腐になるので emoji に戻す
+                    self.config["explorer_icon_theme"] = "emoji"
+                    updates_to_save["explorer_icon_theme"] = "emoji"
             else:
                 self.config["explorer_icon_theme"] = "emoji"
                 updates_to_save["explorer_icon_theme"] = "emoji"

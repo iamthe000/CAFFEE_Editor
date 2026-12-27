@@ -17,17 +17,19 @@ PyPIのダウンロード数が3万を超えました。使ってくれている
 
 ## インストール
 
-Python 3.8以上があれば動きます。Linux、macOS、ChromeOSのLinuxシェルでは `curses` が標準ライブラリに入っているので、他に用意するものはありません。ネイティブWindowsでも動きます。Windows版Pythonには `curses` が入っていないので、pipが `windows-curses` を自動で一緒に入れます（統合ターミナルはUnixのptyが要るのでWindowsでは使えません。使いたい場合はWSLでどうぞ）。
+Python 3.10以上があれば動きます。Linux、macOS、ChromeOSのLinuxシェルでは `curses` が標準ライブラリに入っているので、他に用意するものはありません。ネイティブWindowsでも動きます。Windows版Pythonには `curses` が入っていないので、pipが `windows-curses` を自動で一緒に入れます（統合ターミナルはUnixのptyが要るのでWindowsでは使えません。使いたい場合はWSLでどうぞ）。
+
+推奨は pipx です。venvを開かなくてもどこからでも `caffee` と呼べます。既存の環境に入れたい場合は `pip install caffee` でも入ります。
 
 ```bash
-pip install caffee
+pipx install caffee
 caffee            # スタート画面から起動
 caffee file.py    # ファイルを直接開く
 ```
 
-更新は `pip install caffee --upgrade`（pipx / uv で入れた場合は `pipx upgrade caffee` / `uv tool upgrade caffee`）。あと、CAFFEE自体が起動時にバックグラウンドでPyPIを確認して、新しい正式版があればステータスバーに知らせます。そのときは `:upgrade` でpip経由の更新ができます。確認は起動時にだけ走ります。成功したら24時間は再確認せず、失敗したとき（オフライン等）はステータスバーに知らせて、1日待たず約1時間空けて起動し直したときに再確認します。何日も開きっぱなしにしても新しい確認は走らないので、再起動してください。PEP 668 でシステムPythonへの pip install が禁止されている環境や、pipx / uv で入れた環境では、`:upgrade` はpipを実行せず対処法を表示します。単体バイナリでは、新しいバイナリのダウンロードを案内します。不要なら `check_updates` を `false` にしてください。
+更新は `pipx upgrade caffee`（pipで入れた場合は `pip install caffee --upgrade`、uvの場合は `uv tool upgrade caffee`）。あと、CAFFEE自体が起動時にバックグラウンドでPyPIを確認して、新しい正式版があればステータスバーに知らせます。そのときは `:upgrade` でpip経由の更新ができます。確認は起動時にだけ走ります。成功したら24時間は再確認せず、失敗したとき（オフライン等）はステータスバーに知らせて、1日待たず約1時間空けて起動し直したときに再確認します。何日も開きっぱなしにしても新しい確認は走らないので、再起動してください。PEP 668 でシステムPythonへの pip install が禁止されている環境や、pipx / uv で入れた環境では、`:upgrade` はpipを実行せず対処法を表示します。単体バイナリでは、新しいバイナリのダウンロードを案内します。不要なら `check_updates` を `false` にしてください。
 
-pipを使わず手動で置く場合は、`caffee_*.py` を全部 `caffee.py` と同じディレクトリに置いてください。起動時に読み込むので、`caffee.py` だけでは動きません。ネイティブWindowsで手動で置く場合は、先に `pip install windows-curses` も要ります。
+pipx/pipを使わず手動で置く場合は、`caffee_*.py` を全部 `caffee.py` と同じディレクトリに置いてください。起動時に読み込むので、`caffee.py` だけでは動きません。ネイティブWindowsで手動で置く場合は、先に `pip install windows-curses` も要ります。
 
 Python製なので起動は少し遅いです。気になる人はNuitkaでコンパイルするとだいぶ速くなります。[Nuitka_Step.md](Nuitka_Step.md)をどうぞ。
 
