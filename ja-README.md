@@ -17,7 +17,7 @@ PyPIのダウンロード数が3万を超えました。使ってくれている
 
 ## インストール
 
-Python 3.8以上があれば動きます。Linux、macOS、ChromeOSのLinuxシェルでは `curses` が標準ライブラリに入っているので、他に用意するものはありません。ネイティブWindowsでも動きます。Windows版Pythonには `curses` が入っていないので、pipが `windows-curses` を自動で一緒に入れます（統合ターミナルはUnixのptyが要るのでWindowsでは使えません。使いたい場合はWSLでどうぞ）。
+Python 3.10以上があれば動きます。Linux、macOS、ChromeOSのLinuxシェルでは `curses` が標準ライブラリに入っているので、他に用意するものはありません。ネイティブWindowsでも動きます。Windows版Pythonには `curses` が入っていないので、pipが `windows-curses` を自動で一緒に入れます（統合ターミナルはUnixのptyが要るのでWindowsでは使えません。使いたい場合はWSLでどうぞ）。
 
 ```bash
 pip install caffee

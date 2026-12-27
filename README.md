@@ -17,7 +17,7 @@ There's also an [official Japanese UI plugin](https://github.com/iamthe000/CAFFE
 
 ## Install
 
-Needs Python 3.8+. On Linux, macOS, and the ChromeOS Linux shell, `curses` is part of the standard library, so there's nothing else to install. Native Windows works too: Windows Python doesn't ship `curses`, so pip pulls in `windows-curses` automatically (the integrated terminal needs a Unix pty and isn't available there — use WSL if you want that).
+Needs Python 3.10+. On Linux, macOS, and the ChromeOS Linux shell, `curses` is part of the standard library, so there's nothing else to install. Native Windows works too: Windows Python doesn't ship `curses`, so pip pulls in `windows-curses` automatically (the integrated terminal needs a Unix pty and isn't available there — use WSL if you want that).
 
 ```bash
 pip install caffee
