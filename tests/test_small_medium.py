@@ -414,51 +414,27 @@ class EditorIntegrationTest(unittest.TestCase):
         self.assertIn("tail", text)
         self.assertIn("[Left/Right] Scroll", text)
 
-    def test_problems_panel_preview_and_cancel(self):
+    def test_problems_jumps_to_next_without_panel(self):
         lines = [f"line{i}" for i in range(40)]
         ed = make_editor(lines, filename="a.py")
         ed.cursor_y, ed.cursor_x = 0, 0
         ed.current_tab.diagnostics = parse_diagnostics(
             "a.py:30:3: E501 line too long\n"
             "a.py:35:1: F401 unused import\n", ".", "a.py")
-
-        class FakeScr:
-            def erase(self):
-                pass
-
-            def getmaxyx(self):
-                return (24, 80)
-
-            def refresh(self):
-                pass
-
-        drawn = []
-        body_draws = []
-        ed.stdscr = FakeScr()
-        ed.safe_addstr = lambda y, x, s, attr=0: drawn.append((y, s))
-        ed.draw_ui = lambda: body_draws.append("ui")
-        ed.draw_content = lambda: body_draws.append("content")
-        ed._modal_escape_consumed = lambda ch: False
-        # 2件目へ移動 (プレビューでカーソルが35行目へ) して Esc
-        keys = iter([caffee.curses.KEY_DOWN, caffee.KEY_ESC])
-        ed._get_ch = lambda: next(keys)
-        original = caffee.curses.color_pair
-        caffee.curses.color_pair = lambda n: 0
-        try:
-            ed.execute_command("problems")
-        finally:
-            caffee.curses.color_pair = original
-        # 本文は通常描画され、パネルは画面下部だけを占める
-        self.assertIn("content", body_draws)
-        panel_h = ed._list_panel_height(24, 2, True)
-        self.assertLessEqual(panel_h, 24 * 2 // 5)
-        ys = [y for y, _s in drawn]
-        self.assertTrue(all(y >= 24 - panel_h for y in ys))
-        text = "\n".join(s for _y, s in drawn)
-        self.assertIn("Problems: a.py (2)", text)
-        self.assertIn("[Enter] Jump", text)
-        # Esc で元のカーソル位置に戻る
-        self.assertEqual((ed.cursor_y, ed.cursor_x), (0, 0))
+        # 一覧は出さず、次の問題行へそのままジャンプする
+        ed.execute_command("problems")
+        self.assertEqual((ed.cursor_y, ed.cursor_x), (29, 2))
+        self.assertIn("Problem 1/2", ed.status_message)
+        self.assertIn("line 30:3", ed.status_message)
+        # 繰り返すと次へ、最後の次は先頭へ戻る
+        ed.execute_command("problems")
+        self.assertEqual((ed.cursor_y, ed.cursor_x), (34, 0))
+        self.assertIn("Problem 2/2", ed.status_message)
+        ed.execute_command("problems")
+        self.assertEqual((ed.cursor_y, ed.cursor_x), (29, 2))
+        # ジャンプ履歴で元の位置に戻れる
+        ed.execute_command("jumpback")
+        self.assertEqual((ed.cursor_y, ed.cursor_x), (34, 0))
 
     def test_external_reload_unmodified(self):
         with tempfile.TemporaryDirectory() as d:
