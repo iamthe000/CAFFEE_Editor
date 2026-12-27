@@ -19,15 +19,17 @@ There's also an [official Japanese UI plugin](https://github.com/iamthe000/CAFFE
 
 Needs Python 3.10+. On Linux, macOS, and the ChromeOS Linux shell, `curses` is part of the standard library, so there's nothing else to install. Native Windows works too: Windows Python doesn't ship `curses`, so pip pulls in `windows-curses` automatically (the integrated terminal needs a Unix pty and isn't available there — use WSL if you want that).
 
+pipx is the recommended way: no venv to activate, `caffee` just works from anywhere. `pip install caffee` also works if you want it inside an existing environment.
+
 ```bash
-pip install caffee
+pipx install caffee
 caffee            # start with the start screen
 caffee file.py    # or open a file directly
 ```
 
-To update: `pip install caffee --upgrade` (or `pipx upgrade caffee` / `uv tool upgrade caffee` if you installed it that way). CAFFEE also checks PyPI in the background at startup and shows a notice in the status bar when a newer stable release is out; `:upgrade` then updates it via pip. The check only runs at startup: after a successful check it won't check again for 24 hours, and if the check fails (e.g. you're offline) it says so in the status bar and retries on a later startup, after about an hour, instead of waiting a full day. Leaving CAFFEE open for days doesn't trigger a new check — restart it. On PEP 668 systems where pip refuses to install into the system Python, and on pipx/uv installs, `:upgrade` explains the alternative instead of running pip. In the standalone binary, the notice tells you to download the new binary. Set `check_updates` to `false` if you don't want this.
+To update: `pipx upgrade caffee` (or `pip install caffee --upgrade` / `uv tool upgrade caffee` if you installed it that way). CAFFEE also checks PyPI in the background at startup and shows a notice in the status bar when a newer stable release is out; `:upgrade` then updates it via pip. The check only runs at startup: after a successful check it won't check again for 24 hours, and if the check fails (e.g. you're offline) it says so in the status bar and retries on a later startup, after about an hour, instead of waiting a full day. Leaving CAFFEE open for days doesn't trigger a new check — restart it. On PEP 668 systems where pip refuses to install into the system Python, and on pipx/uv installs, `:upgrade` explains the alternative instead of running pip. In the standalone binary, the notice tells you to download the new binary. Set `check_updates` to `false` if you don't want this.
 
-If you copy the files by hand instead of using pip, put all the `caffee_*.py` modules next to `caffee.py` — it imports them at startup, so `caffee.py` alone won't run. On native Windows, hand-copying also needs `pip install windows-curses` first.
+If you copy the files by hand instead of using pipx/pip, put all the `caffee_*.py` modules next to `caffee.py` — it imports them at startup, so `caffee.py` alone won't run. On native Windows, hand-copying also needs `pip install windows-curses` first.
 
 Startup is a bit slow because it's Python. If that bothers you, compiling with Nuitka helps a lot — see [Nuitka_Step.md](Nuitka_Step.md).
 
