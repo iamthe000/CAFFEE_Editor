@@ -460,6 +460,48 @@ def diagnostic_inline_text(diag):
     return " ".join(parts)
 
 
+def normalize_auto_lint_interval(value):
+    """auto_lint_interval 設定を秒数にする (0 = オフ)。
+
+    デフォルトはオフ。数値 (数値文字列も可) で 1 以上ならその秒数
+    ごとに自動チェックし、0 以下・真偽値・読めない値はオフ。
+    極端に小さい間隔で外部ツールを叩き続けないよう下限は1秒、
+    上限は1時間。
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, str):
+        try:
+            value = float(value.strip())
+        except ValueError:
+            return 0
+    if not isinstance(value, (int, float)):
+        return 0
+    if value != value or value in (float("inf"), float("-inf")):
+        return 0
+    if value < 1:
+        return 0
+    return min(float(value), 3600.0)
+
+
+def diagnostics_signature(diagnostics):
+    """診断集合の比較用署名 (順序に依らない)。
+
+    自動lintで「前回と変わったときだけ」通知するための判定に使う。
+    """
+    items = []
+    for diag in diagnostics or []:
+        items.append((
+            diag.get("path") or "",
+            diag.get("line") if isinstance(diag.get("line"), int) else -1,
+            diag.get("col") if isinstance(diag.get("col"), int) else -1,
+            diag.get("severity") or "",
+            diag.get("code") or "",
+            " ".join((diag.get("message") or "").split()),
+        ))
+    return tuple(sorted(items))
+
+
 def run_linter(command, filename=None, cwd=None):
     """lint を実行し (diagnostics, エラー) を返す。
 
@@ -471,7 +513,8 @@ def run_linter(command, filename=None, cwd=None):
         return [], "Empty linter command."
     try:
         proc = subprocess.run(
-            argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            argv, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             timeout=LINT_TIMEOUT_SEC, cwd=cwd)
     except FileNotFoundError:
         return [], f"Linter not found: {argv[0]}"

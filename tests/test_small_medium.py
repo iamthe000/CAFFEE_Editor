@@ -11,8 +11,10 @@ from caffee_encoding import decode_bytes, encode_text
 from caffee_external import (
     DEFAULT_FORMATTERS, DEFAULT_LINTERS, command_for,
     diagnostic_inline_text, diagnostic_span, diagnostics_by_line,
-    format_problem_list, parse_diagnostics, run_formatter, run_linter,
-    split_diagnostic_message)
+    diagnostics_signature, format_problem_list,
+    normalize_auto_lint_interval, parse_diagnostics, run_formatter,
+    run_linter, split_diagnostic_message)
+from caffee_state import sanitize_config
 from caffee_keybindings import parse_key_spec, resolve_keybindings
 from caffee_navigation import Bookmarks, JumpHistory
 from caffee_project import Gitignore, editorconfig_settings
@@ -413,6 +415,130 @@ class EditorIntegrationTest(unittest.TestCase):
         # 選択中の詳細は折り返されて全文 (末尾の tail) まで出る
         self.assertIn("tail", text)
         self.assertIn("[Left/Right] Scroll", text)
+
+    def test_auto_lint_interval_setting(self):
+        # デフォルトはオフ。0以下・読めない値はオフのまま
+        self.assertEqual(caffee.DEFAULT_CONFIG["auto_lint_interval"], 0)
+        for value in (0, -5, "0", "abc", True, None):
+            self.assertEqual(normalize_auto_lint_interval(value), 0)
+        self.assertEqual(normalize_auto_lint_interval(5), 5)
+        self.assertEqual(normalize_auto_lint_interval("5"), 5)
+        self.assertEqual(normalize_auto_lint_interval(99999), 3600)
+        cfg = sanitize_config({"auto_lint_interval": -5},
+                              caffee.DEFAULT_CONFIG)
+        self.assertEqual(cfg["auto_lint_interval"], 0)
+        cfg = sanitize_config({"auto_lint_interval": "5"},
+                              caffee.DEFAULT_CONFIG)
+        self.assertEqual(cfg["auto_lint_interval"], 5)
+        # 署名は順序に依らず、内容が変われば変わる
+        diags = parse_diagnostics(
+            "a.py:1:1: E501 x\na.py:2:1: F401 y\n", ".", "a.py")
+        self.assertEqual(diagnostics_signature(diags),
+                         diagnostics_signature(list(reversed(diags))))
+        self.assertNotEqual(diagnostics_signature(diags),
+                            diagnostics_signature(diags[:1]))
+
+    def test_auto_lint_runs_in_background_and_notifies_on_change(self):
+        ed = make_editor(["bad"], filename="a.py")
+        ed.config["linters"] = {".py": "mylint {filename}"}
+        jobs = []
+
+        class FakeThread:
+            def __init__(self, target=None, args=(), daemon=None):
+                self.target, self.args = target, args
+
+            def start(self):
+                jobs.append(self.args[0])
+
+        original = caffee.threading.Thread
+        caffee.threading.Thread = FakeThread
+        try:
+            # デフォルト (0) では何もしない
+            self.assertFalse(ed._maybe_auto_lint(now=1000.0))
+            self.assertEqual(jobs, [])
+            ed.config["auto_lint_interval"] = 5
+            # 編集が止まるまで少し待ってから開始する
+            ed._maybe_auto_lint(now=1000.0)
+            ed._maybe_auto_lint(now=1000.5)
+            self.assertEqual(jobs, [])
+            ed._maybe_auto_lint(now=1001.1)
+            self.assertEqual(len(jobs), 1)
+            self.assertEqual(jobs[0]["text"], "bad")
+            # 結果を反映すると診断が付き、変化したので通知する
+            ed._auto_lint_running = False
+            diags = parse_diagnostics(
+                "a.py:1:1: E501 line too long\n", ".", "a.py")
+            ed._pending_auto_lint_result = {
+                "tab": ed.current_tab,
+                "snapshot": jobs[0]["snapshot"],
+                "diagnostics": diags, "error": None}
+            self.assertTrue(ed._maybe_auto_lint(now=1002.0))
+            self.assertEqual(ed.current_tab.diagnostics, diags)
+            self.assertIn("Lint: 1 problem(s)", ed.status_message)
+            # 内容が変わらなければ間隔を過ぎても再実行しない
+            ed._maybe_auto_lint(now=1010.0)
+            ed._maybe_auto_lint(now=1011.1)
+            self.assertEqual(len(jobs), 1)
+            # 編集しても間隔 (前回開始から5秒) 内は開始しない
+            ed.buffer.lines[0] = "still bad"
+            ed._maybe_auto_lint(now=1012.0)
+            ed._maybe_auto_lint(now=1013.1)
+            self.assertEqual(len(jobs), 2)
+            # 同じ結果なら赤いバーで騒がない
+            ed._auto_lint_running = False
+            ed.status_message = ""
+            ed._pending_auto_lint_result = {
+                "tab": ed.current_tab,
+                "snapshot": jobs[1]["snapshot"],
+                "diagnostics": list(diags), "error": None}
+            ed._maybe_auto_lint(now=1014.0)
+            self.assertEqual(ed.status_message, "")
+            # 問題が消えたら変化として一度だけ知らせる
+            ed.buffer.lines[0] = "good"
+            ed._maybe_auto_lint(now=1020.0)
+            ed._maybe_auto_lint(now=1021.1)
+            self.assertEqual(len(jobs), 3)
+            ed._auto_lint_running = False
+            ed._pending_auto_lint_result = {
+                "tab": ed.current_tab,
+                "snapshot": jobs[2]["snapshot"],
+                "diagnostics": [], "error": None}
+            ed._maybe_auto_lint(now=1022.0)
+            self.assertEqual(ed.current_tab.diagnostics, [])
+            self.assertIn("no problems", ed.status_message)
+        finally:
+            caffee.threading.Thread = original
+
+    def test_auto_lint_worker_checks_unsaved_buffer_via_temp_copy(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.py")
+            with open(path, "w") as f:
+                f.write("good\n")
+            script = os.path.join(d, "mylint.py")
+            with open(script, "w") as f:
+                f.write(
+                    "import sys\n"
+                    "text = open(sys.argv[1]).read()\n"
+                    "if 'bad' in text:\n"
+                    "    print(f'{sys.argv[1]}:1:1: E501 bad word')\n")
+            ed = make_editor(["bad"], filename=path)
+            ed.current_tab.modified = True
+            job = {
+                "tab": ed.current_tab, "filename": path,
+                "command": f"{sys.executable} {script} {{filename}}",
+                "snapshot": ed._lint_snapshot_key(ed.current_tab),
+                "modified": True, "text": "bad\n",
+                "encoding": "utf-8", "bom": False}
+            ed._auto_lint_running = True
+            ed._auto_lint_worker(job)
+            result = ed._pending_auto_lint_result
+            self.assertIsNone(result["error"])
+            self.assertEqual(len(result["diagnostics"]), 1)
+            # 一時コピーのパスではなく実ファイルの診断として返る
+            self.assertEqual(result["diagnostics"][0]["path"], path)
+            # 一時コピーは残らない
+            self.assertEqual(sorted(os.listdir(d)),
+                             ["a.py", "mylint.py"])
 
     def test_problems_jumps_to_next_without_panel(self):
         lines = [f"line{i}" for i in range(40)]

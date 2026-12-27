@@ -146,7 +146,8 @@ from caffee_encoding import (
 )
 from caffee_external import (
     DEFAULT_FORMATTERS, DEFAULT_LINTERS, command_for,
-    diagnostic_inline_text, run_formatter, run_linter)
+    diagnostic_inline_text, diagnostics_signature,
+    normalize_auto_lint_interval, run_formatter, run_linter)
 from caffee_keybindings import key_event_matches, resolve_keybindings
 from caffee_navigation import Bookmarks, JumpHistory
 from caffee_project import Gitignore, editorconfig_settings
@@ -462,6 +463,7 @@ DEFAULT_CONFIG = {
     "formatters": {}, # 拡張子/言語 -> コマンド (空なら対応言語のデフォルト、""で無効化)
     "linters": {}, # 拡張子/言語 -> コマンド (空なら対応言語のデフォルト、""で無効化)
     "show_diagnostics_inline": True, # 診断を編集画面に出すか (重大度色の下線・行末メッセージ・カーソル行はステータスバーにも)
+    "auto_lint_interval": 0, # 自動lintの間隔(秒)。0=オフ (デフォルト)。1以上でその秒数ごとに背景でチェックし、結果が変わったときだけ通知
     "keybindings": {}, # アクション名 -> キー表記 ("^S", "M-q", "F5" 等)
     "check_updates": True, # 起動時にPyPIで新しい正式版を確認するか (成功したら24時間、失敗したら1時間空けて起動し直すまで再確認しない)
     "keep_search_highlight": False, # 検索UIを閉じた後もマッチのハイライトを残すか
@@ -3175,6 +3177,8 @@ class EditorTab:
         self.bom = False
         self.editorconfig = {}  # このファイルに効く EditorConfig 解釈済み設定
         self.diagnostics = []  # lint 結果 [{path,line,col,message}]
+        self._auto_lint_done_snapshot = None  # 自動lint済みのバッファ状態
+        self._auto_lint_error = None  # 自動lintで通知済みのエラー (繰り返し騒がない)
         self._external_notified_mtime = None
         self._pending_history = None  # 未確定の編集前スナップショット
         self.mark_saved()
@@ -3294,6 +3298,9 @@ class Editor(EditorDrawMixin):
         self._update_check_running = False # アップデート確認スレッド実行中か
         self._pending_upgrade_result = None # :upgrade 完了通知待ち (成功か, 文)
         self._pending_notices = [] # 重要な表示を上書きせず後で出す通知
+        self._auto_lint_last_check = 0.0 # 自動lintを最後に開始した時刻
+        self._auto_lint_running = False # 自動lintスレッド実行中か
+        self._pending_auto_lint_result = None # 自動lint完了通知待ち
         self.tabs = []
         self.active_tab_idx = 0
         self.height, self.width = stdscr.getmaxyx()
@@ -9772,16 +9779,54 @@ class Editor(EditorDrawMixin):
                             timeout=3)
             return
         diagnostics, error = run_linter(command, self.filename)
+        tab = self.current_tab
+        self._apply_lint_result(tab, diagnostics, error,
+                                always_notify=True)
+        if not error and not tab.modified:
+            # 保存済み内容への手動lintは自動lint済みとして扱い、
+            # 直後に同じ内容を自動で再実行しない。未保存の変更が
+            # ある場合はディスク上の内容への診断なので対象外。
+            tab._auto_lint_done_snapshot = \
+                self._lint_snapshot_key(tab)
+
+    def _lint_snapshot_key(self, tab):
+        """バッファ内容の識別子 (編集のたびに変わる)。"""
+        lines = tab.buffer.lines
+        return (id(lines), getattr(lines, "version", 0), tab.filename)
+
+    def _apply_lint_result(self, tab, diagnostics, error,
+                           always_notify=False, allow_notify=True):
+        """lint結果をタブへ反映する。再描画が要れば True。
+
+        一覧は出さない。問題行は下線・行番号の色・行末
+        メッセージで分かるので、赤いメッセージバーに件数と
+        最初の問題行を数秒出すだけにして作業を止めない。
+        自動lint (always_notify=False) では、前回と結果が
+        変わったときだけ通知し、毎回騒がない。
+        """
+        is_current = bool(getattr(self, "tabs", None)) and \
+            tab is self.current_tab
         if error:
-            self.set_status(error, timeout=5)
-            return
-        self.current_tab.diagnostics = diagnostics
+            already = getattr(tab, "_auto_lint_error", None) == error
+            tab._auto_lint_error = error
+            if allow_notify and is_current and \
+                    (always_notify or not already) and \
+                    (always_notify or not self._status_busy()):
+                self.set_status(error, timeout=5)
+                return True
+            return False
+        tab._auto_lint_error = None
+        changed = diagnostics_signature(
+            getattr(tab, "diagnostics", [])) != \
+            diagnostics_signature(diagnostics)
+        tab.diagnostics = diagnostics
+        if not allow_notify or not is_current:
+            return changed and is_current
+        if not always_notify and (not changed or self._status_busy()):
+            return changed
         if not diagnostics:
             self.set_status("Lint: no problems.", timeout=3)
-            return
-        # 一覧は出さない。問題行は下線・行番号の色・行末
-        # メッセージで分かるので、赤いメッセージバーに件数と
-        # 最初の問題行を数秒出すだけにして作業を止めない。
+            return True
         first = min(diagnostics,
                     key=lambda d: (d["line"], d["col"]))
         self.set_status(
@@ -9790,6 +9835,152 @@ class Editor(EditorDrawMixin):
             f"{diagnostic_inline_text(first)}"
             "  (:problems for next)",
             timeout=4)
+        return True
+
+    def _maybe_auto_lint(self, now=None):
+        """auto_lint_interval 秒ごとに背景でlintをチェックする。
+
+        デフォルト (0) はオフ。編集が止まって少し経ってから
+        開始し、実行は別スレッドなので入力はブロックしない。
+        未保存の変更は同じフォルダの一時コピーに対して
+        チェックする (保存しなくてもVS Codeのように分かる)。
+        内容が前回チェック時と変わっていなければ再実行しない。
+        戻り値は再描画が要るかどうか。
+        """
+        interval = normalize_auto_lint_interval(
+            self.config.get("auto_lint_interval", 0))
+        redraw = False
+        pending = getattr(self, "_pending_auto_lint_result", None)
+        if pending is not None:
+            self._pending_auto_lint_result = None
+            redraw = self._apply_auto_lint_result(
+                pending, allow_notify=interval > 0) or redraw
+        if interval <= 0 or getattr(self, "_auto_lint_running", False):
+            return redraw
+        if not getattr(self, "tabs", None):
+            return redraw
+        tab = self.current_tab
+        if not tab.filename or getattr(tab, "read_only", False):
+            return redraw
+        snapshot = self._lint_snapshot_key(tab)
+        if snapshot == getattr(tab, "_auto_lint_done_snapshot", None):
+            return redraw
+        if now is None:
+            now = time.time()
+        # 編集が止まるまで待つ (最大1秒)。打ち続けている間は
+        # 開始せず、止まったら間隔の範囲でチェックする。
+        if getattr(self, "_auto_lint_pending_snapshot", None) != snapshot:
+            self._auto_lint_pending_snapshot = snapshot
+            self._auto_lint_pending_since = now
+            return redraw
+        if now - getattr(self, "_auto_lint_pending_since", now) < \
+                min(1.0, interval):
+            return redraw
+        if now - getattr(self, "_auto_lint_last_check", 0.0) < interval:
+            return redraw
+        command = command_for(self.config.get("linters", {}),
+                              tab.filename, self._syntax_name(),
+                              defaults=DEFAULT_LINTERS)
+        if not command:
+            return redraw
+        job = {
+            "tab": tab,
+            "filename": tab.filename,
+            "command": command,
+            "snapshot": snapshot,
+            "modified": bool(tab.modified),
+            "text": join_content(
+                tab.buffer.lines, tab.newline, tab.final_newline,
+                getattr(tab, "line_endings", None)),
+            "encoding": getattr(tab, "encoding", "utf-8"),
+            "bom": bool(getattr(tab, "bom", False)),
+        }
+        self._auto_lint_last_check = now
+        self._auto_lint_running = True
+        try:
+            thread = threading.Thread(
+                target=self._auto_lint_worker, args=(job,),
+                daemon=True)
+            thread.start()
+        except Exception:
+            self._auto_lint_running = False
+            raise
+        return redraw
+
+    def _auto_lint_worker(self, job):
+        """自動lintを背景で実行し、結果をメインループへ渡す。"""
+        temp_path = None
+        diagnostics, error = [], None
+        try:
+            target = job["filename"]
+            if "{filename}" in job["command"] and job["modified"]:
+                # 未保存の変更をチェックするため、同じフォルダに
+                # 一時コピーを置く (lint設定の探索が実ファイルと
+                # 同じ場所から効く)。終わったら必ず消す。
+                temp_path = self._write_auto_lint_temp(job)
+                target = temp_path
+            diagnostics, error = run_linter(job["command"], target)
+            if temp_path:
+                temp_name = os.path.basename(temp_path)
+                real_name = os.path.basename(job["filename"])
+                for diag in diagnostics:
+                    if os.path.basename(diag.get("path") or "") == \
+                            temp_name:
+                        diag["path"] = job["filename"]
+                    if temp_name in (diag.get("message") or ""):
+                        diag["message"] = diag["message"].replace(
+                            temp_name, real_name)
+        except Exception as e:
+            diagnostics, error = [], f"Linter error: {e}"
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+            self._pending_auto_lint_result = {
+                "tab": job["tab"],
+                "snapshot": job["snapshot"],
+                "diagnostics": diagnostics,
+                "error": error,
+            }
+            self._auto_lint_running = False
+
+    @staticmethod
+    def _write_auto_lint_temp(job):
+        filename = job["filename"]
+        directory = os.path.dirname(os.path.abspath(filename))
+        stem, ext = os.path.splitext(os.path.basename(filename))
+        try:
+            raw = encode_text(job["text"], job["encoding"], job["bom"])
+        except (UnicodeEncodeError, LookupError):
+            raw = job["text"].encode("utf-8", errors="replace")
+        for folder in (directory, None):
+            try:
+                fd, path = tempfile.mkstemp(
+                    prefix=f"{stem}.caffee-lint-", suffix=ext,
+                    dir=folder)
+                break
+            except OSError:
+                if folder is None:
+                    raise
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        return path
+
+    def _apply_auto_lint_result(self, result, allow_notify=True):
+        tab = result["tab"]
+        if tab not in getattr(self, "tabs", []):
+            return False
+        if result["snapshot"] != self._lint_snapshot_key(tab):
+            # チェック中に編集された。古い内容への診断は捨て、
+            # 次の間隔で新しい内容をチェックする。
+            return False
+        if not result["error"]:
+            tab._auto_lint_done_snapshot = result["snapshot"]
+        return self._apply_lint_result(
+            tab, result["diagnostics"], result["error"],
+            always_notify=False, allow_notify=allow_notify)
 
     def _command_problems(self, *args):
         """次の問題行へジャンプし、赤いバーに数秒だけ出す。
@@ -12562,6 +12753,8 @@ class Editor(EditorDrawMixin):
                 if self.explorer.maybe_auto_refresh():
                     needs_redraw = True
             self._maybe_autosave()
+            if self._maybe_auto_lint():
+                needs_redraw = True
             if time.time() - self._last_session_save > 2:
                 self._save_session_now()
             if self.status_message != status_before:

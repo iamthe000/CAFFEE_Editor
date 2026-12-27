@@ -220,6 +220,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 - `auto_reload_external` — ファイルが外部で変わったとき、未編集のタブは自動再読み込み、編集中のタブは通知のみ（デフォルト `true`）
 - `trim_trailing_whitespace_on_save` / `ensure_final_newline_on_save` — 保存時の整形（どちらもデフォルト `false`。EditorConfig でファイルごとに有効化できる）
 - `format_on_save` / `formatters` / `linters` — 拡張子・言語ごとの外部ツール。対応言語にはデフォルトがあるので、ツールが入っていれば設定なしで使えます: Python は ruff、JavaScript/TypeScript/JSON/HTML/CSS/Markdown は prettier + eslint/stylelint/htmlhint/markdownlint、C/C++ は clang-format + clang-tidy、Go は gofmt + go vet、Rust は rustfmt + cargo clippy、Java は google-java-format、Ruby は rubocop、PHP は php-cs-fixer + phpstan、シェルは shfmt + shellcheck、Lua は stylua + luacheck、Perl は perltidy + perlcritic、Kotlin は ktlint、Swift は swift-format + swiftlint、Dart は dart format/analyze、Elixir は mix format + credo、Makefile は mbake。ツールが入っていなければ通知するだけで、保存は止まりません。拡張子ごとに上書き（例: `"formatters": {".py": "black -"}`）や、`""` でデフォルトの無効化もできます。`{filename}` がなければ標準入力→標準出力、あればツールがファイルを書き換える形。`:format` で手動実行、`:lint` で診断、`:problems` で次の問題行へ
+- `auto_lint_interval` — 自動lintの間隔（秒）。例: `"auto_lint_interval": 5`（または `:set auto_lint_interval 5`）。デフォルトは `0`（オフ）。設定すると、編集が止まって少し経ってから、その間隔に1回まで背景で現在のファイルをチェックします。未保存の変更も同じフォルダの一時コピーでチェックするので保存は不要で、入力が止まることもありません。赤いメッセージバーは結果が変わったときだけ出ます。`0` に戻すとオフになります
 - `keybindings` — アクションのキー割り当て変更。例: `"keybindings": {"save": "^S", "quit_editor": "M-q", "search": "F5"}`（`^X`/`Ctrl+X`、`M-x`/`Alt+x`、`F1`〜`F12`、単一文字）
 - ファイルは文字コード自動判定（UTF-8、BOM、Shift_JIS、EUC-JP、UTF-16/32）で読み、保存も同じ符号化で書き戻す。UTF-8以外はステータスバーに表示される
 
