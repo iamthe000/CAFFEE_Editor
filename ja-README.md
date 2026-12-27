@@ -17,17 +17,19 @@ PyPIのダウンロード数が3万を超えました。使ってくれている
 
 ## インストール
 
-Python 3.8以上があれば動きます。Linux、macOS、ChromeOSのLinuxシェルでは `curses` が標準ライブラリに入っているので、他に用意するものはありません。ネイティブWindowsでも動きます。Windows版Pythonには `curses` が入っていないので、pipが `windows-curses` を自動で一緒に入れます（統合ターミナルはUnixのptyが要るのでWindowsでは使えません。使いたい場合はWSLでどうぞ）。
+Python 3.10以上があれば動きます。Linux、macOS、ChromeOSのLinuxシェルでは `curses` が標準ライブラリに入っているので、他に用意するものはありません。ネイティブWindowsでも動きます。Windows版Pythonには `curses` が入っていないので、pipが `windows-curses` を自動で一緒に入れます（統合ターミナルはUnixのptyが要るのでWindowsでは使えません。使いたい場合はWSLでどうぞ）。
+
+推奨は pipx です。venvを開かなくてもどこからでも `caffee` と呼べます。既存の環境に入れたい場合は `pip install caffee` でも入ります。
 
 ```bash
-pip install caffee
+pipx install caffee
 caffee            # スタート画面から起動
 caffee file.py    # ファイルを直接開く
 ```
 
-更新は `pip install caffee --upgrade`（pipx / uv で入れた場合は `pipx upgrade caffee` / `uv tool upgrade caffee`）。あと、CAFFEE自体が起動時にバックグラウンドでPyPIを確認して、新しい正式版があればステータスバーに知らせます。そのときは `:upgrade` でpip経由の更新ができます。確認は起動時にだけ走ります。成功したら24時間は再確認せず、失敗したとき（オフライン等）はステータスバーに知らせて、1日待たず約1時間空けて起動し直したときに再確認します。何日も開きっぱなしにしても新しい確認は走らないので、再起動してください。PEP 668 でシステムPythonへの pip install が禁止されている環境や、pipx / uv で入れた環境では、`:upgrade` はpipを実行せず対処法を表示します。単体バイナリでは、新しいバイナリのダウンロードを案内します。不要なら `check_updates` を `false` にしてください。
+更新は `pipx upgrade caffee`（pipで入れた場合は `pip install caffee --upgrade`、uvの場合は `uv tool upgrade caffee`）。あと、CAFFEE自体が起動時にバックグラウンドでPyPIを確認して、新しい正式版があればステータスバーに知らせます。そのときは `:upgrade` でpip経由の更新ができます。確認は起動時にだけ走ります。成功したら24時間は再確認せず、失敗したとき（オフライン等）はステータスバーに知らせて、1日待たず約1時間空けて起動し直したときに再確認します。何日も開きっぱなしにしても新しい確認は走らないので、再起動してください。PEP 668 でシステムPythonへの pip install が禁止されている環境や、pipx / uv で入れた環境では、`:upgrade` はpipを実行せず対処法を表示します。単体バイナリでは、新しいバイナリのダウンロードを案内します。不要なら `check_updates` を `false` にしてください。
 
-pipを使わず手動で置く場合は、`caffee_*.py` を全部 `caffee.py` と同じディレクトリに置いてください。起動時に読み込むので、`caffee.py` だけでは動きません。ネイティブWindowsで手動で置く場合は、先に `pip install windows-curses` も要ります。
+pipx/pipを使わず手動で置く場合は、`caffee_*.py` を全部 `caffee.py` と同じディレクトリに置いてください。起動時に読み込むので、`caffee.py` だけでは動きません。ネイティブWindowsで手動で置く場合は、先に `pip install windows-curses` も要ります。
 
 Python製なので起動は少し遅いです。気になる人はNuitkaでコンパイルするとだいぶ速くなります。[Nuitka_Step.md](Nuitka_Step.md)をどうぞ。
 
@@ -39,7 +41,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 
 - **ファイルエクスプローラーとターミナル** — `Ctrl+F` と `Ctrl+N` でサイドのエクスプローラーとターミナルを切り替えます。どちらからも `Esc` か `Shift+↑` でエディタに戻ります。フルスクリーンのエクスプローラーは別で、スタート画面（ファイル指定なしの起動時、または `Ctrl+S` で新規タブを開いたとき。`show_splash` / `start_screen_mode` が両方ONのときだけ出ます。デフォルトは両方ON）で `Ctrl+F` を押すと入ります。エディタ内の `Ctrl+F` はサイド表示の切り替えだけです。フルスクリーンからは `Esc` / `Shift+↑` でエディタへ、`Enter` で選択ファイルを開いてエディタへ、`Ctrl+F` でサイド表示へ移ります。エクスプローラーのキーは `s` ソート項目（名前/更新日時/サイズ）、`o` 昇順/降順（降順でもディレクトリが先）、`h` 隠しファイル、`/` glob形式のワイルドカード検索（`*.py`、ワイルドカードなしは部分一致）、`a` 作成（末尾に `/` を付けるとディレクトリ）、`d` 削除、`r` 名前変更、`i` 詳細表示、`A` 一括オープン（後述）、`PgUp`/`PgDn`/`Home`/`End`、親へ戻る `Backspace`/`←`/`-` です。ディレクトリが変わると自動で更新されます。壊れたsymlinkも表示され、`d` で削除できます。
 - **検索** — `Ctrl+W` で検索UI。全マッチがハイライトされて `(現在/総件数)` が出ます。`Enter`/`Ctrl+N` と `Ctrl+P` でマッチ間を移動、`↑`/`↓` で検索履歴を、正規表現/大文字小文字/単語単位のトグルごと呼び戻せます（セッションをまたいで保持）。UI内のトグルは `Ctrl+R` 正規表現/リテラル、`Ctrl+S` 大文字小文字区別、`Ctrl+W` 単語単位。単語単位は日本語や `C++`、`-foo` のような記号終わりの語にも効きます。置換は `\1` 等の後方参照に対応し、正規表現モードでは置換文字列の `\n` が改行になります（リテラルモードでは2文字のまま）。一括置換は `Ctrl+A`。確認では件数・モード・`'old' -> 'new'` が表示されます。読み取り専用タブやVim normalモードでも検索は開けます（置換は読み取り専用では不可）。`(a+)+$` のような重いパターンは時間上限で打ち切るので、エディタごと固まることはありません。UIのマッチ件数は10,000件まで。
-- **ファイル横断検索** — `:grep [-r] [-s] [-w] <語>` でカレントディレクトリ以下を検索して、選んだマッチへジャンプします。デフォルトはリテラル・大文字小文字を区別しません。ripgrepがあれば候補行の列挙に使いますが、最終的な判定と対象ファイルの絞り込みはどちらの経路でもPythonのパターンでパス順に行うので結果は一致します（方言差が出得る正規表現は最初からPython走査）。長い形式 `--regex` / `--case-sensitive` / `--whole-word` も使えて、短いフラグは `-rsw` のようにまとめられます。フラグのような語をそのまま探すときは `:grep '-r'` と引用してください。`.env*`、バイナリ、隠しファイル、シンボリックリンク、`node_modules`、1MB超のファイルは除外。`.gitignore` は尊重しません。結果は500マッチまで。
+- **ファイル横断検索** — `:grep [-r] [-s] [-w] <語>` でカレントディレクトリ以下を検索して、選んだマッチへジャンプします。デフォルトはリテラル・大文字小文字を区別しません。ripgrepがあれば候補行の列挙に使いますが、最終的な判定と対象ファイルの絞り込みはどちらの経路でもPythonのパターンでパス順に行うので結果は一致します（方言差が出得る正規表現は最初からPython走査）。長い形式 `--regex` / `--case-sensitive` / `--whole-word` も使えて、短いフラグは `-rsw` のようにまとめられます。フラグのような語をそのまま探すときは `:grep '-r'` と引用してください。`.env*`、バイナリ、隠しファイル、シンボリックリンク、`node_modules`、1MB超のファイルは除外。`.gitignore` はデフォルトで尊重します（`respect_gitignore`）。結果は500マッチまで。
 - **スニペット** — トリガー語を打ってTab（または `:snippet`）。`$1`/`$0` がタブストップで、同じ番号の出現は入力に合わせて同期します。`$$` と `\$` はリテラルの `$`、`${1|a,b|}` の選択肢は先頭が展開され、`${1:${2:x}}` のような入れ子のデフォルトは内側のデフォルトに平坦化されます。変数（`$TM_FILENAME`）と変換（`${1/regex/format/}`）は未対応で、そのままリテラルとして残ります。組み込みは合計186件で、15言語分と `common`（下に一覧）。configの `snippets` で自作もできます。Tabで展開したくない場合は `snippet_tab_expand` を `false` にしてください。`todo` のようなコメント系は言語のコメント記法に合わせて展開されます。
 - **Git** — ブランチ名とファイル状態（`~` 変更あり、`+` 新規）が表示され、`Ctrl+D` で現在のファイルの差分、`:blame` で行ごとのblameを読み取り専用タブに開けます（タブバーでは `blame:<ファイル名>` と表示されるので、元のファイルと見分けがつきます。差分/CSV/AIのタブも同様に `diff:` / `csv:` / `ai:` が付きます）。
 - **セッション復元** — スタート画面の `[^R] Restore Session` で、前回のタブ・カーソル位置・ピン状態を戻せます（エディタ内では `:restore`）。復元は今のタブへのマージなので、未保存のタブが消えることはありません。configの `session_restore` は `true`（デフォルト、スタート画面で選択）、`"auto"`（ファイル指定なしの起動時に自動復元）、`false`（保存も復元もしない）。
@@ -150,6 +152,13 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 | `template [lang]` | | 言語テンプレートを挿入（引数なしなら一覧から選択） |
 | `macro <file>` | | CAFFEINEマクロを実行 |
 | `csv` | | CSVを表形式でプレビュー |
+| `sort [desc]` / `unique` / `join` / `trim` | | 選択行（なければ現在行）の変換：並び替え、重複行削除、1行に結合、行末空白除去 |
+| `upper` / `lower` / `title` | | 選択範囲（なければ現在行）の大文字／小文字／タイトルケース変換 |
+| `bookmark [next\|prev\|list]` / `bookmarks` | | 現在行のブックマーク切り替え（行番号欄に `*`）、ブックマーク間ジャンプ、一覧（一覧では `d` / Delete で選択中のブックマークを削除） |
+| `jumpback` / `jumpforward` | | ジャンプ履歴を戻る／進む（grep・ブックマーク・問題一覧からのジャンプ） |
+| `format` | | 言語ごとのデフォルトのフォーマッタで整形（ruff、prettier、gofmt等。`formatters` で上書き可） |
+| `lint` / `problems` | | 言語ごとのデフォルトの lint を実行（`linters` で上書き可）、問題行に印（行番号欄に `!`、問題箇所に重大度色の下線、行末にメッセージ、カーソル行の診断はステータスバーにも表示。`show_diagnostics_inline` で切替）、一覧は出さず、`:lint` は件数と最初の問題行を赤いメッセージバーに数秒出すだけ、`:problems` で次の問題行へジャンプ（繰り返しで巡回、`:jumpback` で戻る） |
+| `record start\|stop\|play\|save [name]` | | 編集操作を記録して再生、または `.caffeine` マクロとして保存 |
 | `gemini` / `openai` / `claude [prompt]` | | AIへ質問。選択範囲があればそれをコンテキストに送る（バッファ全体は送らない）。プロンプト省略時は入力を求められる |
 
 ## 設定
@@ -207,6 +216,15 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 - `displayed_keybindings` — フッターに出すキー表示（設定画面の `Keybindings...` か、setting.jsonのリストで編集）
 - `colors` — UIの色。`:set colors.header_bg RED` で個別変更できます（設定画面にcolors項目はありません）。保存は設定画面の `^O` か setting.json の直接編集で。上の例は一部だけで、`error_*`、`linenum_*`、`selection_*`、`zenkaku_bg`、`ui_border`、`explorer_dir` / `explorer_file`、`terminal_bg`、`tab_active_*` / `tab_inactive_*`、`breadcrumb_*`、`search_*` / `active_search_highlight_bg`、`cursor_line_text` / `cursor_line_bg` といったキーもあります。書いた分だけデフォルトに重ねて適用されるので、変えたいものだけ書けば大丈夫です。`templates` も同じ仕組みです（組み込みは19件で、例は2件だけ）
 - その他の項目: `backup_subdir`（`"backup"`、`~/.caffee_setting/` の下）、`show_splash` / `start_screen_mode`（どちらも `true`。どちらかを切るとスタート画面自体が出なくなり、フルスクリーンエクスプローラーやプラグイン/設定への入口もなくなります）、`splash_duration`（500ミリ秒。ファイル指定時の非対話スプラッシュ用）、`show_startup_time`（`false`）、`explorer_width`（50）/ `terminal_height`（7）、`explorer_icon_theme`（`"nerd_font"` か `"emoji"`）、`show_explorer_default` / `show_terminal_default`（どちらも `true`）、`show_relative_linenum`（`false`）、`show_breadcrumb`（`true`）、`show_char_count`（`true`）、`snippet_tab_expand`（`true`）
+
+- `respect_gitignore` — `:grep` / `:ff` / `:openall` で `.gitignore` 対象を除く（デフォルト `true`）
+- `use_editorconfig` — `.editorconfig` からインデント幅／スタイル、改行、行末空白・末尾改行、（新規ファイルの）文字コードを読む（デフォルト `true`）
+- `auto_reload_external` — ファイルが外部で変わったとき、未編集のタブは自動再読み込み、編集中のタブは通知のみ（デフォルト `true`）
+- `trim_trailing_whitespace_on_save` / `ensure_final_newline_on_save` — 保存時の整形（どちらもデフォルト `false`。EditorConfig でファイルごとに有効化できる）
+- `format_on_save` / `formatters` / `linters` — 拡張子・言語ごとの外部ツール。対応言語にはデフォルトがあるので、ツールが入っていれば設定なしで使えます: Python は ruff、JavaScript/TypeScript/JSON/HTML/CSS/Markdown は prettier + eslint/stylelint/htmlhint/markdownlint、C/C++ は clang-format + clang-tidy、Go は gofmt + go vet、Rust は rustfmt + cargo clippy、Java は google-java-format、Ruby は rubocop、PHP は php-cs-fixer + phpstan、シェルは shfmt + shellcheck、Lua は stylua + luacheck、Perl は perltidy + perlcritic、Kotlin は ktlint、Swift は swift-format + swiftlint、Dart は dart format/analyze、Elixir は mix format + credo、Makefile は mbake。ツールが入っていなければ通知するだけで、保存は止まりません。拡張子ごとに上書き（例: `"formatters": {".py": "black -"}`）や、`""` でデフォルトの無効化もできます。`{filename}` がなければ標準入力→標準出力、あればツールがファイルを書き換える形。`:format` で手動実行、`:lint` で診断、`:problems` で次の問題行へ
+- `auto_lint_interval` — 自動lintの間隔（秒）。例: `"auto_lint_interval": 5`（または `:set auto_lint_interval 5`）。デフォルトは `0`（オフ）。設定すると、編集が止まって少し経ってから、その間隔に1回まで背景で現在のファイルをチェックします。未保存の変更も同じフォルダの一時コピーでチェックするので保存は不要で、入力が止まることもありません。赤いメッセージバーは結果が変わったときだけ出ます。`0` に戻すとオフになります
+- `keybindings` — アクションのキー割り当て変更。例: `"keybindings": {"save": "^S", "quit_editor": "M-q", "search": "F5"}`（`^X`/`Ctrl+X`、`M-x`/`Alt+x`、`F1`〜`F12`、単一文字）
+- ファイルは文字コード自動判定（UTF-8、BOM、Shift_JIS、EUC-JP、UTF-16/32）で読み、保存も同じ符号化で書き戻す。UTF-8以外はステータスバーに表示される
 
 数値項目は安全な範囲に丸められるので、打ち間違えても起動できなくなることはありません。
 
@@ -277,7 +295,7 @@ ENDIF
 - タブやバッファ、キー処理、コマンドなど、エディタの状態と密に絡むものは本体の `caffee.py` に。
 - 画面なしでテストできる、状態を持たないロジックは用途を表す名前のモジュールへ。ただし細かく割りすぎず、大まかな単位で。何でも入る置き場も作りません。
 
-現在の構成（11モジュール）:
+現在の構成（17モジュール）:
 
 | ファイル | 中身 |
 |----------|------|
@@ -291,11 +309,17 @@ ENDIF
 | `caffee_state.py` | 永続化（セッション、最近開いたファイル、設定の検証）とアップデート確認 |
 | `caffee_command.py` | コマンドの引数パースとTab補完 |
 | `caffee_tetris.py` | 隠しミニゲームの盤面ロジック |
+| `caffee_project.py` | `.gitignore` と `.editorconfig` |
+| `caffee_encoding.py` | 文字コード判定と書き戻し |
+| `caffee_transform.py` | 選択範囲変換と保存時整形 |
+| `caffee_external.py` | フォーマッタ／lint 連携 |
+| `caffee_navigation.py` | ブックマークとジャンプ履歴 |
+| `caffee_keybindings.py` | 設定でのキー割り当て変更 |
 | `caffee_constants.py` | バージョンと共有定数（パッケージングのバージョン取得先でもあります） |
 
 配布はpipが主です。手動でコピーする場合は `caffee.py` だけでなく `caffee_*.py` 全部を同じ場所に置いてください。
 
-テストは `tests/` にあります（執筆時点で691件）。バグ修正には回帰テストを付けます。実行は `python -m unittest discover -s tests`。
+テストは `tests/` にあります（執筆時点で715件）。バグ修正には回帰テストを付けます。実行は `python -m unittest discover -s tests`。
 
 ブランチ運用: 作業PRは `develop` 宛て、リリースは `develop` から `main` への別PRです（`main` にタグを打つとPyPIへ自動で出ます）。大きな機能は長期のbetaブランチで育てます。その間も細かい修正は `develop` に入れ、定期的にbetaへ取り込み、安定したらbetaを `develop` に合流させます。
 

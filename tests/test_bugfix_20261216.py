@@ -226,7 +226,7 @@ class TestEditorSaveLoad(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "bin.dat")
             with open(path, "wb") as f:
-                f.write(b"\xff\xfe\x00\x01")
+                f.write(b"\x00\x01\x02\xff")
             _lines, err = ed.load_file(path)
             self.assertIsNotNone(err)
             if hasattr(os, "mkfifo"):

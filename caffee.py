@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import ast
 import bisect
 try:
     import curses
@@ -16,6 +17,7 @@ import sys
 import os
 import re
 import json
+import math
 import importlib.util
 import glob
 import datetime
@@ -138,6 +140,20 @@ from caffee_state import (
     save_session,
     session_restore_mode,
 )
+from caffee_encoding import (
+    charset_to_encoding,
+    decode_bytes,
+    encode_text,
+    encoding_label,
+)
+from caffee_external import (
+    DEFAULT_FORMATTERS, DEFAULT_LINTERS, command_for,
+    diagnostic_inline_text, diagnostics_signature,
+    normalize_auto_lint_interval, run_formatter, run_linter)
+from caffee_keybindings import key_event_matches, resolve_keybindings
+from caffee_navigation import Bookmarks, JumpHistory
+from caffee_project import Gitignore, editorconfig_settings
+from caffee_transform import cleanup_on_save, transform_lines
 from caffee_tetris import (
     TETRIS_HEIGHT,
     TETRIS_PIECE_IDS,
@@ -440,6 +456,17 @@ DEFAULT_CONFIG = {
     "tab_layout": "horizontal", # "horizontal"=上部タブバー / "vertical"=左側に縦並び (:tablayout で切替)
     "vertical_tab_width": 20, # 垂直タブの幅 (tab_layout が vertical のとき)
     "snippet_tab_expand": True, # Tabキーでスニペットを展開するか
+    "respect_gitignore": True, # :grep/:ff/:openall で .gitignore を尊重するか
+    "use_editorconfig": True, # .editorconfig を読むか
+    "auto_reload_external": True, # 外部変更時、未編集なら自動再読み込みするか
+    "trim_trailing_whitespace_on_save": False, # 保存時に行末空白を除去するか
+    "ensure_final_newline_on_save": False, # 保存時に末尾改行を付けるか
+    "format_on_save": False, # 保存時にフォーマッタを実行するか
+    "formatters": {}, # 拡張子/言語 -> コマンド (空なら対応言語のデフォルト、""で無効化)
+    "linters": {}, # 拡張子/言語 -> コマンド (空なら対応言語のデフォルト、""で無効化)
+    "show_diagnostics_inline": True, # 診断を編集画面に出すか (重大度色の下線・行末メッセージ・カーソル行はステータスバーにも)
+    "auto_lint_interval": 0, # 自動lintの間隔(秒)。0=オフ (デフォルト)。1以上でその秒数ごとに背景でチェックし、結果が変わったときだけ通知
+    "keybindings": {}, # アクション名 -> キー表記 ("^S", "M-q", "F5" 等)
     "check_updates": True, # 起動時にPyPIで新しい正式版を確認するか (成功したら24時間、失敗したら1時間空けて起動し直すまで再確認しない)
     "keep_search_highlight": False, # 検索UIを閉じた後もマッチのハイライトを残すか
     "snippets": {}, # ユーザースニペット {"common": {"todo": "..."}, "python": {...}}
@@ -1421,21 +1448,131 @@ class MacroManager:
         self.editor = editor
         self.variables = {}
 
+    # マクロ式の数値上限。9**9**9 のような冪乗で巨大整数を
+    # 計算してエディタが固まるのを防ぐ (他人からもらった
+    # .caffeine を実行する経路があるため)。
+    _EXPR_MAX_LENGTH = 200
+    _EXPR_MAX_NODES = 100
+    _EXPR_MAX_ABS = 10 ** 18
+
     def _eval_expression(self, expr):
-        """式を評価して値を返す。変数展開も行う。"""
+        """式を評価して値を返す。変数展開も行う。
+
+        eval は使わず、AST を辿って四則演算・比較・論理演算だけを
+        許可する。冪乗や中間結果には上限があり、上限を超えた式や
+        評価できない式は、従来どおり文字列のまま返す。
+        """
         # 変数をその値で置換（長い名前から順に置換して部分一致を避ける）
         processed_expr = expr
         for var in sorted(self.variables.keys(), key=len, reverse=True):
             # 単語境界を考慮して置換
             processed_expr = re.sub(r'\b' + re.escape(var) + r'\b', str(self.variables[var]), processed_expr)
-        
+
+        if len(processed_expr) > self._EXPR_MAX_LENGTH:
+            return processed_expr
+        # 許可される文字のみが含まれているか確認（セキュリティのため）
+        if not re.match(r'^[0-9\s\+\-\*\/\(\)\%\>\<\=\!\&\|\.]+$', processed_expr):
+            return processed_expr
         try:
-            # 許可される文字のみが含まれているか確認（セキュリティのため）
-            if re.match(r'^[0-9\s\+\-\*\/\(\)\%\>\<\=\!\&\|\.]+$', processed_expr):
-                return eval(processed_expr)
+            tree = ast.parse(processed_expr, mode='eval')
+            if sum(1 for _ in ast.walk(tree)) > self._EXPR_MAX_NODES:
+                return processed_expr
+            return self._eval_ast_node(tree.body)
         except Exception:
-            pass
-        return processed_expr
+            return processed_expr
+
+    def _check_expr_number(self, value):
+        """マクロ式の中間結果が上限内か確認して返す。"""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            if abs(value) > self._EXPR_MAX_ABS:
+                raise ValueError("macro expression result too large")
+            return value
+        if isinstance(value, float):
+            if not math.isfinite(value) or abs(value) > self._EXPR_MAX_ABS:
+                raise ValueError("macro expression result too large")
+            return value
+        raise ValueError("unsupported macro expression value")
+
+    def _eval_ast_node(self, node):
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+                return self._check_expr_number(node.value)
+            raise ValueError("unsupported constant")
+        if isinstance(node, ast.UnaryOp):
+            operand = self._eval_ast_node(node.operand)
+            if isinstance(node.op, ast.UAdd):
+                return self._check_expr_number(+operand)
+            if isinstance(node.op, ast.USub):
+                return self._check_expr_number(-operand)
+            if isinstance(node.op, ast.Not):
+                return not operand
+            raise ValueError("unsupported unary operator")
+        if isinstance(node, ast.BoolOp):
+            result = self._eval_ast_node(node.values[0])
+            for value_node in node.values[1:]:
+                if isinstance(node.op, ast.And) and not result:
+                    return result
+                if isinstance(node.op, ast.Or) and result:
+                    return result
+                result = self._eval_ast_node(value_node)
+            return result
+        if isinstance(node, ast.Compare):
+            left = self._eval_ast_node(node.left)
+            for op, comparator in zip(node.ops, node.comparators):
+                right = self._eval_ast_node(comparator)
+                if isinstance(op, ast.Eq):
+                    ok = left == right
+                elif isinstance(op, ast.NotEq):
+                    ok = left != right
+                elif isinstance(op, ast.Lt):
+                    ok = left < right
+                elif isinstance(op, ast.LtE):
+                    ok = left <= right
+                elif isinstance(op, ast.Gt):
+                    ok = left > right
+                elif isinstance(op, ast.GtE):
+                    ok = left >= right
+                else:
+                    raise ValueError("unsupported comparison")
+                if not ok:
+                    return False
+                left = right
+            return True
+        if isinstance(node, ast.BinOp):
+            left = self._eval_ast_node(node.left)
+            right = self._eval_ast_node(node.right)
+            if isinstance(node.op, ast.Pow):
+                # 計算前に結果の桁数を見積もる。9**9**9 は
+                # 内側の 9**9 の時点で上限を超えて弾かれる。
+                if abs(right) > 64:
+                    raise ValueError("macro exponent too large")
+                if abs(left) > 1 and right > 0:
+                    digits = right * math.log10(abs(left))
+                    if digits > 18:
+                        raise ValueError("macro expression result too large")
+                return self._check_expr_number(left ** right)
+            if isinstance(node.op, ast.Add):
+                result = left + right
+            elif isinstance(node.op, ast.Sub):
+                result = left - right
+            elif isinstance(node.op, ast.Mult):
+                result = left * right
+            elif isinstance(node.op, ast.Div):
+                result = left / right
+            elif isinstance(node.op, ast.FloorDiv):
+                result = left // right
+            elif isinstance(node.op, ast.Mod):
+                result = left % right
+            elif isinstance(node.op, ast.BitAnd):
+                result = left & right
+            elif isinstance(node.op, ast.BitOr):
+                result = left | right
+            else:
+                raise ValueError("unsupported binary operator")
+            return self._check_expr_number(result)
+        raise ValueError("unsupported macro expression")
 
     def _substitute_vars(self, text):
         """文字列内の {var} を変数の値で置換する"""
@@ -3148,6 +3285,13 @@ class EditorTab:
         self.pinned = False
         self.saved_lines = list(buffer.lines)
         self.final_newline = False
+        self.encoding = "utf-8"  # 元の文字コード (保存時に同じ符号化で書く)
+        self.bom = False
+        self.editorconfig = {}  # このファイルに効く EditorConfig 解釈済み設定
+        self.diagnostics = []  # lint 結果 [{path,line,col,message}]
+        self._auto_lint_done_snapshot = None  # 自動lint済みのバッファ状態
+        self._auto_lint_error = None  # 自動lintで通知済みのエラー (繰り返し騒がない)
+        self._external_notified_mtime = None
         self._pending_history = None  # 未確定の編集前スナップショット
         self.mark_saved()
         # newline / line_endings は Buffer 側で保持する (下のプロパティ)。
@@ -3246,6 +3390,12 @@ class Editor(EditorDrawMixin):
         self.nerd_font_icons = dict(NERD_FONT_ICONS)
         self.plugin_key_bindings = {}
         self.plugin_commands = {}
+        self.bookmarks = Bookmarks()
+        self.jump_history = JumpHistory()
+        self._macro_recording = False
+        self._macro_ops = []
+        self._macro_replaying = False
+        self._custom_keybindings = {}
         # プラグインが登録した設定デフォルト/テンプレート。
         # :reload で setting.json から消えたキーを、古いユーザー値
         # ではなく登録デフォルトへ戻すために覚えておく。
@@ -3260,6 +3410,9 @@ class Editor(EditorDrawMixin):
         self._update_check_running = False # アップデート確認スレッド実行中か
         self._pending_upgrade_result = None # :upgrade 完了通知待ち (成功か, 文)
         self._pending_notices = [] # 重要な表示を上書きせず後で出す通知
+        self._auto_lint_last_check = 0.0 # 自動lintを最後に開始した時刻
+        self._auto_lint_running = False # 自動lintスレッド実行中か
+        self._pending_auto_lint_result = None # 自動lint完了通知待ち
         self.tabs = []
         self.active_tab_idx = 0
         self.height, self.width = stdscr.getmaxyx()
@@ -3276,6 +3429,9 @@ class Editor(EditorDrawMixin):
             self._user_template_languages = {
                 lang for lang, body in user_templates.items()
                 if isinstance(lang, str) and isinstance(body, str)}
+
+        self._custom_keybindings = resolve_keybindings(
+            self.config.get("keybindings", {}))
 
         # AI API設定もプラグインより前に読む
         self.ai_api_config, ai_api_error = load_ai_api_config()
@@ -3301,8 +3457,11 @@ class Editor(EditorDrawMixin):
 
         # 最初のタブは下で作る (tabs 自体はプラグイン読み込み前に用意済み)
         # 最初のタブを作成
-        initial_lines, load_err, nl, final_nl, endings = \
-            self.load_file_detailed(filename)
+        _full = self.load_file_full(filename)
+        initial_lines, load_err = _full["lines"], _full["error"]
+        nl, final_nl, endings = (_full["newline"],
+                                 _full["final_newline"],
+                                 _full["line_endings"])
         mtime = None
         if filename and not load_err and os.path.exists(filename):
             try: mtime = os.path.getmtime(filename)
@@ -3315,6 +3474,7 @@ class Editor(EditorDrawMixin):
         first_tab.newline = nl
         first_tab.final_newline = final_nl
         first_tab.line_endings = endings
+        self._apply_file_metadata(first_tab, _full)
         first_tab.mark_saved()
         self._update_tab_git_status(first_tab)
         self.tabs.append(first_tab)
@@ -3500,6 +3660,21 @@ class Editor(EditorDrawMixin):
             'openall': self._command_openall,
             'tetris': self._command_tetris,
             'reload': self.reload_config,
+            'sort': lambda *a: self._command_transform('sort', *a),
+            'unique': lambda *a: self._command_transform('unique', *a),
+            'upper': lambda *a: self._command_transform('upper', *a),
+            'lower': lambda *a: self._command_transform('lower', *a),
+            'title': lambda *a: self._command_transform('title', *a),
+            'join': lambda *a: self._command_transform('join', *a),
+            'trim': lambda *a: self._command_transform('trim', *a),
+            'bookmark': self._command_bookmark,
+            'bookmarks': self._command_bookmarks,
+            'jumpback': self._command_jumpback,
+            'jumpforward': self._command_jumpforward,
+            'format': self._command_format,
+            'lint': self._command_lint,
+            'problems': self._command_problems,
+            'record': self._command_record,
         }
         return self.commands
 
@@ -3813,6 +3988,7 @@ class Editor(EditorDrawMixin):
         new_tab = self.current_tab
         self._clear_suggestions(new_tab)
         self._clear_snippet_selection(new_tab)
+        self._check_external_change(new_tab)
         self._refresh_git_branch(force=True)
         self._ensure_cursor_visible()
 
@@ -3973,6 +4149,15 @@ class Editor(EditorDrawMixin):
                 curses.init_pair(37, self._get_color(
                     c.get("diff_remove", "RED")), cursor_bg)
 
+                # 診断 (lint) の重大度色。背景は端末デフォルトのまま
+                # で、下線属性と組み合わせて波線の代わりにする。
+                curses.init_pair(38, self._get_color(
+                    c.get("diagnostic_error", "RED")), -1)
+                curses.init_pair(39, self._get_color(
+                    c.get("diagnostic_warning", "YELLOW")), -1)
+                curses.init_pair(40, self._get_color(
+                    c.get("diagnostic_info", "CYAN")), -1)
+
             except curses.error:
                 pass
 
@@ -4001,29 +4186,171 @@ class Editor(EditorDrawMixin):
         return lines, err
 
     def load_file_detailed(self, filename):
-        """(lines, error, newline, final_newline, line_endings) を返す。
+        """(lines, error, newline, final_newline, line_endings) を返す。"""
+        full = self.load_file_full(filename)
+        return (full["lines"], full["error"], full["newline"],
+                full["final_newline"], full["line_endings"])
+
+    def load_file_full(self, filename):
+        """読込結果 dict を返す (文字コード・BOM 含む)。
 
         存在しないファイルは新規作成としてエラーなし。FIFO/デバイス/
         ディレクトリ等の通常ファイル以外はハング回避のためエラーにする。
+        文字コードは UTF-8/BOM付き/Shift_JIS/EUC-JP を自動判定する。
         """
+        result = {"lines": [""], "error": None, "newline": "\n",
+                  "final_newline": False, "line_endings": [""],
+                  "encoding": "utf-8", "bom": False}
         if not filename:
-            return [""], None, "\n", False, [""]
+            return result
         try:
             st = os.stat(filename)
         except FileNotFoundError:
-            return [""], None, "\n", False, [""]
+            return result
         except OSError as e:
-            return [""], f"Error loading file: {e}", "\n", False, [""]
+            result["error"] = f"Error loading file: {e}"
+            return result
         if not stat.S_ISREG(st.st_mode):
-            return [""], f"Not a regular file: {filename}", "\n", False, [""]
+            result["error"] = f"Not a regular file: {filename}"
+            return result
         try:
-            with open(filename, 'r', encoding='utf-8', newline='') as f:
-                text = f.read()
+            with open(filename, 'rb') as f:
+                raw = f.read()
+            text, encoding, bom, _label = decode_bytes(raw)
         except (OSError, UnicodeDecodeError) as e:
-            return [""], f"Error loading file: {e}", "\n", False, [""]
+            result["error"] = f"Error loading file: {e}"
+            return result
         lines, newline, final_newline, endings = \
             split_content_detailed(text)
-        return lines, None, newline, final_newline, endings
+        result.update(lines=lines, newline=newline,
+                      final_newline=final_newline, line_endings=endings,
+                      encoding=encoding, bom=bom)
+        return result
+
+    def _apply_file_metadata(self, tab, full):
+        """読込結果の文字コードと EditorConfig をタブへ反映する。"""
+        tab.encoding = full.get("encoding", "utf-8")
+        tab.bom = bool(full.get("bom", False))
+        tab.editorconfig = {}
+        if tab.filename and self.config.get("use_editorconfig", True):
+            try:
+                tab.editorconfig = editorconfig_settings(tab.filename)
+            except Exception:
+                tab.editorconfig = {}
+            charset = charset_to_encoding(
+                tab.editorconfig.get("charset"))
+            # 既存ファイルの実符号化が優先。新規 (空) のときだけ
+            # EditorConfig の charset で書き始める。
+            if charset and not os.path.exists(tab.filename):
+                tab.encoding, tab.bom = charset
+            if "newline" in tab.editorconfig \
+                    and not os.path.exists(tab.filename):
+                tab.newline = tab.editorconfig["newline"]
+
+    def _tab_editorconfig(self, tab=None):
+        tab = tab if tab is not None else self.current_tab
+        return getattr(tab, "editorconfig", {}) or {}
+
+    def _use_soft_tabs(self):
+        ec = self._tab_editorconfig()
+        if "use_soft_tabs" in ec:
+            return bool(ec["use_soft_tabs"])
+        return bool(self.config.get("use_soft_tabs", True))
+
+    def _check_external_change(self, tab=None):
+        """外部変更を検知する。未編集なら自動再読み込み、編集中は通知。
+
+        再読み込みしたら True。
+        """
+        tab = tab if tab is not None else self.current_tab
+        filename = getattr(tab, "filename", None)
+        if not filename or "://" in filename or tab.read_only:
+            return False
+        if not tab.file_mtime:
+            return False
+        try:
+            mtime = os.path.getmtime(filename)
+        except OSError:
+            return False
+        if mtime == tab.file_mtime:
+            return False
+        if tab.modified or not self.config.get(
+                "auto_reload_external", True):
+            if getattr(tab, "_external_notified_mtime", None) != mtime:
+                tab._external_notified_mtime = mtime
+                self.set_status(
+                    "File changed on disk"
+                    + (" (unsaved changes kept)." if tab.modified
+                       else "."),
+                    timeout=5)
+            return False
+        full = self.load_file_full(filename)
+        if full["error"]:
+            self.set_status(full["error"], timeout=5)
+            return False
+        cursor = (tab.cursor_y, tab.cursor_x)
+        tab.buffer = Buffer(full["lines"])
+        tab.newline = full["newline"]
+        tab.final_newline = full["final_newline"]
+        tab.line_endings = full["line_endings"]
+        self._apply_file_metadata(tab, full)
+        tab.file_mtime = mtime
+        tab._external_notified_mtime = None
+        tab.modified = False
+        tab.mark_saved()
+        tab.cursor_y = max(0, min(cursor[0], len(tab.buffer) - 1))
+        tab.cursor_x = max(0, min(
+            cursor[1], len(tab.buffer.lines[tab.cursor_y])))
+        tab.scroll_offset = max(
+            0, min(tab.scroll_offset, len(tab.buffer) - 1))
+        self.set_status(f"Reloaded {filename} (changed on disk).",
+                        timeout=3)
+        return True
+
+    # --- ブックマーク / ジャンプ履歴 ---
+    def _bookmark_key(self, tab=None):
+        tab = tab if tab is not None else self.current_tab
+        return tab.filename or f"tab:{id(tab)}"
+
+    def _current_pos(self):
+        return (self.filename or f"tab:{id(self.current_tab)}",
+                self.cursor_y, self.cursor_x)
+
+    def _record_jump(self, pos=None):
+        history = getattr(self, "jump_history", None)
+        if history is not None:
+            history.push(pos or self._current_pos())
+
+    def _jump_to(self, pos):
+        if not pos:
+            return False
+        filename, y, x = pos
+        if filename.startswith("tab:"):
+            for i, tab in enumerate(self.tabs):
+                if f"tab:{id(tab)}" == filename:
+                    self._activate_tab(i)
+                    break
+            else:
+                return False
+        elif not self.filename or canonical_path(filename) != \
+                canonical_path(self.filename):
+            if not os.path.isfile(filename):
+                # 実在しないパスは開かない。同名のタブが開いて
+                # いればそちらへ (診断の相対パス解決ずれ対策)。
+                # 開くと同名の空ファイルになってしまう。
+                for i, tab in enumerate(self.tabs):
+                    if tab.filename and os.path.basename(
+                            tab.filename) == os.path.basename(filename):
+                        self._activate_tab(i)
+                        break
+                else:
+                    self.set_status(
+                        f"File not found: {filename}", timeout=3)
+                    return False
+            elif not self._command_open(filename):
+                return False
+        self.move_cursor_to(y, x)
+        return True
     
     def _report_plugin_problem(self, message):
         """プラグインの問題を知らせる。
@@ -4264,6 +4591,9 @@ class Editor(EditorDrawMixin):
                         self.init_colors()
                     except Exception:
                         pass
+            elif k == "keybindings":
+                self._custom_keybindings = resolve_keybindings(
+                    value if isinstance(value, dict) else {})
             elif k == "check_updates" and key is not None:
                 # 明示的に変えたら即時反映: 有効化で今すぐ確認し、
                 # 無効化で保留中の通知を出さない
@@ -4571,38 +4901,75 @@ class Editor(EditorDrawMixin):
         return False
 
     def _install_nerd_font(self):
-        """Downloads and installs Hack Nerd Font for the current user."""
-        font_url = "https://github.com/ryanoasis/nerd-fonts/raw/master/patched-fonts/Hack/Regular/HackNerdFont-Regular.ttf"
+        """Downloads and installs Hack Nerd Font for the current user.
+
+        Returns True only when the font file was actually installed.
+        The download goes to a temporary file first and is moved into
+        place after a sanity check, so a failed or truncated download
+        never leaves a broken font behind (or destroys a working one).
+        """
+        # 注意: patched-fonts/Hack/Regular/... という旧パスは
+        # Nerd Fonts 側の構成変更で 404 になっている (Linux Mint で
+        # 「使えなかった」原因)。現在のパスを使う。
+        font_url = ("https://raw.githubusercontent.com/ryanoasis/nerd-fonts/"
+                    "master/patched-fonts/Hack/HackNerdFont-Regular.ttf")
         font_filename = "HackNerdFont-Regular.ttf"
         system = platform.system()
-        font_dir = ""
 
         if system == "Linux":
-            font_dir = os.path.join(os.path.expanduser("~"), ".local", "share", "fonts")
-        elif system == "Darwin": # macOS
+            # fontconfig が見る場所。XDG_DATA_HOME が設定されている
+            # 環境ではそちらが正になる。
+            data_home = os.environ.get("XDG_DATA_HOME") or os.path.join(
+                os.path.expanduser("~"), ".local", "share")
+            font_dir = os.path.join(data_home, "fonts")
+        elif system == "Darwin":  # macOS
             font_dir = os.path.join(os.path.expanduser("~"), "Library", "Fonts")
         else:
-            self._draw_message("Automatic font installation not supported on this OS.", 5)
-            return
+            self._draw_message(
+                "Automatic font installation not supported on this OS.", 5)
+            return False
 
-        os.makedirs(font_dir, exist_ok=True)
         font_path = os.path.join(font_dir, font_filename)
-
-        self._draw_message(f"Downloading {font_filename}...", delay_seconds=1)
+        tmp_path = None
         try:
-            with urllib.request.urlopen(font_url) as response, open(font_path, 'wb') as out_file:
+            os.makedirs(font_dir, exist_ok=True)
+            self._draw_message(f"Downloading {font_filename}...", delay_seconds=1)
+            fd, tmp_path = tempfile.mkstemp(
+                dir=font_dir, prefix=".HackNerdFont-", suffix=".tmp")
+            with os.fdopen(fd, 'wb') as out_file, \
+                    urllib.request.urlopen(font_url, timeout=30) as response:
                 shutil.copyfileobj(response, out_file)
-            
+            # 404 の HTML 等をフォントとして置かないための最低限の確認
+            with open(tmp_path, 'rb') as f:
+                magic = f.read(4)
+            if magic not in (b'\x00\x01\x00\x00', b'true', b'OTTO', b'ttcf'):
+                raise ValueError("downloaded file is not a font")
+            os.replace(tmp_path, font_path)
+            tmp_path = None
+
             if system == "Linux":
                 self._draw_message("Updating font cache...", delay_seconds=1)
                 try:
-                    subprocess.run(['fc-cache', '-f', '-v'], check=True, capture_output=True)
-                except (subprocess.CalledProcessError, FileNotFoundError):
-                    self._draw_message("fc-cache failed. Please run it manually.", 5)
-            
-            self._draw_message("Font installed! Please set it in your terminal settings.", 5)
+                    subprocess.run(['fc-cache', '-f', font_dir],
+                                   check=True, capture_output=True, timeout=60)
+                except (subprocess.CalledProcessError, FileNotFoundError,
+                        subprocess.TimeoutExpired):
+                    self._draw_message(
+                        "fc-cache failed. Please run it manually.", 5)
+
+            self._draw_message(
+                "Font installed! Set 'Hack Nerd Font' in your terminal "
+                "settings.", 5)
+            return True
         except Exception as e:
             self._draw_message(f"Error installing font: {e}", 5)
+            return False
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def _draw_message(self, message, delay_seconds=0):
         """Helper to draw a centered message and wait."""
@@ -4639,9 +5006,14 @@ class Editor(EditorDrawMixin):
             if install_font is None:
                 return
             if install_font:
-                self._install_nerd_font()
-                self.config["explorer_icon_theme"] = "nerd_font"
-                updates_to_save["explorer_icon_theme"] = "nerd_font"
+                if self._install_nerd_font():
+                    self.config["explorer_icon_theme"] = "nerd_font"
+                    updates_to_save["explorer_icon_theme"] = "nerd_font"
+                else:
+                    # インストールに失敗したのにアイコンだけ
+                    # Nerd Font にすると豆腐になるので emoji に戻す
+                    self.config["explorer_icon_theme"] = "emoji"
+                    updates_to_save["explorer_icon_theme"] = "emoji"
             else:
                 self.config["explorer_icon_theme"] = "emoji"
                 updates_to_save["explorer_icon_theme"] = "emoji"
@@ -7585,6 +7957,10 @@ class Editor(EditorDrawMixin):
             self.safe_addstr(y, popup_x, display_str, attr | bg_attr)
 
     def _tab_width_value(self):
+        ec = self._tab_editorconfig() \
+            if getattr(self, "tabs", None) else {}
+        if isinstance(ec.get("tab_width"), int):
+            return ec["tab_width"]
         tab_width = self.config.get("tab_width", 4) \
             if getattr(self, "config", None) else 4
         if not isinstance(tab_width, int) or isinstance(tab_width, bool) \
@@ -7792,6 +8168,7 @@ class Editor(EditorDrawMixin):
 
     def insert_char_input(self, char_input):
         """通常文字入力。選択範囲があれば置換する。"""
+        self._record_op(("text", char_input))
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
             return
@@ -7844,6 +8221,7 @@ class Editor(EditorDrawMixin):
 
     def handle_enter_input(self, is_burst=False):
         """Enter 入力。選択置換と自動インデント (二重化防止)。"""
+        self._record_op(("enter",))
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
             return
@@ -7874,6 +8252,7 @@ class Editor(EditorDrawMixin):
         選択範囲がある場合は選択を消して置換せず、選択行を
         インデントして選択を保持する (繰り返し Tab できる)。
         """
+        self._record_op(("tab",))
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
             return
@@ -7886,7 +8265,7 @@ class Editor(EditorDrawMixin):
             if end_x == 0 and end_y > start_y:
                 end_y -= 1
             indent = " " * tab_width \
-                if self.config.get("use_soft_tabs", True) else "\t"
+                if self._use_soft_tabs() else "\t"
             indented = set()
             self.save_history()
             for y in range(start_y, end_y + 1):
@@ -7913,7 +8292,7 @@ class Editor(EditorDrawMixin):
             return
         self.save_history()
         self._delete_selection_for_input()
-        if self.config.get("use_soft_tabs", True):
+        if self._use_soft_tabs():
             column = display_width_between(
                 self.buffer.lines[self.cursor_y], 0, self.cursor_x,
                 tab_width)
@@ -8388,6 +8767,63 @@ class Editor(EditorDrawMixin):
                 self.set_status(f"File is read-only: {filename}", timeout=4)
                 return False
 
+        # 保存時整形 (opt-in / EditorConfig) とフォーマッタ。
+        # バッファ自体へ反映してから書く (保存内容と表示を一致させる)。
+        ec = self._tab_editorconfig()
+        trim = ec.get("trim_trailing_whitespace",
+                      self.config.get(
+                          "trim_trailing_whitespace_on_save", False))
+        ensure_final = ec.get(
+            "insert_final_newline",
+            self.config.get("ensure_final_newline_on_save", False))
+        if trim or ensure_final:
+            new_lines, new_final = cleanup_on_save(
+                self.buffer.lines, trim_trailing=bool(trim),
+                ensure_final_newline=bool(ensure_final),
+                final_newline=self.current_tab.final_newline)
+            if new_lines != list(self.buffer.lines):
+                self.save_history()
+                self.buffer.lines = new_lines
+            self.current_tab.final_newline = new_final
+        _format_file_mode = None
+        _format_warning = None
+        if self.config.get("format_on_save", False):
+            _cmd = command_for(self.config.get("formatters", {}),
+                               filename, defaults=DEFAULT_FORMATTERS)
+            if _cmd and "{filename}" in _cmd:
+                _format_file_mode = _cmd  # 保存後に実行して読み直す
+            elif _cmd:
+                _text = join_content(
+                    self.buffer.lines, self.current_tab.newline,
+                    self.current_tab.final_newline,
+                    getattr(self.current_tab, "line_endings", None))
+                _formatted, _err = run_formatter(_cmd, _text, filename)
+                if _err and _err.startswith("Formatter not found"):
+                    # デフォルトのツールが入っていないだけなら
+                    # 保存は止めず、警告として知らせる。
+                    _format_warning = _err
+                elif _err:
+                    self.set_status(_err, timeout=5)
+                    return False
+                else:
+                    self._apply_formatted_text(_formatted)
+        # 元の文字コードで書けるか先に確かめる (書けない文字があれば
+        # バックアップも書き込みもせず中止する)
+        _content_for_encode = join_content(
+            self.buffer.lines, self.current_tab.newline,
+            self.current_tab.final_newline,
+            getattr(self.current_tab, "line_endings", None))
+        try:
+            _encoded = encode_text(
+                _content_for_encode,
+                getattr(self.current_tab, "encoding", "utf-8"),
+                getattr(self.current_tab, "bom", False))
+        except UnicodeEncodeError as e:
+            self.set_status(
+                f"Cannot save as {encoding_label(getattr(self.current_tab, 'encoding', 'utf-8'))}: {e}",
+                timeout=5)
+            return False
+
         backup_warning = None
         try:
             backup_count = self.config.get("backup_count", 5)
@@ -8425,17 +8861,13 @@ class Editor(EditorDrawMixin):
                     # 最終ステータスに含める
                     backup_warning = f"Backup warning: {e}"
 
-            content = join_content(
-                self.buffer.lines, self.current_tab.newline,
-                self.current_tab.final_newline,
-                getattr(self.current_tab, "line_endings", None))
+            content = _encoded
             save_warning = None
             if hard_linked:
                 # ハードリンクは同じ inode へ直接書いて維持する
                 # (tmp + replace だとリンクが切れて他方が旧内容のまま)。
                 # 原子性は失われるが、リンク維持を優先する。
-                with open(write_path, 'w', encoding='utf-8',
-                          newline='') as f:
+                with open(write_path, 'wb') as f:
                     f.write(content)
                     f.flush()
                     try: os.fsync(f.fileno())
@@ -8456,8 +8888,7 @@ class Editor(EditorDrawMixin):
                             f"cannot create a temporary file in "
                             f"{directory} (directory is not writable?): "
                             f"{mk_err}") from mk_err
-                    with open(write_path, 'w', encoding='utf-8',
-                              newline='') as f:
+                    with open(write_path, 'wb') as f:
                         f.write(content)
                         f.flush()
                         try: os.fsync(f.fileno())
@@ -8467,8 +8898,7 @@ class Editor(EditorDrawMixin):
                         f"not writable ({mk_err})")
                 else:
                     try:
-                        with os.fdopen(fd, 'w', encoding='utf-8',
-                                       newline='') as f:
+                        with os.fdopen(fd, 'wb') as f:
                             f.write(content)
                             f.flush()
                             try: os.fsync(f.fileno())
@@ -8494,6 +8924,21 @@ class Editor(EditorDrawMixin):
                         raise
 
             self.filename = filename
+            if _format_file_mode:
+                _formatted, _err = run_formatter(
+                    _format_file_mode, "", write_path)
+                if _err:
+                    backup_warning = _err
+                elif _formatted is not None:
+                    self._apply_formatted_text(_formatted)
+            # 保存先の EditorConfig を読み直す (saveas 先の規約へ追随。
+            # 文字コードはタブのものを維持する)
+            if self.config.get("use_editorconfig", True):
+                try:
+                    self.current_tab.editorconfig = \
+                        editorconfig_settings(filename)
+                except Exception:
+                    pass
             try:
                 self.file_mtime = os.path.getmtime(write_path)
             except OSError:
@@ -8504,7 +8949,8 @@ class Editor(EditorDrawMixin):
             self._record_recent_files([filename])
             self._update_tab_git_status(self.current_tab)
             saved_msg = f"Saved {len(self.buffer)} lines to {filename}."
-            warnings = [w for w in (backup_warning, save_warning) if w]
+            warnings = [w for w in (backup_warning, save_warning,
+                                    _format_warning) if w]
             if warnings:
                 saved_msg += f" ({'; '.join(warnings)})"
             self.set_status(saved_msg, timeout=5 if warnings else 3)
@@ -8791,6 +9237,8 @@ class Editor(EditorDrawMixin):
                 parts = stripped.split()
             args = parts[1:]
 
+        if cmd != "record":
+            self._record_op(("command", stripped))
         if cmd in self.commands:
             try:
                 self.commands[cmd](*args)
@@ -8850,8 +9298,11 @@ class Editor(EditorDrawMixin):
                     self.set_status(f"Switched to already open file: {filename}", timeout=3)
                 return True
 
-        new_lines, err, nl, final_nl, endings = \
-            self.load_file_detailed(filename)
+        _full = self.load_file_full(filename)
+        new_lines, err = _full["lines"], _full["error"]
+        nl, final_nl, endings = (_full["newline"],
+                                 _full["final_newline"],
+                                 _full["line_endings"])
         if err:
             if not _bulk:
                 self.set_status(err, timeout=4)
@@ -8864,6 +9315,7 @@ class Editor(EditorDrawMixin):
         new_tab.newline = nl
         new_tab.final_newline = final_nl
         new_tab.line_endings = endings
+        self._apply_file_metadata(new_tab, _full)
         new_tab.mark_saved()
         if not _bulk:
             self._update_tab_git_status(new_tab)
@@ -8931,6 +9383,10 @@ class Editor(EditorDrawMixin):
                 except OSError:
                     skipped += 1
                     continue
+                if self.config.get("respect_gitignore", True) and \
+                        Gitignore(".").is_ignored(path):
+                    skipped += 1
+                    continue
                 if size > OPENALL_MAX_FILE_SIZE \
                         or not openall_file_ok(path):
                     skipped += 1
@@ -8950,7 +9406,9 @@ class Editor(EditorDrawMixin):
         else:
             candidates, skipped, limit_error = \
                 collect_openall_candidates(
-                    directory, recursive, exclude_paths=already)
+                    directory, recursive, exclude_paths=already,
+                    respect_gitignore=self.config.get(
+                        "respect_gitignore", True))
             if limit_error:
                 self.set_status(limit_error, timeout=4)
                 return False
@@ -9174,7 +9632,9 @@ class Editor(EditorDrawMixin):
         results, truncated, error = grep_search(
             ".", options["query"], regex=options["regex"],
             case_sensitive=options["case_sensitive"],
-            whole_word=options["whole_word"])
+            whole_word=options["whole_word"],
+            respect_gitignore=self.config.get(
+                "respect_gitignore", True))
         if error and not results:
             self.set_status(error, timeout=4)
             return
@@ -9195,6 +9655,7 @@ class Editor(EditorDrawMixin):
         if idx is None:
             return
         path, lineno, col, _text = results[idx]
+        self._record_jump()
         if self._command_open(path):
             self.move_cursor_to(max(0, lineno - 1), col)
             if self.search_mode:
@@ -9202,6 +9663,7 @@ class Editor(EditorDrawMixin):
                 self.current_tab.search_origin = (
                     max(0, lineno - 1), col)
                 self.current_tab.search_jumped = True
+            self._record_jump()
             self.set_status(f"{path}:{lineno}:{col + 1}", timeout=3)
 
     def _command_replaceall(self, rest=None):
@@ -9269,6 +9731,596 @@ class Editor(EditorDrawMixin):
         self._ensure_cursor_visible()
         self.set_status(
             f"Deleted comments from {count} lines.", timeout=3)
+
+
+    # --- 選択範囲変換 / ブックマーク / ジャンプ / 外部ツール / 記録 ---
+    def _command_transform(self, kind, *args):
+        """選択範囲 (なければ現在行) へ変換を適用する。
+
+        sort/unique/join/trim は行単位、upper/lower/title は
+        選択範囲の文字単位 (選択がなければ現在行全体)。
+        :sort desc で降順。
+        """
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
+        if kind == "sort" and args and args[0] in ("desc", "-r", "reverse"):
+            kind = "sort-desc"
+            args = args[1:]
+        if self._reject_extra_args(args, kind):
+            return
+        sel = self.get_selection_range()
+        if kind in ("upper", "lower", "title") and sel and sel[0] != sel[1]:
+            (sy, sx), (ey, ex) = sel
+            lines = list(self.buffer.lines)
+            if sy == ey:
+                segment = lines[sy][sx:ex]
+                lines[sy] = lines[sy][:sx] + transform_lines(
+                    [segment], kind)[0] + lines[sy][ex:]
+            else:
+                middle = transform_lines(lines[sy:ey + 1], kind)
+                middle[0] = lines[sy][:sx] + middle[0][sx:]
+                middle[-1] = middle[-1][:ex] + lines[ey][ex:]
+                lines[sy:ey + 1] = middle
+            new_lines = lines
+            start_y, end_y = sy, ey
+        else:
+            if sel and sel[0] != sel[1]:
+                start_y, end_y = sel[0][0], sel[1][0]
+                if sel[1][1] == 0 and end_y > start_y:
+                    end_y -= 1
+            else:
+                start_y = end_y = self.cursor_y
+            segment = transform_lines(
+                self.buffer.lines[start_y:end_y + 1], kind)
+            new_lines = (list(self.buffer.lines[:start_y]) + segment
+                         + list(self.buffer.lines[end_y + 1:]))
+        if new_lines == list(self.buffer.lines):
+            self.set_status("No change.", timeout=2)
+            return
+        self._invalidate_transient_state()
+        self.save_history()
+        self.buffer.lines = new_lines
+        self.modified = True
+        self.mark_pos = None
+        self.move_cursor(min(start_y, len(new_lines) - 1), 0,
+                         update_desired_x=True)
+        self.set_status(f"{kind}: {end_y - start_y + 1} line(s).",
+                        timeout=2)
+
+    def _command_bookmark(self, *args):
+        """bookmark [next|prev|list]。引数なしで現在行を切り替える。"""
+        key = self._bookmark_key()
+        if not args:
+            added = self.bookmarks.toggle(key, self.cursor_y)
+            self.set_status(
+                f"Bookmark {'set' if added else 'removed'}: "
+                f"line {self.cursor_y + 1}", timeout=2)
+            return
+        if args[0] in ("next", "prev"):
+            line = self.bookmarks.next_line(
+                key, self.cursor_y,
+                1 if args[0] == "next" else -1)
+            if line is None:
+                self.set_status("No bookmarks in this file.", timeout=2)
+                return
+            self._record_jump()
+            self.move_cursor_to(min(line, len(self.buffer) - 1), 0)
+            self._record_jump()
+            return
+        if args[0] == "list":
+            self._command_bookmarks()
+            return
+        self.set_status("Usage: bookmark [next|prev|list]", timeout=3)
+
+    def _command_bookmarks(self, *args):
+        entries = self.bookmarks.all_entries()
+        if not entries:
+            self.set_status("No bookmarks.", timeout=2)
+            return
+        items = []
+        for key, line in entries:
+            name = os.path.basename(key) if not key.startswith("tab:") \
+                else "(unnamed)"
+            items.append(f"{name}:{line + 1}")
+        deleted = []
+
+        def delete_bookmark(idx):
+            key, line = entries[idx]
+            if not self.bookmarks.remove(key, line):
+                return False
+            del entries[idx]
+            deleted.append((key, line))
+            return True
+
+        idx = self._select_from_list("--- Bookmarks", items,
+                                     return_index=True,
+                                     on_delete=delete_bookmark)
+        if idx is None:
+            if deleted:
+                self.set_status(
+                    f"Bookmark removed: {len(deleted)}", timeout=2)
+            return
+        key, line = entries[idx]
+        self._record_jump()
+        if self._jump_to((key, line, 0)):
+            self._record_jump()
+
+    def _command_jumpback(self, *args):
+        if self._reject_extra_args(args, "jumpback"):
+            return
+        pos = self.jump_history.back(self._current_pos())
+        if pos is None or not self._jump_to(pos):
+            self.set_status("No earlier position.", timeout=2)
+
+    def _command_jumpforward(self, *args):
+        if self._reject_extra_args(args, "jumpforward"):
+            return
+        pos = self.jump_history.forward()
+        if pos is None or not self._jump_to(pos):
+            self.set_status("No later position.", timeout=2)
+
+    def _apply_formatted_text(self, text):
+        """整形後テキストをバッファへ反映しカーソル位置を保つ。"""
+        lines, _nl, final_nl, _endings = split_content_detailed(text)
+        if lines == list(self.buffer.lines) and \
+                final_nl == self.current_tab.final_newline:
+            return False
+        cursor = (self.cursor_y, self.cursor_x)
+        self.buffer.lines = lines
+        self.current_tab.final_newline = final_nl
+        self.cursor_y = max(0, min(cursor[0], len(lines) - 1))
+        self.cursor_x = max(0, min(
+            cursor[1], len(lines[self.cursor_y])))
+        return True
+
+    def _syntax_name(self):
+        rules = self.current_syntax_rules or {}
+        return rules.get("name") or rules.get("language")
+
+    def _command_format(self, *args):
+        if self._reject_extra_args(args, "format"):
+            return
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
+        command = command_for(self.config.get("formatters", {}),
+                              self.filename, self._syntax_name(),
+                              defaults=DEFAULT_FORMATTERS)
+        if not command:
+            self.set_status(
+                "No formatter for this file type (setting.json: formatters).",
+                timeout=4)
+            return
+        if "{filename}" in command:
+            if not self.filename or self.modified:
+                self.set_status(
+                    "Save first: this formatter rewrites the file.",
+                    timeout=3)
+                return
+            formatted, error = run_formatter(command, "", self.filename)
+        else:
+            text = join_content(
+                self.buffer.lines, self.current_tab.newline,
+                self.current_tab.final_newline,
+                getattr(self.current_tab, "line_endings", None))
+            formatted, error = run_formatter(
+                command, text, self.filename)
+        if error:
+            self.set_status(error, timeout=5)
+            return
+        self.save_history()
+        if self._apply_formatted_text(formatted):
+            self.modified = True
+            self.set_status("Formatted.", timeout=2)
+        else:
+            self._flush_pending_history()
+            self.set_status("Already formatted.", timeout=2)
+
+    def _command_lint(self, *args):
+        if self._reject_extra_args(args, "lint"):
+            return
+        command = command_for(self.config.get("linters", {}),
+                              self.filename, self._syntax_name(),
+                              defaults=DEFAULT_LINTERS)
+        if not command:
+            self.set_status(
+                "No linter for this file type (setting.json: linters).",
+                timeout=4)
+            return
+        if "{filename}" in command and not self.filename:
+            self.set_status("Save first: this linter needs a file.",
+                            timeout=3)
+            return
+        diagnostics, error = run_linter(command, self.filename)
+        tab = self.current_tab
+        self._apply_lint_result(tab, diagnostics, error,
+                                always_notify=True)
+        if not error and not tab.modified:
+            # 保存済み内容への手動lintは自動lint済みとして扱い、
+            # 直後に同じ内容を自動で再実行しない。未保存の変更が
+            # ある場合はディスク上の内容への診断なので対象外。
+            tab._auto_lint_done_snapshot = \
+                self._lint_snapshot_key(tab)
+
+    def _lint_snapshot_key(self, tab):
+        """バッファ内容の識別子 (編集のたびに変わる)。"""
+        lines = tab.buffer.lines
+        return (id(lines), getattr(lines, "version", 0), tab.filename)
+
+    def _apply_lint_result(self, tab, diagnostics, error,
+                           always_notify=False, allow_notify=True):
+        """lint結果をタブへ反映する。再描画が要れば True。
+
+        一覧は出さない。問題行は下線・行番号の色・行末
+        メッセージで分かるので、赤いメッセージバーに件数と
+        最初の問題行を数秒出すだけにして作業を止めない。
+        自動lint (always_notify=False) では、前回と結果が
+        変わったときだけ通知し、毎回騒がない。
+        """
+        is_current = bool(getattr(self, "tabs", None)) and \
+            tab is self.current_tab
+        if error:
+            already = getattr(tab, "_auto_lint_error", None) == error
+            tab._auto_lint_error = error
+            if allow_notify and is_current and \
+                    (always_notify or not already) and \
+                    (always_notify or not self._status_busy()):
+                self.set_status(error, timeout=5)
+                return True
+            return False
+        tab._auto_lint_error = None
+        changed = diagnostics_signature(
+            getattr(tab, "diagnostics", [])) != \
+            diagnostics_signature(diagnostics)
+        tab.diagnostics = diagnostics
+        if not allow_notify or not is_current:
+            return changed and is_current
+        if not always_notify and (not changed or self._status_busy()):
+            return changed
+        if not diagnostics:
+            self.set_status("Lint: no problems.", timeout=3)
+            return True
+        first = min(diagnostics,
+                    key=lambda d: (d["line"], d["col"]))
+        self.set_status(
+            f"■ Lint: {len(diagnostics)} problem(s) — "
+            f"line {first['line'] + 1}:{first['col'] + 1} "
+            f"{diagnostic_inline_text(first)}"
+            "  (:problems for next)",
+            timeout=4)
+        return True
+
+    def _maybe_auto_lint(self, now=None):
+        """auto_lint_interval 秒ごとに背景でlintをチェックする。
+
+        デフォルト (0) はオフ。編集が止まって少し経ってから
+        開始し、実行は別スレッドなので入力はブロックしない。
+        未保存の変更は同じフォルダの一時コピーに対して
+        チェックする (保存しなくてもVS Codeのように分かる)。
+        内容が前回チェック時と変わっていなければ再実行しない。
+        戻り値は再描画が要るかどうか。
+        """
+        interval = normalize_auto_lint_interval(
+            self.config.get("auto_lint_interval", 0))
+        redraw = False
+        pending = getattr(self, "_pending_auto_lint_result", None)
+        if pending is not None:
+            self._pending_auto_lint_result = None
+            redraw = self._apply_auto_lint_result(
+                pending, allow_notify=interval > 0) or redraw
+        if interval <= 0 or getattr(self, "_auto_lint_running", False):
+            return redraw
+        if not getattr(self, "tabs", None):
+            return redraw
+        tab = self.current_tab
+        if not tab.filename or getattr(tab, "read_only", False):
+            return redraw
+        snapshot = self._lint_snapshot_key(tab)
+        if snapshot == getattr(tab, "_auto_lint_done_snapshot", None):
+            return redraw
+        if now is None:
+            now = time.time()
+        # 編集が止まるまで待つ (最大1秒)。打ち続けている間は
+        # 開始せず、止まったら間隔の範囲でチェックする。
+        if getattr(self, "_auto_lint_pending_snapshot", None) != snapshot:
+            self._auto_lint_pending_snapshot = snapshot
+            self._auto_lint_pending_since = now
+            return redraw
+        if now - getattr(self, "_auto_lint_pending_since", now) < \
+                min(1.0, interval):
+            return redraw
+        if now - getattr(self, "_auto_lint_last_check", 0.0) < interval:
+            return redraw
+        command = command_for(self.config.get("linters", {}),
+                              tab.filename, self._syntax_name(),
+                              defaults=DEFAULT_LINTERS)
+        if not command:
+            return redraw
+        job = {
+            "tab": tab,
+            "filename": tab.filename,
+            "command": command,
+            "snapshot": snapshot,
+            "modified": bool(tab.modified),
+            "text": join_content(
+                tab.buffer.lines, tab.newline, tab.final_newline,
+                getattr(tab, "line_endings", None)),
+            "encoding": getattr(tab, "encoding", "utf-8"),
+            "bom": bool(getattr(tab, "bom", False)),
+        }
+        self._auto_lint_last_check = now
+        self._auto_lint_running = True
+        try:
+            thread = threading.Thread(
+                target=self._auto_lint_worker, args=(job,),
+                daemon=True)
+            thread.start()
+        except Exception:
+            self._auto_lint_running = False
+            raise
+        return redraw
+
+    def _auto_lint_worker(self, job):
+        """自動lintを背景で実行し、結果をメインループへ渡す。"""
+        temp_path = None
+        diagnostics, error = [], None
+        try:
+            target = job["filename"]
+            if "{filename}" in job["command"] and job["modified"]:
+                # 未保存の変更をチェックするため、同じフォルダに
+                # 一時コピーを置く (lint設定の探索が実ファイルと
+                # 同じ場所から効く)。終わったら必ず消す。
+                temp_path = self._write_auto_lint_temp(job)
+                target = temp_path
+            diagnostics, error = run_linter(job["command"], target)
+            if temp_path:
+                temp_name = os.path.basename(temp_path)
+                real_name = os.path.basename(job["filename"])
+                for diag in diagnostics:
+                    if os.path.basename(diag.get("path") or "") == \
+                            temp_name:
+                        diag["path"] = job["filename"]
+                    if temp_name in (diag.get("message") or ""):
+                        diag["message"] = diag["message"].replace(
+                            temp_name, real_name)
+        except Exception as e:
+            diagnostics, error = [], f"Linter error: {e}"
+        finally:
+            if temp_path:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+            self._pending_auto_lint_result = {
+                "tab": job["tab"],
+                "snapshot": job["snapshot"],
+                "diagnostics": diagnostics,
+                "error": error,
+            }
+            self._auto_lint_running = False
+
+    @staticmethod
+    def _write_auto_lint_temp(job):
+        filename = job["filename"]
+        directory = os.path.dirname(os.path.abspath(filename))
+        stem, ext = os.path.splitext(os.path.basename(filename))
+        try:
+            raw = encode_text(job["text"], job["encoding"], job["bom"])
+        except (UnicodeEncodeError, LookupError):
+            raw = job["text"].encode("utf-8", errors="replace")
+        for folder in (directory, None):
+            try:
+                fd, path = tempfile.mkstemp(
+                    prefix=f"{stem}.caffee-lint-", suffix=ext,
+                    dir=folder)
+                break
+            except OSError:
+                if folder is None:
+                    raise
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        return path
+
+    def _apply_auto_lint_result(self, result, allow_notify=True):
+        tab = result["tab"]
+        if tab not in getattr(self, "tabs", []):
+            return False
+        if result["snapshot"] != self._lint_snapshot_key(tab):
+            # チェック中に編集された。古い内容への診断は捨て、
+            # 次の間隔で新しい内容をチェックする。
+            return False
+        if not result["error"]:
+            tab._auto_lint_done_snapshot = result["snapshot"]
+        return self._apply_lint_result(
+            tab, result["diagnostics"], result["error"],
+            always_notify=False, allow_notify=allow_notify)
+
+    def _command_problems(self, *args):
+        """次の問題行へジャンプし、赤いバーに数秒だけ出す。
+
+        一覧パネルは出さない。繰り返し打つと問題行を順に
+        巡回し、:jumpback で戻れる。
+        """
+        if self._reject_extra_args(args, "problems"):
+            return
+        diagnostics = getattr(self.current_tab, "diagnostics", [])
+        if not diagnostics:
+            self.set_status("No problems. Run :lint first.", timeout=2)
+            return
+        ordered = sorted(diagnostics,
+                           key=lambda d: (d["line"], d["col"]))
+        # カーソルより後ろの最初の問題。無ければ先頭へ戻る。
+        # カーソルが問題行そのものなら次へ進む。
+        diag = next(
+            (d for d in ordered
+             if (d["line"], d["col"]) > (self.cursor_y, self.cursor_x)),
+            ordered[0])
+        path = diag["path"]
+        # 診断はこのタブのファイルに対するもの。相対パスや
+        # ファイル名だけの表記で解決がずれて同名の空ファイルを
+        # 開かないよう、絶対パスで別ファイルと分かる場合以外は
+        # 現在のファイル内のジャンプとして扱う。
+        if self.filename and os.path.basename(path) == \
+                os.path.basename(self.filename) and \
+                not (os.path.isabs(path) and
+                     canonical_path(path) !=
+                     canonical_path(self.filename)):
+            path = self.filename
+        original_pos = self._current_pos()
+        self._record_jump(original_pos)
+        if self._jump_to((path, diag["line"], diag["col"])):
+            self._record_jump()
+            index = ordered.index(diag) + 1
+            self.set_status(
+                f"■ Problem {index}/{len(ordered)} — "
+                f"line {diag['line'] + 1}:{diag['col'] + 1} "
+                f"{diagnostic_inline_text(diag)}",
+                timeout=4)
+
+    # --- マクロ記録 ---
+    def _record_op(self, op):
+        if getattr(self, "_macro_recording", False) and \
+                not getattr(self, "_macro_replaying", False):
+            self._macro_ops.append(op)
+
+    def _command_record(self, *args):
+        """record start|stop|play|save [name]。操作を記録して再生・保存。"""
+        action = args[0] if args else "toggle"
+        if action in ("start", "toggle") and \
+                not self._macro_recording:
+            self._macro_recording = True
+            self._macro_ops = []
+            self.set_status(
+                "Recording macro. :record stop to finish.", timeout=3)
+            return
+        if action in ("stop", "toggle"):
+            self._macro_recording = False
+            self.set_status(
+                f"Recorded {len(self._macro_ops)} op(s). "
+                ":record play / :record save <name>", timeout=4)
+            return
+        if action == "play":
+            if not self._macro_ops:
+                self.set_status("Nothing recorded.", timeout=2)
+                return
+            self._macro_replaying = True
+            try:
+                for op in list(self._macro_ops):
+                    kind = op[0]
+                    if kind == "command":
+                        self.execute_command(op[1])
+                    elif kind == "text":
+                        self.insert_text(op[1])
+                    elif kind == "enter":
+                        self.handle_enter_input()
+                    elif kind == "tab":
+                        self.handle_tab_input()
+            finally:
+                self._macro_replaying = False
+            self.set_status("Macro played.", timeout=2)
+            return
+        if action == "save":
+            if not self._macro_ops:
+                self.set_status("Nothing recorded.", timeout=2)
+                return
+            name = args[1] if len(args) > 1 else "recorded"
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+                self.set_status("Invalid macro name.", timeout=3)
+                return
+            if not name.endswith(".caffeine"):
+                name += ".caffeine"
+            macro_dir = os.path.join(get_config_dir(), "macros")
+            try:
+                os.makedirs(macro_dir, exist_ok=True)
+                lines = []
+                for op in self._macro_ops:
+                    if op[0] == "command":
+                        lines.append(f'COMMAND "{op[1]}"')
+                    elif op[0] == "text":
+                        escaped = op[1].replace("\\", "\\\\") \
+                            .replace('"', '\\"')
+                        lines.append(f'INSERT "{escaped}"')
+                    elif op[0] == "enter":
+                        lines.append('INSERT "\\n"')
+                    elif op[0] == "tab":
+                        lines.append('INSERT "\\t"')
+                path = os.path.join(macro_dir, name)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(lines) + "\n")
+            except OSError as e:
+                self.set_status(f"Macro save error: {e}", timeout=4)
+                return
+            self.set_status(f"Saved macro: {path}", timeout=4)
+            return
+        self.set_status(
+            "Usage: record start|stop|play|save [name]", timeout=3)
+
+    # --- キーバインド変更 ---
+    def _run_keybinding_action(self, action):
+        """アクション名の操作を実行したら True。"""
+        actions = {
+            "close_tab": lambda: self.close_current_tab(),
+            "quit_editor": self.quit_editor,
+            "new_start": self.new_tab,
+            "next_tab": self.next_tab,
+            "save": self.save_file,
+            "cut": self.perform_cut,
+            "paste": self.perform_paste,
+            "search": lambda: self._open_search(),
+            "undo": self.undo,
+            "redo": self.redo,
+            "copy": self.perform_copy,
+            "build": self.run_build_command,
+            "select_all": self.select_all,
+            "goto": self.goto_line,
+            "delete_line": self.delete_line,
+            "comment": self.toggle_comment,
+            "explorer": self.toggle_explorer,
+            "terminal": self.toggle_terminal,
+            "line_home": lambda: self.move_cursor(
+                self.cursor_y, 0, update_desired_x=True),
+            "line_end": lambda: self.move_cursor(
+                self.cursor_y, len(self.buffer.lines[self.cursor_y]),
+                update_desired_x=True),
+            "command": self.enter_command_mode,
+            "diff": self.show_diff,
+            "template": self._select_and_insert_template,
+            "relative_linenum": self.toggle_relative_linenum,
+            "split_pane": self.switch_split_pane,
+        }
+        if action == "mark":
+            if self.mark_pos is not None:
+                self.mark_pos = None
+                self.set_status("Mark Unset", timeout=2)
+            else:
+                self.mark_pos = (self.cursor_y, self.cursor_x)
+                self.set_status("Mark Set", timeout=2)
+            return True
+        func = actions.get(action)
+        if func is None:
+            return False
+        result = func()
+        if action == "close_tab" and result:
+            self.should_exit = True
+        return True
+
+    def _dispatch_custom_keybinding(self, key_code=None,
+                                    char_input=None, alt_char=None):
+        """設定で割り当て直したキーがあれば実行して True。"""
+        bindings = getattr(self, "_custom_keybindings", None) or {}
+        if not bindings or self.active_pane != 'editor':
+            return False
+        fkey = None
+        if isinstance(key_code, int) and \
+                curses.KEY_F1 <= key_code <= curses.KEY_F12:
+            fkey = key_code - curses.KEY_F1 + 1
+        for action, parsed in bindings.items():
+            if key_event_matches(parsed, key_code=key_code,
+                                 char_input=char_input,
+                                 alt_char=alt_char, fkey=fkey):
+                return self._run_keybinding_action(action)
+        return False
 
     def quit_editor(self):
         """エディタ全体を終了する。終了したら True、中止なら False。
@@ -9474,6 +10526,7 @@ class Editor(EditorDrawMixin):
                    "show_minimap", "minimap_width", "tab_layout",
                    "vertical_tab_width", "show_breadcrumb",
                    "highlight_cursor_line", "show_current_function",
+                   "show_diagnostics_inline",
                    "show_relative_linenum", "explorer_icon_theme",
                    "explorer_show_details", "show_explorer_default",
                    "show_terminal_default", "vim_mode"):
@@ -9648,8 +10701,11 @@ class Editor(EditorDrawMixin):
                 tab.history_obj.limit = self.config.get("history_limit", 50)
                 restored.append((orig_idx, tab))
                 continue
-            lines, err, nl, final_nl, endings = \
-                self.load_file_detailed(filename)
+            _full = self.load_file_full(filename)
+            lines, err = _full["lines"], _full["error"]
+            nl, final_nl, endings = (_full["newline"],
+                                     _full["final_newline"],
+                                     _full["line_endings"])
             if err:
                 continue
             try:
@@ -9660,6 +10716,7 @@ class Editor(EditorDrawMixin):
             tab.newline = nl
             tab.final_newline = final_nl
             tab.line_endings = endings
+            self._apply_file_metadata(tab, _full)
             tab.mark_saved()
             tab.cursor_y = max(0, min(entry.get("cursor_y", 0), len(lines) - 1))
             tab.cursor_x = max(0, min(entry.get("cursor_x", 0), len(lines[tab.cursor_y])))
@@ -9921,7 +10978,9 @@ class Editor(EditorDrawMixin):
     def _command_fuzzy_open(self, query=None, *args):
         if args:
             query = " ".join([query] + list(args)) if query else " ".join(args)
-        files = list_files_for_fuzzy(".")
+        files = list_files_for_fuzzy(
+            ".", respect_gitignore=self.config.get(
+                "respect_gitignore", True))
         if not files:
             self.set_status("No files found.", timeout=3)
             return
@@ -9929,27 +10988,115 @@ class Editor(EditorDrawMixin):
         if choice is not None:
             self._command_open(choice)
 
-    def _select_from_list(self, title, items, return_index=False):
+    @staticmethod
+    def _wrap_display_text(text, width):
+        """表示幅 width で折り返す (全角文字を割らない)。"""
+        if width <= 0:
+            return []
+        lines = []
+        for paragraph in (text or "").split("\n"):
+            if not paragraph:
+                lines.append("")
+                continue
+            current = ""
+            current_width = 0
+            for word in paragraph.split(" "):
+                word_width = get_string_display_width(word)
+                if current and current_width + 1 + word_width > width:
+                    lines.append(current)
+                    current, current_width = "", 0
+                # 幅より長い単語は表示幅で割る。
+                while word_width > width:
+                    head = slice_to_width(word, width)
+                    if not head:
+                        break
+                    lines.append(head)
+                    word = word[len(head):]
+                    word_width = get_string_display_width(word)
+                if current:
+                    current += " " + word
+                    current_width += 1 + word_width
+                else:
+                    current, current_width = word, word_width
+            lines.append(current)
+        return lines
+
+    @staticmethod
+    def _slice_display_from(text, start_width):
+        """表示幅 start_width の位置から後ろを返す (横スクロール用)。"""
+        if start_width <= 0:
+            return text
+        skipped = 0
+        clusters = grapheme_clusters(text)
+        for i, cluster in enumerate(clusters):
+            if skipped >= start_width:
+                return "".join(clusters[i:])
+            skipped += cluster_display_width(cluster)
+        return ""
+
+    def _select_from_list(self, title, items, return_index=False,
+                          on_delete=None, header=None, details=None):
         """リストから1件選ばせる。選択された項目か None を返す。
 
         return_index=True なら選択位置（int）か None を返す。
+        on_delete(index) を渡すと d / Delete で選択中項目を消せる。
+        on_delete が True を返した項目は items からも取り除く。
+        header は項目の上に置く列見出し、details は項目ごとの
+        詳細文字列で、選択中項目の分を下部に折り返して全文出す。
+        左右キーで項目を横スクロールできる。
         """
         selected = 0
+        hscroll = 0
+        offset = 0
         while True:
             self.stdscr.erase()
             self.height, self.width = self.stdscr.getmaxyx()
-            self.safe_addstr(1, 2, title, curses.color_pair(1) | curses.A_BOLD)
-            max_items = max(1, self.height - 4)
-            offset = 0
-            if selected >= max_items:
+            self.safe_addstr(1, 2, title,
+                             curses.color_pair(1) | curses.A_BOLD)
+            detail_lines = []
+            if details and items and self.height >= 12:
+                detail_lines = self._wrap_display_text(
+                    details[selected], max(10, self.width - 4))
+                cap = min(8, self.height // 3)
+                if len(detail_lines) > cap:
+                    detail_lines = detail_lines[:cap]
+                    detail_lines[-1] += " …"
+            reserve = len(detail_lines) + 1 if detail_lines else 0
+            max_items = max(1, self.height - 4 - reserve)
+            if selected < offset:
+                offset = selected
+            elif selected >= offset + max_items:
                 offset = selected - max_items + 1
+            if header:
+                self.safe_addstr(
+                    2, 3,
+                    self._slice_display_from(header, hscroll),
+                    curses.color_pair(29) | curses.A_BOLD)
             for i in range(max_items):
                 idx = offset + i
                 if idx >= len(items):
                     break
-                attr = curses.color_pair(1) | curses.A_REVERSE if idx == selected else curses.color_pair(1)
-                self.safe_addstr(3 + i, 2, f" {items[idx]} ", attr)
-            self.safe_addstr(self.height - 1, 2, "[Up/Down] Select  [Enter] Open  [Esc] Cancel", curses.color_pair(29))
+                attr = curses.color_pair(1) | curses.A_REVERSE \
+                    if idx == selected else curses.color_pair(1)
+                text = self._slice_display_from(items[idx],
+                                                hscroll)
+                self.safe_addstr(3 + i, 2, f" {text} ", attr)
+            if detail_lines:
+                separator_y = self.height - 2 - len(detail_lines)
+                self.safe_addstr(
+                    separator_y, 2, "-" * max(0, self.width - 4),
+                    curses.color_pair(29))
+                for i, line in enumerate(detail_lines):
+                    self.safe_addstr(
+                        separator_y + 1 + i, 2, line,
+                        curses.color_pair(1))
+            footer = "[Up/Down] Select  [Enter] Open  [Esc] Cancel"
+            if header or details:
+                footer += "  [Left/Right] Scroll"
+            if on_delete is not None:
+                footer += "  [d/Delete] Delete"
+            self.safe_addstr(self.height - 1, 2, footer,
+                             curses.color_pair(29))
             self.stdscr.refresh()
             try:
                 ch = self._get_ch()
@@ -9961,8 +11108,29 @@ class Editor(EditorDrawMixin):
                 selected = (selected - 1) % len(items)
             elif ch == curses.KEY_DOWN:
                 selected = (selected + 1) % len(items)
+            elif ch == curses.KEY_PPAGE:
+                selected = max(0, selected - max_items)
+            elif ch == curses.KEY_NPAGE:
+                selected = min(len(items) - 1, selected + max_items)
+            elif ch == curses.KEY_HOME:
+                selected = 0
+            elif ch == curses.KEY_END:
+                selected = len(items) - 1
+            elif ch == curses.KEY_LEFT:
+                hscroll = max(0, hscroll - 10)
+            elif ch == curses.KEY_RIGHT:
+                hscroll += 10
             elif ch in (KEY_ENTER, KEY_RETURN):
                 return selected if return_index else items[selected]
+            elif on_delete is not None and ch in (
+                    ord("d"), curses.KEY_DC):
+                if items and on_delete(selected):
+                    del items[selected]
+                    if details:
+                        del details[selected]
+                    if not items:
+                        return None
+                    selected = min(selected, len(items) - 1)
             elif ch == KEY_ESC or ch == CTRL_C:
                 return None
 
@@ -10522,6 +11690,8 @@ class Editor(EditorDrawMixin):
         if getattr(self, "vim_mode", False) \
                 and getattr(self, "vim_state", "insert") != 'insert':
             return True
+        if self._dispatch_custom_keybinding(alt_char=char):
+            return True
         if char == "b":
             self._move_word(-1)
         elif char == "f":
@@ -10683,7 +11853,7 @@ class Editor(EditorDrawMixin):
         expanded, groups = expand_snippet_detailed(
             body, indent=indent,
             tab_width=clamp_config_value("tab_width", tab_width),
-            use_soft_tabs=bool(self.config.get("use_soft_tabs", True)))
+            use_soft_tabs=bool(self._use_soft_tabs()))
         prefix = line[:start_x]
         suffix = line[cursor_x:]
         new_lines = [prefix + expanded[0]] + expanded[1:]
@@ -11737,6 +12907,8 @@ class Editor(EditorDrawMixin):
                 if self.explorer.maybe_auto_refresh():
                     needs_redraw = True
             self._maybe_autosave()
+            if self._maybe_auto_lint():
+                needs_redraw = True
             if time.time() - self._last_session_save > 2:
                 self._save_session_now()
             if self.status_message != status_before:
@@ -11758,15 +12930,11 @@ class Editor(EditorDrawMixin):
                     self.terminal.resize(max(1, _th - 1), _tw)
 
             if self.filename and os.path.exists(self.filename):
-                try:
-                    mtime = os.path.getmtime(self.filename)
-                    if self.file_mtime and mtime != self.file_mtime:
-                        if getattr(self, "_disk_change_notified_mtime", None) != mtime:
-                            self._disk_change_notified_mtime = mtime
-                            self.set_status("File changed on disk.", timeout=5)
-                            needs_redraw = True
-                except OSError:
-                    pass
+                _before = self.status_message
+                if self._check_external_change():
+                    needs_redraw = True
+                elif self.status_message != _before:
+                    needs_redraw = True
 
             if self.terminal is not None and getattr(
                     self.terminal, "master_fd", None) is not None:
@@ -11913,6 +13081,12 @@ class Editor(EditorDrawMixin):
             # シーケンスはこの前に振り分け済み。
             if self.active_pane == 'editor' \
                     and self._dispatch_plugin_key(key_code, char_input):
+                continue
+
+            if self.active_pane == 'editor' and not self.search_mode \
+                    and self._dispatch_custom_keybinding(
+                        key_code if key_code != -1 else None,
+                        char_input):
                 continue
 
             # Ctrl+←/→単語移動、Shift+矢印選択、Delete、Alt+矢印など
@@ -12278,6 +13452,7 @@ def main(stdscr, start_time):
 
     fn = sys.argv[1] if len(sys.argv) > 1 else None
     editor = None
+    exit_code = 0
     try:
         editor = Editor(stdscr, fn, start_time=start_time)
         editor.main_loop()
@@ -12286,6 +13461,7 @@ def main(stdscr, start_time):
         curses.endwin()
         print(f"An unexpected error occurred: {e}", file=sys.stderr)
         traceback.print_exc(file=sys.stderr)
+        exit_code = 1
     finally:
         if editor is not None:
             try:
@@ -12296,6 +13472,7 @@ def main(stdscr, start_time):
         # ブラケットペーストモードを無効化
         sys.stdout.write("\x1b[?200l")
         sys.stdout.flush()
+    return exit_code
 
 def start_app():
     # curses初期化 (initscr) より前に設定しないとESCDELAYは効かない
@@ -12307,18 +13484,23 @@ def start_app():
         os.environ['TERM'] = 'xterm'
     elif "dumb" in term:
         print("Caffee editor is not supported in 'dumb' terminal environments.", file=sys.stderr)
-        return
+        return 1
 
     try:
-        curses.wrapper(main, start_time)
+        # main() の戻り値 (正常終了0 / 例外1) をそのまま終了コードにする。
+        # console script (caffee = caffee:start_app) でも戻り値が
+        # sys.exit() に渡るため、両方の起動方法で効く。
+        return curses.wrapper(main, start_time) or 0
     except curses.error as e:
         print(f"Failed to start Caffee editor due to a curses error: {e}", file=sys.stderr)
         print("Your terminal might not be fully compatible.", file=sys.stderr)
+        return 1
     except Exception as e:
         # Fallback for other exceptions
         print(f"An unexpected error occurred: {e}", file=sys.stderr)
         traceback.print_exc(file=sys.stderr)
+        return 1
 
 if __name__ == "__main__":
-    start_app()
+    sys.exit(start_app())
 

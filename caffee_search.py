@@ -18,7 +18,9 @@ import threading
 import time
 
 from caffee_command import parse_command_args_detailed
+from caffee_encoding import decode_bytes
 from caffee_files import is_secret_filename
+from caffee_project import Gitignore
 from caffee_state import load_json, save_json
 from caffee_text import split_content_detailed
 
@@ -857,7 +859,7 @@ def _read_grep_file(root, rel):
     if b"\x00" in raw[:8192]:
         return None
     try:
-        text = raw.decode("utf-8")
+        text = decode_bytes(raw)[0]
     except UnicodeDecodeError:
         return None
     if not text:
@@ -889,7 +891,7 @@ def _grep_line_matches(rel, lineno, line, pattern, results, limit):
     return False, False
 
 
-def _grep_python(root, pattern, limit):
+def _grep_python(root, pattern, limit, respect_gitignore=True):
     """Python走査で grep する。
 
     (results, truncated, timed_out, skipped_long_lines) を返す。
@@ -904,16 +906,22 @@ def _grep_python(root, pattern, limit):
             # rg 経路 (--sort path) と順序・上限で切れる部分集合を
             # 揃えるため、相対パス順に走査する (os.walk の順だと
             # ルート直下のファイルがサブディレクトリより先になる)
+            gi = Gitignore(root) if respect_gitignore else None
             rel_paths = []
             for dirpath, dirnames, filenames in os.walk(root):
                 dirnames[:] = sorted(
                     d for d in dirnames
                     if not d.startswith(".") and d not in _GREP_SKIP_DIRS
-                    and not os.path.islink(os.path.join(dirpath, d)))
+                    and not os.path.islink(os.path.join(dirpath, d))
+                    and not (gi is not None and gi.is_ignored(
+                        os.path.relpath(os.path.join(dirpath, d), root),
+                        is_dir=True)))
                 for name in filenames:
                     rel_paths.append(os.path.relpath(
                         os.path.join(dirpath, name), root))
             for rel in sorted(rel_paths):
+                if gi is not None and gi.is_ignored(rel):
+                    continue
                 lines = _read_grep_lines(root, rel)
                 if lines is None:
                     continue
@@ -1091,7 +1099,20 @@ def _rg_literal_query(query, case_sensitive):
 
 
 
-def _grep_rg(root, options, pattern, limit):
+_GITIGNORE_CACHE = {}
+
+
+def _gitignore_for(root):
+    key = os.path.abspath(root)
+    gi = _GITIGNORE_CACHE.get(key)
+    if gi is None:
+        gi = Gitignore(root)
+        _GITIGNORE_CACHE.clear()
+        _GITIGNORE_CACHE[key] = gi
+    return gi
+
+
+def _grep_rg(root, options, pattern, limit, respect_gitignore=True):
     """ripgrep で候補行を列挙し、Python パターンで検証する。
 
     (results, truncated, timed_out, skipped_long_lines) を返す。
@@ -1174,6 +1195,9 @@ def _grep_rg(root, options, pattern, limit):
                     if parsed is None:
                         continue
                     path, lineno = parsed
+                    if respect_gitignore and _gitignore_for(
+                            root).is_ignored(path):
+                        continue
                     saw_candidate = True
                     if (path, lineno) == last_record:
                         continue
@@ -1241,7 +1265,8 @@ def _grep_rg(root, options, pattern, limit):
 
 
 def grep_search(root, query, regex=False, case_sensitive=False,
-                whole_word=False, limit=GREP_RESULT_LIMIT, use_rg=True):
+                whole_word=False, limit=GREP_RESULT_LIMIT, use_rg=True,
+                respect_gitignore=True):
     """root 以下を横断検索する。(results, truncated, error) を返す。
 
     results はマッチ1件ごとに (相対パス, 行番号1始まり,
@@ -1259,9 +1284,9 @@ def grep_search(root, query, regex=False, case_sensitive=False,
     got = None
     if use_rg and shutil.which("rg") and _rg_compatible(
             query, regex, case_sensitive=case_sensitive):
-        got = _grep_rg(root, options, pattern, limit)
+        got = _grep_rg(root, options, pattern, limit, respect_gitignore)
     if got is None:
-        got = _grep_python(root, pattern, limit)
+        got = _grep_python(root, pattern, limit, respect_gitignore)
     results, truncated, timed_out, skipped = got
     if timed_out:
         return results, truncated, "Search timed out; showing partial results."

@@ -625,8 +625,12 @@ class TestGrep(unittest.TestCase):
         self.assertNotIn(os.path.join("node_modules", "d.txt"), paths)
         self.assertNotIn("bin.dat", paths)
         self.assertNotIn("link.txt", paths)
-        # .gitignore はどちらの経路でも尊重しない
-        self.assertIn("ignored.txt", paths)
+        # .gitignore はデフォルトで尊重する
+        self.assertNotIn("ignored.txt", paths)
+        results2, _t, _e = grep_search(
+            self.tmp.name, "hello", use_rg=False,
+            respect_gitignore=False)
+        self.assertIn("ignored.txt", {r[0] for r in results2})
 
     def test_rg_and_python_agree(self):
         import shutil
