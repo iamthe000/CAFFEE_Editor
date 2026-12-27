@@ -8,7 +8,9 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from caffee_encoding import decode_bytes, encode_text
-from caffee_external import command_for, parse_diagnostics, run_formatter
+from caffee_external import (
+    DEFAULT_FORMATTERS, DEFAULT_LINTERS, command_for,
+    parse_diagnostics, run_formatter, run_linter)
 from caffee_keybindings import parse_key_spec, resolve_keybindings
 from caffee_navigation import Bookmarks, JumpHistory
 from caffee_project import Gitignore, editorconfig_settings
@@ -91,6 +93,50 @@ class ExternalTest(unittest.TestCase):
         mapping = {".py": "ruff format -", "*": "cat"}
         self.assertEqual(command_for(mapping, "a.py"), "ruff format -")
         self.assertEqual(command_for(mapping, "a.txt"), "cat")
+
+    def test_default_tools(self):
+        # 設定が空でも対応言語にはデフォルトがある
+        self.assertEqual(
+            command_for({}, "a.py", defaults=DEFAULT_FORMATTERS),
+            "ruff format -")
+        self.assertEqual(
+            command_for({}, "a.go", defaults=DEFAULT_LINTERS),
+            "go vet {filename}")
+        self.assertEqual(
+            command_for({}, "Makefile", defaults=DEFAULT_FORMATTERS),
+            "mbake format {filename}")
+        self.assertIsNone(
+            command_for({}, "a.txt", defaults=DEFAULT_FORMATTERS))
+        # ユーザー設定が優先され、空文字でデフォルトを無効化できる
+        self.assertEqual(
+            command_for({".py": "black -"}, "a.py",
+                        defaults=DEFAULT_FORMATTERS), "black -")
+        self.assertIsNone(
+            command_for({".py": ""}, "a.py",
+                        defaults=DEFAULT_FORMATTERS))
+        self.assertIsNone(
+            command_for({".py": False}, "a.py",
+                        defaults=DEFAULT_FORMATTERS))
+
+    def test_missing_tool_is_notice_only(self):
+        out, err = run_formatter(
+            "caffee-no-such-formatter-xyz -", "x\n", "a.py")
+        self.assertIsNone(out)
+        self.assertTrue(err.startswith("Formatter not found"))
+        diags, err = run_linter(
+            "caffee-no-such-linter-xyz {filename}", "a.py")
+        self.assertEqual(diags, [])
+        self.assertTrue(err.startswith("Linter not found"))
+
+    def test_parse_dart_and_markdownlint(self):
+        diags = parse_diagnostics(
+            "  error - lib/a.dart:3:5 - Bad thing - some_code\n"
+            "README.md:10:81 MD013/line-length Line too long\n",
+            "/proj")
+        self.assertEqual(len(diags), 2)
+        self.assertEqual(diags[0]["line"], 2)
+        self.assertEqual(diags[0]["message"], "Bad thing")
+        self.assertEqual(diags[1]["col"], 80)
 
     def test_formatter_stdin(self):
         out, err = run_formatter(

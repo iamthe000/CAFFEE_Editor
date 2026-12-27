@@ -144,7 +144,9 @@ from caffee_encoding import (
     encode_text,
     encoding_label,
 )
-from caffee_external import command_for, run_formatter, run_linter
+from caffee_external import (
+    DEFAULT_FORMATTERS, DEFAULT_LINTERS, command_for, run_formatter,
+    run_linter)
 from caffee_keybindings import key_event_matches, resolve_keybindings
 from caffee_navigation import Bookmarks, JumpHistory
 from caffee_project import Gitignore, editorconfig_settings
@@ -457,8 +459,8 @@ DEFAULT_CONFIG = {
     "trim_trailing_whitespace_on_save": False, # 保存時に行末空白を除去するか
     "ensure_final_newline_on_save": False, # 保存時に末尾改行を付けるか
     "format_on_save": False, # 保存時にフォーマッタを実行するか
-    "formatters": {}, # 拡張子/言語 -> コマンド (stdin->stdout、{filename}可)
-    "linters": {}, # 拡張子/言語 -> コマンド ({filename}可)
+    "formatters": {}, # 拡張子/言語 -> コマンド (空なら対応言語のデフォルト、""で無効化)
+    "linters": {}, # 拡張子/言語 -> コマンド (空なら対応言語のデフォルト、""で無効化)
     "keybindings": {}, # アクション名 -> キー表記 ("^S", "M-q", "F5" 等)
     "check_updates": True, # 起動時にPyPIで新しい正式版を確認するか (成功したら24時間、失敗したら1時間空けて起動し直すまで再確認しない)
     "keep_search_highlight": False, # 検索UIを閉じた後もマッチのハイライトを残すか
@@ -8600,9 +8602,10 @@ class Editor(EditorDrawMixin):
                 self.buffer.lines = new_lines
             self.current_tab.final_newline = new_final
         _format_file_mode = None
+        _format_warning = None
         if self.config.get("format_on_save", False):
             _cmd = command_for(self.config.get("formatters", {}),
-                               filename)
+                               filename, defaults=DEFAULT_FORMATTERS)
             if _cmd and "{filename}" in _cmd:
                 _format_file_mode = _cmd  # 保存後に実行して読み直す
             elif _cmd:
@@ -8611,10 +8614,15 @@ class Editor(EditorDrawMixin):
                     self.current_tab.final_newline,
                     getattr(self.current_tab, "line_endings", None))
                 _formatted, _err = run_formatter(_cmd, _text, filename)
-                if _err:
+                if _err and _err.startswith("Formatter not found"):
+                    # デフォルトのツールが入っていないだけなら
+                    # 保存は止めず、警告として知らせる。
+                    _format_warning = _err
+                elif _err:
                     self.set_status(_err, timeout=5)
                     return False
-                self._apply_formatted_text(_formatted)
+                else:
+                    self._apply_formatted_text(_formatted)
         # 元の文字コードで書けるか先に確かめる (書けない文字があれば
         # バックアップも書き込みもせず中止する)
         _content_for_encode = join_content(
@@ -8757,7 +8765,8 @@ class Editor(EditorDrawMixin):
             self._record_recent_files([filename])
             self._update_tab_git_status(self.current_tab)
             saved_msg = f"Saved {len(self.buffer)} lines to {filename}."
-            warnings = [w for w in (backup_warning, save_warning) if w]
+            warnings = [w for w in (backup_warning, save_warning,
+                                    _format_warning) if w]
             if warnings:
                 saved_msg += f" ({'; '.join(warnings)})"
             self.set_status(saved_msg, timeout=5 if warnings else 3)
@@ -9692,10 +9701,11 @@ class Editor(EditorDrawMixin):
             self.set_status("This is a read-only buffer.", timeout=2)
             return
         command = command_for(self.config.get("formatters", {}),
-                              self.filename, self._syntax_name())
+                              self.filename, self._syntax_name(),
+                              defaults=DEFAULT_FORMATTERS)
         if not command:
             self.set_status(
-                "No formatter configured (setting.json: formatters).",
+                "No formatter for this file type (setting.json: formatters).",
                 timeout=4)
             return
         if "{filename}" in command:
@@ -9727,10 +9737,11 @@ class Editor(EditorDrawMixin):
         if self._reject_extra_args(args, "lint"):
             return
         command = command_for(self.config.get("linters", {}),
-                              self.filename, self._syntax_name())
+                              self.filename, self._syntax_name(),
+                              defaults=DEFAULT_LINTERS)
         if not command:
             self.set_status(
-                "No linter configured (setting.json: linters).",
+                "No linter for this file type (setting.json: linters).",
                 timeout=4)
             return
         if "{filename}" in command and not self.filename:

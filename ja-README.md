@@ -154,8 +154,8 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 | `upper` / `lower` / `title` | | 選択範囲（なければ現在行）の大文字／小文字／タイトルケース変換 |
 | `bookmark [next\|prev\|list]` / `bookmarks` | | 現在行のブックマーク切り替え（行番号欄に `*`）、ブックマーク間ジャンプ、一覧（一覧では `d` / Delete で選択中のブックマークを削除） |
 | `jumpback` / `jumpforward` | | ジャンプ履歴を戻る／進む（grep・ブックマーク・問題一覧からのジャンプ） |
-| `format` | | 設定したフォーマッタを実行（setting.json の `formatters`） |
-| `lint` / `problems` | | 設定した lint を実行（`linters`）、問題行に印（行番号欄に `!`）、一覧からジャンプ |
+| `format` | | 言語ごとのデフォルトのフォーマッタで整形（ruff、prettier、gofmt等。`formatters` で上書き可） |
+| `lint` / `problems` | | 言語ごとのデフォルトの lint を実行（`linters` で上書き可）、問題行に印（行番号欄に `!`）、一覧からジャンプ |
 | `record start\|stop\|play\|save [name]` | | 編集操作を記録して再生、または `.caffeine` マクロとして保存 |
 | `gemini` / `openai` / `claude [prompt]` | | AIへ質問。選択範囲があればそれをコンテキストに送る（バッファ全体は送らない）。プロンプト省略時は入力を求められる |
 
@@ -219,7 +219,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 - `use_editorconfig` — `.editorconfig` からインデント幅／スタイル、改行、行末空白・末尾改行、（新規ファイルの）文字コードを読む（デフォルト `true`）
 - `auto_reload_external` — ファイルが外部で変わったとき、未編集のタブは自動再読み込み、編集中のタブは通知のみ（デフォルト `true`）
 - `trim_trailing_whitespace_on_save` / `ensure_final_newline_on_save` — 保存時の整形（どちらもデフォルト `false`。EditorConfig でファイルごとに有効化できる）
-- `format_on_save` / `formatters` / `linters` — 拡張子・言語ごとの外部ツール。例: `"formatters": {".py": "ruff format -"}`、`"linters": {".py": "ruff check {filename}"}`。`{filename}` がなければ標準入力→標準出力、あればツールがファイルを書き換える形。`:format` で手動実行、`:lint` + `:problems` で診断一覧
+- `format_on_save` / `formatters` / `linters` — 拡張子・言語ごとの外部ツール。対応言語にはデフォルトがあるので、ツールが入っていれば設定なしで使えます: Python は ruff、JavaScript/TypeScript/JSON/HTML/CSS/Markdown は prettier + eslint/stylelint/htmlhint/markdownlint、C/C++ は clang-format + clang-tidy、Go は gofmt + go vet、Rust は rustfmt + cargo clippy、Java は google-java-format、Ruby は rubocop、PHP は php-cs-fixer + phpstan、シェルは shfmt + shellcheck、Lua は stylua + luacheck、Perl は perltidy + perlcritic、Kotlin は ktlint、Swift は swift-format + swiftlint、Dart は dart format/analyze、Elixir は mix format + credo、Makefile は mbake。ツールが入っていなければ通知するだけで、保存は止まりません。拡張子ごとに上書き（例: `"formatters": {".py": "black -"}`）や、`""` でデフォルトの無効化もできます。`{filename}` がなければ標準入力→標準出力、あればツールがファイルを書き換える形。`:format` で手動実行、`:lint` + `:problems` で診断一覧
 - `keybindings` — アクションのキー割り当て変更。例: `"keybindings": {"save": "^S", "quit_editor": "M-q", "search": "F5"}`（`^X`/`Ctrl+X`、`M-x`/`Alt+x`、`F1`〜`F12`、単一文字）
 - ファイルは文字コード自動判定（UTF-8、BOM、Shift_JIS、EUC-JP、UTF-16/32）で読み、保存も同じ符号化で書き戻す。UTF-8以外はステータスバーに表示される
 

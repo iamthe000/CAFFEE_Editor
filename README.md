@@ -154,8 +154,8 @@ The breadcrumb bar shows the file path and the function/class you're in; the sam
 | `upper` / `lower` / `title` | | Case-transform the selection (or current line) |
 | `bookmark [next\|prev\|list]` / `bookmarks` | | Toggle a bookmark on the current line (`*` in the gutter), jump between bookmarks, list them (in the list, `d` / Delete removes the selected bookmark) |
 | `jumpback` / `jumpforward` | | Go back/forward through jump history (grep, bookmarks, problems) |
-| `format` | | Run the configured formatter (`formatters` in setting.json) |
-| `lint` / `problems` | | Run the configured linter (`linters`), mark problem lines (`!` in the gutter), jump from the list |
+| `format` | | Format with the default tool for the language (ruff, prettier, gofmt, …; override in `formatters`) |
+| `lint` / `problems` | | Lint with the default tool for the language (override in `linters`), mark problem lines (`!` in the gutter), jump from the list |
 | `record start\|stop\|play\|save [name]` | | Record editing ops, replay them, or save as a `.caffeine` macro |
 | `gemini` / `openai` / `claude [prompt]` | | Ask an AI; the selection, if any, is sent as context (the buffer is not). No prompt = asked for one |
 
@@ -219,7 +219,7 @@ Options you'll most likely touch:
 - `use_editorconfig` — read `.editorconfig` for indent width/style, line endings, trailing-whitespace/final-newline rules and charset for new files (default `true`)
 - `auto_reload_external` — when a file changes on disk, reload it automatically if the tab is unmodified; modified tabs just get a notice (default `true`)
 - `trim_trailing_whitespace_on_save` / `ensure_final_newline_on_save` — save-time cleanup (both `false` by default; EditorConfig can turn them on per file)
-- `format_on_save` / `formatters` / `linters` — external tools by extension or language, e.g. `"formatters": {".py": "ruff format -"}`, `"linters": {".py": "ruff check {filename}"}`. Without `{filename}` the buffer goes to stdin and stdout replaces it; with it, the tool rewrites the file. `:format` runs the formatter on demand, `:lint` + `:problems` for diagnostics
+- `format_on_save` / `formatters` / `linters` — external tools by extension or language. Supported languages have defaults, so no configuration is needed if the tool is installed: Python ruff, JavaScript/TypeScript/JSON/HTML/CSS/Markdown prettier + eslint/stylelint/htmlhint/markdownlint, C/C++ clang-format + clang-tidy, Go gofmt + go vet, Rust rustfmt + cargo clippy, Java google-java-format, Ruby rubocop, PHP php-cs-fixer + phpstan, shell shfmt + shellcheck, Lua stylua + luacheck, Perl perltidy + perlcritic, Kotlin ktlint, Swift swift-format + swiftlint, Dart dart format/analyze, Elixir mix format + credo, Makefile mbake. A missing tool is only reported, never blocks saving. Override per extension, e.g. `"formatters": {".py": "black -"}`, or disable a default with `""`. Without `{filename}` the buffer goes to stdin and stdout replaces it; with it, the tool rewrites the file. `:format` runs the formatter on demand, `:lint` + `:problems` for diagnostics
 - `keybindings` — remap actions, e.g. `"keybindings": {"save": "^S", "quit_editor": "M-q", "search": "F5"}` (`^X`/`Ctrl+X`, `M-x`/`Alt+x`, `F1`–`F12`, single characters)
 - Files are read with encoding auto-detection (UTF-8, BOM, Shift_JIS, EUC-JP, UTF-16/32) and saved back in the same encoding; non-UTF-8 shows in the status bar
 
