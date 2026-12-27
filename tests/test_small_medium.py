@@ -1,0 +1,238 @@
+"""小+中機能: gitignore/editorconfig/文字コード/変換/外部ツール/
+ブックマーク・ジャンプ/キーバインド/マクロ記録のテスト。"""
+import os
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from caffee_encoding import decode_bytes, encode_text
+from caffee_external import command_for, parse_diagnostics, run_formatter
+from caffee_keybindings import parse_key_spec, resolve_keybindings
+from caffee_navigation import Bookmarks, JumpHistory
+from caffee_project import Gitignore, editorconfig_settings
+from caffee_transform import cleanup_on_save, transform_lines
+
+
+class GitignoreTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        with open(os.path.join(self.dir.name, ".gitignore"), "w") as f:
+            f.write("*.log\nbuild/\n/root.txt\n!important.log\ndocs/**\n")
+
+    def test_patterns(self):
+        gi = Gitignore(self.dir.name)
+        self.assertTrue(gi.is_ignored("a.log"))
+        self.assertTrue(gi.is_ignored("sub/a.log"))
+        self.assertFalse(gi.is_ignored("important.log"))
+        self.assertTrue(gi.is_ignored("build", is_dir=True))
+        self.assertTrue(gi.is_ignored("build/x.py"))
+        self.assertTrue(gi.is_ignored("root.txt"))
+        self.assertFalse(gi.is_ignored("sub/root.txt"))
+        self.assertTrue(gi.is_ignored("docs/a/b.md"))
+        self.assertFalse(gi.is_ignored("main.py"))
+
+
+class EditorConfigTest(unittest.TestCase):
+    def test_settings(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, ".editorconfig"), "w") as f:
+                f.write("root = true\n\n[*]\nindent_style = space\n"
+                        "indent_size = 2\nend_of_line = crlf\n"
+                        "trim_trailing_whitespace = true\n"
+                        "insert_final_newline = true\n\n"
+                        "[*.md]\nindent_size = 4\n")
+            py = editorconfig_settings(os.path.join(d, "a.py"))
+            self.assertEqual(py["tab_width"], 2)
+            self.assertEqual(py["newline"], "\r\n")
+            self.assertTrue(py["trim_trailing_whitespace"])
+            md = editorconfig_settings(os.path.join(d, "a.md"))
+            self.assertEqual(md["tab_width"], 4)
+
+
+class EncodingTest(unittest.TestCase):
+    def test_roundtrip(self):
+        for text, enc in (("こんにちは", "cp932"),
+                          ("こんにちは", "euc_jp")):
+            raw = text.encode(enc)
+            decoded, got, bom, _label = decode_bytes(raw)
+            self.assertEqual(decoded, text)
+            self.assertEqual(got, enc)
+            self.assertEqual(encode_text(decoded, got, bom), raw)
+
+    def test_bom(self):
+        raw = b"\xef\xbb\xbfhello"
+        text, enc, bom, _ = decode_bytes(raw)
+        self.assertEqual((text, enc, bom), ("hello", "utf-8", True))
+        self.assertEqual(encode_text(text, enc, bom), raw)
+
+
+class TransformTest(unittest.TestCase):
+    def test_transforms(self):
+        self.assertEqual(transform_lines(["b", "a"], "sort"), ["a", "b"])
+        self.assertEqual(
+            transform_lines(["a", "a", "b"], "unique"), ["a", "b"])
+        self.assertEqual(transform_lines(["a b"], "upper"), ["A B"])
+        self.assertEqual(
+            transform_lines([" a ", "", "b"], "join"), ["a b"])
+
+    def test_cleanup(self):
+        lines, final = cleanup_on_save(
+            ["a  ", "b"], trim_trailing=True,
+            ensure_final_newline=True)
+        self.assertEqual(lines, ["a", "b"])
+        self.assertTrue(final)
+
+
+class ExternalTest(unittest.TestCase):
+    def test_command_for(self):
+        mapping = {".py": "ruff format -", "*": "cat"}
+        self.assertEqual(command_for(mapping, "a.py"), "ruff format -")
+        self.assertEqual(command_for(mapping, "a.txt"), "cat")
+
+    def test_formatter_stdin(self):
+        out, err = run_formatter(
+            f"{sys.executable} -c \"import sys; "
+            "sys.stdout.write(sys.stdin.read().upper())\"",
+            "abc\n", "a.txt")
+        self.assertIsNone(err)
+        self.assertEqual(out, "ABC\n")
+
+    def test_parse_diagnostics(self):
+        diags = parse_diagnostics(
+            "a.py:3:5: E501 line too long\nFound 1 error\n", "/proj")
+        self.assertEqual(len(diags), 1)
+        self.assertEqual(diags[0]["line"], 2)
+        self.assertEqual(diags[0]["col"], 4)
+
+
+class NavigationTest(unittest.TestCase):
+    def test_jump_history(self):
+        h = JumpHistory()
+        h.push(("a.py", 0, 0))
+        self.assertEqual(h.back(("a.py", 10, 0)), ("a.py", 0, 0))
+        self.assertEqual(h.forward(), ("a.py", 10, 0))
+
+    def test_bookmarks(self):
+        b = Bookmarks()
+        self.assertTrue(b.toggle("a.py", 5))
+        self.assertTrue(b.toggle("a.py", 2))
+        self.assertEqual(b.next_line("a.py", 2), 5)
+        self.assertEqual(b.next_line("a.py", 5), 2)  # 循環
+        self.assertFalse(b.toggle("a.py", 5))
+
+
+class KeybindingTest(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(parse_key_spec("^S"), ("ctrl", 19))
+        self.assertEqual(parse_key_spec("Ctrl+o"), ("ctrl", 15))
+        self.assertEqual(parse_key_spec("M-q"), ("alt", "q"))
+        self.assertEqual(parse_key_spec("F5"), ("fkey", 5))
+        self.assertIsNone(parse_key_spec("Ctrl+ab"))
+        resolved = resolve_keybindings(
+            {"save": "^S", "unknown_action": "^A"})
+        self.assertEqual(resolved, {"save": ("ctrl", 19)})
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+import copy
+import caffee
+from caffee_navigation import Bookmarks, JumpHistory
+
+
+def make_editor(lines, filename=None):
+    ed = caffee.Editor.__new__(caffee.Editor)
+    ed.config = copy.deepcopy(caffee.DEFAULT_CONFIG)
+    ed.syntax_rules = copy.deepcopy(caffee.DEFAULT_SYNTAX_RULES)
+    ed.tabs = [caffee.EditorTab(caffee.Buffer(list(lines)), filename,
+                                None, None)]
+    ed.active_tab_idx = 0
+    ed.height, ed.width = 24, 80
+    ed.menu_height = ed.status_height = 1
+    ed.header_height = ed.tab_bar_height = 1
+    ed.show_explorer = ed.show_terminal = False
+    ed.active_pane = "editor"
+    ed.status_message = ""
+    ed.status_expire_time = None
+    ed.clipboard = []
+    ed.vim_mode = False
+    ed.vim_state = "insert"
+    ed.stdscr = None
+    ed.should_exit = False
+    ed.terminal = None
+    ed.plugin_key_bindings = {}
+    ed.bookmarks = Bookmarks()
+    ed.jump_history = JumpHistory()
+    ed._macro_recording = False
+    ed._macro_ops = []
+    ed._macro_replaying = False
+    ed._custom_keybindings = {}
+    ed.commands = ed._build_commands()
+    ed._session_restore_pending = False
+    tmp = tempfile.mkdtemp()
+    ed._recent_path = os.path.join(tmp, "recent.json")
+    ed._update_tab_git_status = lambda tab: None
+    ed._refresh_git_branch = lambda force=False: None
+    return ed
+
+
+class EditorIntegrationTest(unittest.TestCase):
+    def test_transform_command_selection(self):
+        ed = make_editor(["b", "a", "c"])
+        ed.mark_pos = (0, 0)
+        ed.cursor_y, ed.cursor_x = 1, 1
+        ed.execute_command("sort")
+        self.assertEqual(list(ed.buffer.lines), ["a", "b", "c"])
+
+    def test_bookmark_and_jump(self):
+        ed = make_editor(["a", "b", "c"])
+        ed.cursor_y = 2
+        ed.execute_command("bookmark")
+        ed.cursor_y = 0
+        ed.execute_command("bookmark next")
+        self.assertEqual(ed.cursor_y, 2)
+        ed.execute_command("jumpback")
+        self.assertEqual(ed.cursor_y, 0)
+
+    def test_external_reload_unmodified(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "a.txt")
+            with open(path, "w", encoding="cp932") as f:
+                f.write("こんにちは\n")
+            ed = make_editor([""], filename=path)
+            full = ed.load_file_full(path)
+            ed.buffer.lines = full["lines"]
+            ed._apply_file_metadata(ed.current_tab, full)
+            ed.current_tab.file_mtime = os.path.getmtime(path) - 10
+            ed.current_tab.mark_saved()
+            self.assertTrue(ed._check_external_change())
+            self.assertEqual(ed.buffer.lines[0], "こんにちは")
+            self.assertEqual(ed.current_tab.encoding, "cp932")
+            # 保存しても cp932 のまま
+            ed.buffer.lines[0] = "さようなら"
+            ed.modified = True
+            self.assertTrue(ed.save_file(make_backup=False))
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(),
+                                 "さようなら\n".encode("cp932"))
+
+    def test_record_and_play(self):
+        ed = make_editor([""])
+        ed.execute_command("record start")
+        ed.insert_char_input("x")
+        ed.execute_command("record stop")
+        ed.execute_command("record play")
+        self.assertEqual(ed.buffer.lines[0], "xx")
+
+    def test_custom_keybinding(self):
+        ed = make_editor(["a"])
+        ed._custom_keybindings = {"save": ("ctrl", 19)}
+        called = []
+        ed.save_file = lambda *a, **k: called.append(1)
+        self.assertTrue(ed._dispatch_custom_keybinding(key_code=19))
+        self.assertEqual(called, [1])

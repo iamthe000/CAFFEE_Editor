@@ -555,7 +555,7 @@ class TestSessionEditor(unittest.TestCase):
             c = os.path.join(d, "c.txt")
             write_file(a, "aaa\n")
             with open(bad, "wb") as f:
-                f.write(b"\xff\xfe\x00\x01")
+                f.write(b"\x00\x01\x02\xff")
             write_file(c, "ccc\n")
             ed = make_bare_editor([""])
             self._write_session(

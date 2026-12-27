@@ -629,10 +629,17 @@ class EditorDrawMixin:
                 break
             search_by_line.setdefault(res_y, []).append(
                 (s0, e0, idx == self.active_search_idx))
-        tab_width = self.config.get("tab_width", 4)
+        tab_width = (getattr(tab, "editorconfig", {}) or {}).get(
+            "tab_width", self.config.get("tab_width", 4))
         if not isinstance(tab_width, int) or tab_width < 1:
             tab_width = 4
         show_relative = self.config.get("show_relative_linenum", False)
+        # ブックマーク (*) と診断 (!) の行マーク
+        _diag_lines = {d.get("line") for d in
+                       getattr(tab, "diagnostics", []) or []}
+        _bm = getattr(self, "bookmarks", None)
+        _bm_lines = set(_bm.lines_for(
+            tab.filename or f"tab:{id(tab)}")) if _bm else set()
         col_offset = view.get("col_offset", 0)
         attr_search = curses.color_pair(20)
         attr_search_active = curses.color_pair(21)
@@ -676,6 +683,10 @@ class EditorDrawMixin:
                 else:
                     ln_str = str(file_line_idx + 1).rjust(linenum_width - 1) + " "
 
+                if file_line_idx in _diag_lines:
+                    ln_str = ln_str[:-1] + "!"
+                elif file_line_idx in _bm_lines:
+                    ln_str = ln_str[:-1] + "*"
                 self.safe_addstr(
                     draw_y, edit_x, ln_str,
                     attr_cursor_linenum if on_cursor_line
@@ -1005,6 +1016,10 @@ class EditorDrawMixin:
         display_msg = self._current_status_message()
         
         pos_info = f" {self.cursor_y + 1}:{self.cursor_x + 1} "
+        _enc = getattr(self.current_tab, "encoding", "utf-8")
+        if _enc != "utf-8" or getattr(self.current_tab, "bom", False):
+            from caffee_encoding import encoding_label
+            pos_info = f" {encoding_label(_enc, getattr(self.current_tab, 'bom', False))} " + pos_info
         if self.config.get("show_char_count", True):
             total_chars = count_characters(self.buffer.lines)
             if self.mark_pos:

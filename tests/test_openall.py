@@ -82,22 +82,25 @@ class CollectOpenallTest(unittest.TestCase):
 
     def test_non_recursive(self):
         files, skipped = collect_openall_files(self.root)
-        self.assertEqual(self.names(files), ["a.txt", "b.py"])
-        # .hidden / .env / .env.local / bin.dat / sjis.txt
-        self.assertEqual(skipped, 5)
+        # sjis.txt は文字コード自動判定で開けるようになった
+        self.assertEqual(self.names(files),
+                         ["a.txt", "b.py", "sjis.txt"])
+        # .hidden / .env / .env.local / bin.dat
+        self.assertEqual(skipped, 4)
 
     def test_recursive(self):
         files, skipped = collect_openall_files(self.root, recursive=True)
         self.assertEqual(
             self.names(files),
-            ["a.txt", "b.py", os.path.join("sub", "c.txt")])
-        self.assertEqual(skipped, 6)  # 上記5件 + sub/.hidden2
+            ["a.txt", "b.py", "sjis.txt",
+             os.path.join("sub", "c.txt")])
+        self.assertEqual(skipped, 5)  # 上記4件 + sub/.hidden2
 
     def test_max_size(self):
         write(os.path.join(self.root, "big.txt"), "x" * 100)
         files, skipped = collect_openall_files(self.root, max_size=50)
         self.assertNotIn("big.txt", self.names(files))
-        self.assertEqual(skipped, 6)
+        self.assertEqual(skipped, 5)
 
     def test_symlink_skipped(self):
         try:
@@ -107,7 +110,7 @@ class CollectOpenallTest(unittest.TestCase):
             self.skipTest("symlink not available")
         files, skipped = collect_openall_files(self.root)
         self.assertNotIn("link.txt", self.names(files))
-        self.assertEqual(skipped, 6)
+        self.assertEqual(skipped, 5)
 
     def test_missing_directory(self):
         files, skipped = collect_openall_files(
