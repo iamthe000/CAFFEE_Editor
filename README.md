@@ -152,7 +152,7 @@ The breadcrumb bar shows the file path and the function/class you're in; the sam
 | `csv` | | Table preview of a CSV buffer |
 | `sort [desc]` / `unique` / `join` / `trim` | | Transform the selected lines (or current line): sort, drop duplicates, join into one line, strip trailing whitespace |
 | `upper` / `lower` / `title` | | Case-transform the selection (or current line) |
-| `bookmark [next\|prev\|list]` / `bookmarks` | | Toggle a bookmark on the current line (`*` in the gutter), jump between bookmarks, list them |
+| `bookmark [next\|prev\|list]` / `bookmarks` | | Toggle a bookmark on the current line (`*` in the gutter), jump between bookmarks, list them (in the list, `d` / Delete removes the selected bookmark) |
 | `jumpback` / `jumpforward` | | Go back/forward through jump history (grep, bookmarks, problems) |
 | `format` | | Run the configured formatter (`formatters` in setting.json) |
 | `lint` / `problems` | | Run the configured linter (`linters`), mark problem lines (`!` in the gutter), jump from the list |

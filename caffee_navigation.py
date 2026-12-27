@@ -68,6 +68,16 @@ class Bookmarks:
         lines.add(line)
         return True
 
+    def remove(self, key, line):
+        """line のブックマークを消し、消せたら True。"""
+        lines = self.by_file.get(key)
+        if not lines or line not in lines:
+            return False
+        lines.discard(line)
+        if not lines:
+            del self.by_file[key]
+        return True
+
     def lines_for(self, key):
         return sorted(self.by_file.get(key, ()))
 

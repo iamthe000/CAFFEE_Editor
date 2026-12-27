@@ -9630,9 +9630,23 @@ class Editor(EditorDrawMixin):
             name = os.path.basename(key) if not key.startswith("tab:") \
                 else "(unnamed)"
             items.append(f"{name}:{line + 1}")
+        deleted = []
+
+        def delete_bookmark(idx):
+            key, line = entries[idx]
+            if not self.bookmarks.remove(key, line):
+                return False
+            del entries[idx]
+            deleted.append((key, line))
+            return True
+
         idx = self._select_from_list("--- Bookmarks", items,
-                                     return_index=True)
+                                     return_index=True,
+                                     on_delete=delete_bookmark)
         if idx is None:
+            if deleted:
+                self.set_status(
+                    f"Bookmark removed: {len(deleted)}", timeout=2)
             return
         key, line = entries[idx]
         self._record_jump()
@@ -10564,10 +10578,13 @@ class Editor(EditorDrawMixin):
         if choice is not None:
             self._command_open(choice)
 
-    def _select_from_list(self, title, items, return_index=False):
+    def _select_from_list(self, title, items, return_index=False,
+                          on_delete=None):
         """リストから1件選ばせる。選択された項目か None を返す。
 
         return_index=True なら選択位置（int）か None を返す。
+        on_delete(index) を渡すと d / Delete で選択中項目を消せる。
+        on_delete が True を返した項目は items からも取り除く。
         """
         selected = 0
         while True:
@@ -10584,7 +10601,10 @@ class Editor(EditorDrawMixin):
                     break
                 attr = curses.color_pair(1) | curses.A_REVERSE if idx == selected else curses.color_pair(1)
                 self.safe_addstr(3 + i, 2, f" {items[idx]} ", attr)
-            self.safe_addstr(self.height - 1, 2, "[Up/Down] Select  [Enter] Open  [Esc] Cancel", curses.color_pair(29))
+            footer = "[Up/Down] Select  [Enter] Open  [Esc] Cancel"
+            if on_delete is not None:
+                footer += "  [d/Delete] Delete"
+            self.safe_addstr(self.height - 1, 2, footer, curses.color_pair(29))
             self.stdscr.refresh()
             try:
                 ch = self._get_ch()
@@ -10598,6 +10618,13 @@ class Editor(EditorDrawMixin):
                 selected = (selected + 1) % len(items)
             elif ch in (KEY_ENTER, KEY_RETURN):
                 return selected if return_index else items[selected]
+            elif on_delete is not None and ch in (
+                    ord("d"), curses.KEY_DC):
+                if items and on_delete(selected):
+                    del items[selected]
+                    if not items:
+                        return None
+                    selected = min(selected, len(items) - 1)
             elif ch == KEY_ESC or ch == CTRL_C:
                 return None
 

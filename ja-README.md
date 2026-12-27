@@ -152,7 +152,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 | `csv` | | CSVを表形式でプレビュー |
 | `sort [desc]` / `unique` / `join` / `trim` | | 選択行（なければ現在行）の変換：並び替え、重複行削除、1行に結合、行末空白除去 |
 | `upper` / `lower` / `title` | | 選択範囲（なければ現在行）の大文字／小文字／タイトルケース変換 |
-| `bookmark [next\|prev\|list]` / `bookmarks` | | 現在行のブックマーク切り替え（行番号欄に `*`）、ブックマーク間ジャンプ、一覧 |
+| `bookmark [next\|prev\|list]` / `bookmarks` | | 現在行のブックマーク切り替え（行番号欄に `*`）、ブックマーク間ジャンプ、一覧（一覧では `d` / Delete で選択中のブックマークを削除） |
 | `jumpback` / `jumpforward` | | ジャンプ履歴を戻る／進む（grep・ブックマーク・問題一覧からのジャンプ） |
 | `format` | | 設定したフォーマッタを実行（setting.json の `formatters`） |
 | `lint` / `problems` | | 設定した lint を実行（`linters`）、問題行に印（行番号欄に `!`）、一覧からジャンプ |

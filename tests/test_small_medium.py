@@ -122,6 +122,9 @@ class NavigationTest(unittest.TestCase):
         self.assertEqual(b.next_line("a.py", 2), 5)
         self.assertEqual(b.next_line("a.py", 5), 2)  # 循環
         self.assertFalse(b.toggle("a.py", 5))
+        self.assertTrue(b.remove("a.py", 2))
+        self.assertFalse(b.remove("a.py", 2))
+        self.assertEqual(b.all_entries(), [])
 
 
 class KeybindingTest(unittest.TestCase):
@@ -198,6 +201,36 @@ class EditorIntegrationTest(unittest.TestCase):
         self.assertEqual(ed.cursor_y, 2)
         ed.execute_command("jumpback")
         self.assertEqual(ed.cursor_y, 0)
+
+    def test_bookmark_list_delete(self):
+        ed = make_editor(["a", "b", "c"])
+        ed.bookmarks.toggle("a.py", 0)
+        ed.bookmarks.toggle("a.py", 2)
+
+        class FakeScr:
+            def erase(self):
+                pass
+
+            def getmaxyx(self):
+                return (24, 80)
+
+            def refresh(self):
+                pass
+
+        ed.stdscr = FakeScr()
+        ed.safe_addstr = lambda *args: None
+        ed._modal_escape_consumed = lambda ch: False
+        # 2件目へ移動して d で削除、Esc で一覧を閉じる
+        keys = iter([caffee.curses.KEY_DOWN, ord("d"),
+                     caffee.KEY_ESC])
+        ed._get_ch = lambda: next(keys)
+        original = caffee.curses.color_pair
+        caffee.curses.color_pair = lambda n: 0
+        try:
+            ed.execute_command("bookmark list")
+        finally:
+            caffee.curses.color_pair = original
+        self.assertEqual(ed.bookmarks.all_entries(), [("a.py", 0)])
 
     def test_external_reload_unmodified(self):
         with tempfile.TemporaryDirectory() as d:
