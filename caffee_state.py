@@ -273,6 +273,7 @@ CONFIG_RANGES = {
     "explorer_width": (10, 200),
     "terminal_height": (1, 100),
     "autosave_interval": (1, 3600),
+    "auto_lint_interval": (0, 3600),
     "minimap_width": (2, 50),
     "vertical_tab_width": (8, 40),
 }

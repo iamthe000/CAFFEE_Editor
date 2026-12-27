@@ -7,6 +7,8 @@ import fnmatch
 import os
 
 from caffee_command import parse_command_args_detailed
+from caffee_encoding import decode_bytes
+from caffee_project import Gitignore
 
 
 def fuzzy_score(query, candidate):
@@ -49,23 +51,30 @@ def fuzzy_filter(query, candidates, limit=50):
     return [cand for _, cand in scored[:limit]]
 
 
-def list_files_for_fuzzy(root=".", limit=5000):
+def list_files_for_fuzzy(root=".", limit=5000, respect_gitignore=True):
     """root 以下を走査してファイルの相対パス一覧を返す。
 
     .git などの隠しディレクトリと __pycache__ / node_modules は除く。
     """
     skip_dirs = {"__pycache__", "node_modules", ".venv", "venv"}
+    gi = Gitignore(root) if respect_gitignore else None
     results = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [
             d for d in dirnames
             if not d.startswith(".") and d not in skip_dirs
+            and not (gi is not None and gi.is_ignored(
+                os.path.relpath(os.path.join(dirpath, d), root),
+                is_dir=True))
         ]
         for name in filenames:
             if name == ".env" or name.startswith(".env."):
                 continue
             full = os.path.join(dirpath, name)
             if not os.path.isfile(full):
+                continue
+            if gi is not None and gi.is_ignored(
+                    os.path.relpath(full, root)):
                 continue
             path = full
             if root != ".":
@@ -165,7 +174,7 @@ def _openall_file_ok(path, max_size=OPENALL_MAX_FILE_SIZE):
     if b"\0" in data[:8192]:
         return False
     try:
-        data.decode("utf-8")
+        decode_bytes(data)
     except UnicodeDecodeError:
         return False
     return True
@@ -175,7 +184,8 @@ def collect_openall_candidates(root=".", recursive=False,
                                max_size=OPENALL_MAX_FILE_SIZE,
                                max_files=OPENALL_MAX_FILES,
                                max_total_size=OPENALL_MAX_TOTAL_SIZE,
-                               exclude_paths=None):
+                               exclude_paths=None,
+                               respect_gitignore=True):
     """実際に開ける候補を (パス, サイズ) の一覧で返す。
 
     戻り値: (candidates, skipped, limit_error)。
@@ -187,6 +197,7 @@ def collect_openall_candidates(root=".", recursive=False,
     実数に合わせるため、バイナリ判定で内容を読む。
     """
     exclude_paths = set(exclude_paths or ())
+    gi = Gitignore(root) if respect_gitignore else None
     candidates = []
     skipped = 0
     total_size = 0
@@ -212,6 +223,10 @@ def collect_openall_candidates(root=".", recursive=False,
             skipped += 1
             return None
         if canonical_path(path) in exclude_paths:
+            skipped += 1
+            return None
+        if gi is not None and gi.is_ignored(
+                os.path.relpath(path, root)):
             skipped += 1
             return None
         if not _openall_file_ok(path, max_size):
@@ -249,7 +264,10 @@ def collect_openall_candidates(root=".", recursive=False,
         dirnames[:] = sorted(
             d for d in dirnames
             if not d.startswith(".") and d not in _OPENALL_SKIP_DIRS
-            and not os.path.islink(os.path.join(dirpath, d)))
+            and not os.path.islink(os.path.join(dirpath, d))
+            and not (gi is not None and gi.is_ignored(
+                os.path.relpath(os.path.join(dirpath, d), root),
+                is_dir=True)))
         for name in sorted(filenames):
             error = consider(os.path.join(dirpath, name))
             if error:
@@ -263,7 +281,8 @@ openall_file_ok = _openall_file_ok
 def collect_openall_files(root=".", recursive=False,
                           max_size=OPENALL_MAX_FILE_SIZE,
                           max_files=OPENALL_MAX_FILES,
-                          max_total_size=OPENALL_MAX_TOTAL_SIZE):
+                          max_total_size=OPENALL_MAX_TOTAL_SIZE,
+                          respect_gitignore=True):
     """root 内の開く対象ファイル一覧とスキップ件数を返す。
 
     戻り値: (files, skipped)。files はソート済みパス一覧
@@ -276,7 +295,8 @@ def collect_openall_files(root=".", recursive=False,
     """
     candidates, skipped, limit_error = collect_openall_candidates(
         root, recursive, max_size=max_size, max_files=max_files,
-        max_total_size=max_total_size)
+        max_total_size=max_total_size,
+        respect_gitignore=respect_gitignore)
     if limit_error:
         return [], skipped
     files = []

@@ -9,6 +9,8 @@ import os
 import re
 
 from caffee_constants import DEFAULT_KEYBINDINGS, EDITOR_NAME, VERSION
+from caffee_external import (
+    diagnostic_inline_text, diagnostic_span, diagnostics_by_line)
 from caffee_files import shorten_home_path
 from caffee_text import (
     char_display_width,
@@ -629,10 +631,30 @@ class EditorDrawMixin:
                 break
             search_by_line.setdefault(res_y, []).append(
                 (s0, e0, idx == self.active_search_idx))
-        tab_width = self.config.get("tab_width", 4)
+        tab_width = (getattr(tab, "editorconfig", {}) or {}).get(
+            "tab_width", self.config.get("tab_width", 4))
         if not isinstance(tab_width, int) or tab_width < 1:
             tab_width = 4
         show_relative = self.config.get("show_relative_linenum", False)
+        # ブックマーク (*) と診断 (!) の行マーク。
+        # 診断は重大度順に行ごとにまとめ、下線・行末メッセージ・
+        # 行番号の色付けに使う (show_diagnostics_inline で切替)。
+        _diag_by_line = diagnostics_by_line(
+            getattr(tab, "diagnostics", []) or [])
+        show_diag_inline = bool(
+            self.config.get("show_diagnostics_inline", True))
+        diag_attrs = {
+            "ERROR": curses.color_pair(38),
+            "WARN": curses.color_pair(39),
+            "INFO": curses.color_pair(40),
+        }
+
+        def _diag_attr(diag):
+            return diag_attrs.get(diag.get("severity") or "",
+                                  diag_attrs["ERROR"])
+        _bm = getattr(self, "bookmarks", None)
+        _bm_lines = set(_bm.lines_for(
+            tab.filename or f"tab:{id(tab)}")) if _bm else set()
         col_offset = view.get("col_offset", 0)
         attr_search = curses.color_pair(20)
         attr_search_active = curses.color_pair(21)
@@ -676,10 +698,19 @@ class EditorDrawMixin:
                 else:
                     ln_str = str(file_line_idx + 1).rjust(linenum_width - 1) + " "
 
-                self.safe_addstr(
-                    draw_y, edit_x, ln_str,
-                    attr_cursor_linenum if on_cursor_line
-                    else attr_linenum)
+                line_diags = _diag_by_line.get(file_line_idx) or []
+                if line_diags:
+                    ln_str = ln_str[:-1] + "!"
+                elif file_line_idx in _bm_lines:
+                    ln_str = ln_str[:-1] + "*"
+                if line_diags and show_diag_inline:
+                    # 行番号ごと重大度の色に (カーソル行でも色は残す)
+                    ln_attr = _diag_attr(line_diags[0]) | curses.A_BOLD
+                elif on_cursor_line:
+                    ln_attr = attr_cursor_linenum
+                else:
+                    ln_attr = attr_linenum
+                self.safe_addstr(draw_y, edit_x, ln_str, ln_attr)
 
                 line = buffer[file_line_idx]
 
@@ -710,6 +741,17 @@ class EditorDrawMixin:
                 if on_cursor_line:
                     line_attrs = [cursor_line_attr_map.get(a, a)
                                   for a in line_attrs]
+
+                # 診断の下線 (VS Code の波線の代わり)。問題箇所の
+                # 単語に重大度の色 + 下線を付ける。検索・選択の
+                # ハイライトはこの後で上書きするのでそちらが勝つ。
+                if line_diags and show_diag_inline:
+                    for diag in line_diags:
+                        s0, e0 = diagnostic_span(
+                            line, diag.get("col") or 0)
+                        attr = _diag_attr(diag) | curses.A_UNDERLINE
+                        for j in range(s0, min(e0, len(line_attrs))):
+                            line_attrs[j] = attr
 
                 # 検索ハイライト・選択範囲をこの行の表示列分だけ反映
                 for s0, e0, is_current_match in search_by_line.get(file_line_idx, ()):
@@ -783,6 +825,21 @@ class EditorDrawMixin:
                     line_col += char_width
                     real_index += len(cluster)
                 flush_run()
+
+                # 行末の診断メッセージ (仮想テキスト)。本文が画面
+                # 端まで来ている行では出さない (カーソル行なら
+                # ステータスバー側で全文が見える)。
+                if line_diags and show_diag_inline:
+                    diag = line_diags[0]
+                    extra = f" (+{len(line_diags) - 1})" \
+                        if len(line_diags) > 1 else ""
+                    text = "  ■ " + diagnostic_inline_text(diag) + extra
+                    avail = edit_x + edit_w - current_screen_x
+                    if avail >= 10:
+                        self.safe_addstr(
+                            draw_y, current_screen_x,
+                            truncate_to_width(text, avail),
+                            _diag_attr(diag) | curses.A_DIM)
 
         if not is_active_pane and len(buffer):
             # 非アクティブペインのカーソル位置を反転ブロックで示す
@@ -1003,8 +1060,39 @@ class EditorDrawMixin:
         status_y = self.height - self.menu_height - 1
         
         display_msg = self._current_status_message()
-        
+
+        # カーソル行の診断は、他のメッセージが無い間ステータス
+        # バーに出す (行末表示が切れる長い行でも全文が読める)。
+        if not display_msg and self.config.get(
+                "show_diagnostics_inline", True):
+            cursor_diags = diagnostics_by_line(
+                getattr(self.current_tab, "diagnostics", []) or []
+            ).get(self.cursor_y) or []
+            if cursor_diags:
+                extra = f" (+{len(cursor_diags) - 1} more)" \
+                    if len(cursor_diags) > 1 else ""
+                display_msg = "■ " + diagnostic_inline_text(
+                    cursor_diags[0]) + extra
+
         pos_info = f" {self.cursor_y + 1}:{self.cursor_x + 1} "
+        if self.config.get("show_diagnostics_inline", True):
+            _diags = getattr(self.current_tab, "diagnostics", []) or []
+            if _diags:
+                _err = sum(1 for d in _diags
+                           if (d.get("severity") or "") == "ERROR")
+                _warn = sum(1 for d in _diags
+                            if (d.get("severity") or "") == "WARN")
+                _other = len(_diags) - _err - _warn
+                _counts = " ".join(
+                    part for part in (
+                        f"E:{_err}" if _err else "",
+                        f"W:{_warn}" if _warn else "",
+                        f"I:{_other}" if _other else "") if part)
+                pos_info = f" {_counts} " + pos_info
+        _enc = getattr(self.current_tab, "encoding", "utf-8")
+        if _enc != "utf-8" or getattr(self.current_tab, "bom", False):
+            from caffee_encoding import encoding_label
+            pos_info = f" {encoding_label(_enc, getattr(self.current_tab, 'bom', False))} " + pos_info
         if self.config.get("show_char_count", True):
             total_chars = count_characters(self.buffer.lines)
             if self.mark_pos:
