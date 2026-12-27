@@ -9797,24 +9797,57 @@ class Editor(EditorDrawMixin):
         if len(names) == 1:
             title = (f"--- Problems: {next(iter(names))} "
                      f"({len(diagnostics)})")
+
+        def resolve_path(diag):
+            path = diag["path"]
+            # 診断はこのタブのファイルに対するもの。相対パスや
+            # ファイル名だけの表記で解決がずれて同名の空ファイルを
+            # 開かないよう、絶対パスで別ファイルと分かる場合以外は
+            # 現在のファイル内のジャンプとして扱う。
+            if self.filename and os.path.basename(path) == \
+                    os.path.basename(self.filename) and \
+                    not (os.path.isabs(path) and
+                         canonical_path(path) !=
+                         canonical_path(self.filename)):
+                path = self.filename
+            return path
+
+        # 一覧は全画面ではなく下部の小パネルに出し、選択を動かすと
+        # 該当行が本文側で見えるようプレビュー移動する。Esc で
+        # 閉じたら元のカーソル位置に戻す。
+        original_pos = self._current_pos()
+        original_scroll = self.scroll_offset
+        original_col = self.col_offset
+
+        def preview(index):
+            diag = diagnostics[index]
+            if resolve_path(diag) != self.filename:
+                return
+            self.move_cursor(diag["line"], diag["col"],
+                             update_desired_x=True)
+            # パネルに隠れない範囲 (パネルより上) に行を収める。
+            panel_h = self._list_panel_height(
+                self.height, len(items), bool(header))
+            edit_y = self.get_edit_rect()[0]
+            visible = max(1, self.height - panel_h - edit_y)
+            if not (self.scroll_offset <= self.cursor_y
+                    < self.scroll_offset + visible):
+                self.scroll_offset = max(
+                    0, self.cursor_y - visible // 2)
+
         idx = self._select_from_list(title, items,
                                      return_index=True,
-                                     header=header, details=details)
+                                     header=header, details=details,
+                                     panel=True, on_select=preview)
         if idx is None:
+            self.move_cursor(original_pos[1], original_pos[2],
+                             update_desired_x=True)
+            self.scroll_offset = original_scroll
+            self.col_offset = original_col
             return
         diag = diagnostics[idx]
-        path = diag["path"]
-        # 診断はこのタブのファイルに対するもの。相対パスや
-        # ファイル名だけの表記で解決がずれて同名の空ファイルを
-        # 開かないよう、絶対パスで別ファイルと分かる場合以外は
-        # 現在のファイル内のジャンプとして扱う。
-        if self.filename and os.path.basename(path) == \
-                os.path.basename(self.filename) and \
-                not (os.path.isabs(path) and
-                     canonical_path(path) !=
-                     canonical_path(self.filename)):
-            path = self.filename
-        self._record_jump()
+        path = resolve_path(diag)
+        self._record_jump(original_pos)
         if self._jump_to((path, diag["line"], diag["col"])):
             self._record_jump()
 
@@ -10674,8 +10707,21 @@ class Editor(EditorDrawMixin):
             skipped += cluster_display_width(cluster)
         return ""
 
+    @staticmethod
+    def _list_panel_height(height, item_count, has_header=False):
+        """下部パネルの高さ (区切り+見出し / 項目 / フッター)。
+
+        画面の4割までに抑えて、本文が常に見えるようにする。
+        項目は最大6行まで。
+        """
+        desired = 1 + (1 if has_header else 0) \
+            + min(max(1, item_count), 6) + 1
+        cap = max(5, (height * 2) // 5)
+        return max(4, min(desired, cap, max(4, height - 4)))
+
     def _select_from_list(self, title, items, return_index=False,
-                          on_delete=None, header=None, details=None):
+                          on_delete=None, header=None, details=None,
+                          panel=False, on_select=None):
         """リストから1件選ばせる。選択された項目か None を返す。
 
         return_index=True なら選択位置（int）か None を返す。
@@ -10684,53 +10730,117 @@ class Editor(EditorDrawMixin):
         header は項目の上に置く列見出し、details は項目ごとの
         詳細文字列で、選択中項目の分を下部に折り返して全文出す。
         左右キーで項目を横スクロールできる。
+        panel=True なら全画面ではなく画面下部の小パネルに出し、
+        本文を見えたままにする (details は出さない)。on_select は
+        選択が変わるたび (最初を含む) index を受け取る。
         """
         selected = 0
         hscroll = 0
+        offset = 0
+        notified = None
         while True:
             self.stdscr.erase()
             self.height, self.width = self.stdscr.getmaxyx()
-            self.safe_addstr(1, 2, title, curses.color_pair(1) | curses.A_BOLD)
-            detail_lines = []
-            if details and items and self.height >= 12:
-                detail_lines = self._wrap_display_text(
-                    details[selected], max(10, self.width - 4))
-                cap = min(8, self.height // 3)
-                if len(detail_lines) > cap:
-                    detail_lines = detail_lines[:cap]
-                    detail_lines[-1] += " …"
-            reserve = len(detail_lines) + 1 if detail_lines else 0
-            max_items = max(1, self.height - 4 - reserve)
-            offset = 0
-            if selected >= max_items:
-                offset = selected - max_items + 1
-            if header:
-                self.safe_addstr(
-                    2, 3, self._slice_display_from(header, hscroll),
-                    curses.color_pair(29) | curses.A_BOLD)
-            for i in range(max_items):
-                idx = offset + i
-                if idx >= len(items):
-                    break
-                attr = curses.color_pair(1) | curses.A_REVERSE if idx == selected else curses.color_pair(1)
-                text = self._slice_display_from(items[idx], hscroll)
-                self.safe_addstr(3 + i, 2, f" {text} ", attr)
-            if detail_lines:
-                separator_y = self.height - 2 - len(detail_lines)
-                self.safe_addstr(
-                    separator_y, 2, "-" * max(0, self.width - 4),
-                    curses.color_pair(29))
-                for i, line in enumerate(detail_lines):
+            if on_select is not None and items \
+                    and selected != notified:
+                notified = selected
+                on_select(selected)
+            if panel:
+                # 本文を通常通り描いてから、下部にだけパネルを重ねる。
+                self.draw_ui()
+                self.draw_content()
+                panel_h = self._list_panel_height(
+                    self.height, len(items), bool(header))
+                panel_top = self.height - panel_h
+                max_items = max(
+                    1, panel_h - 2 - (1 if header else 0))
+                if selected < offset:
+                    offset = selected
+                elif selected >= offset + max_items:
+                    offset = selected - max_items + 1
+                for y in range(panel_top, self.height):
+                    self.safe_addstr(y, 0, " " * self.width,
+                                     curses.color_pair(1))
+                label = title.lstrip("- ").strip()
+                separator = f"─ {label} " if label else "─"
+                separator += "─" * max(
+                    0, self.width
+                    - get_string_display_width(separator))
+                self.safe_addstr(panel_top, 0, separator,
+                                 curses.color_pair(29)
+                                 | curses.A_BOLD)
+                row = panel_top + 1
+                if header:
                     self.safe_addstr(
-                        separator_y + 1 + i, 2, line,
-                        curses.color_pair(1))
-            footer = "[Up/Down] Select  [Enter] Open  [Esc] Cancel"
-            if header or details:
-                footer += "  [Left/Right] Scroll"
-            if on_delete is not None:
-                footer += "  [d/Delete] Delete"
-            self.safe_addstr(self.height - 1, 2, footer, curses.color_pair(29))
-            self.stdscr.refresh()
+                        row, 3,
+                        self._slice_display_from(header, hscroll),
+                        curses.color_pair(29) | curses.A_BOLD)
+                    row += 1
+                for i in range(max_items):
+                    idx = offset + i
+                    if idx >= len(items):
+                        break
+                    attr = curses.color_pair(1) | curses.A_REVERSE \
+                        if idx == selected else curses.color_pair(1)
+                    text = self._slice_display_from(items[idx],
+                                                    hscroll)
+                    self.safe_addstr(row + i, 2, f" {text} ", attr)
+                footer = "[Up/Down] Select  [Enter] Jump  [Esc] Close"
+                if header:
+                    footer += "  [Left/Right] Scroll"
+                if on_delete is not None:
+                    footer += "  [d/Delete] Delete"
+                self.safe_addstr(self.height - 1, 2, footer,
+                                 curses.color_pair(29))
+                self.stdscr.refresh()
+            else:
+                self.safe_addstr(1, 2, title,
+                                 curses.color_pair(1) | curses.A_BOLD)
+                detail_lines = []
+                if details and items and self.height >= 12:
+                    detail_lines = self._wrap_display_text(
+                        details[selected], max(10, self.width - 4))
+                    cap = min(8, self.height // 3)
+                    if len(detail_lines) > cap:
+                        detail_lines = detail_lines[:cap]
+                        detail_lines[-1] += " …"
+                reserve = len(detail_lines) + 1 if detail_lines else 0
+                max_items = max(1, self.height - 4 - reserve)
+                if selected < offset:
+                    offset = selected
+                elif selected >= offset + max_items:
+                    offset = selected - max_items + 1
+                if header:
+                    self.safe_addstr(
+                        2, 3,
+                        self._slice_display_from(header, hscroll),
+                        curses.color_pair(29) | curses.A_BOLD)
+                for i in range(max_items):
+                    idx = offset + i
+                    if idx >= len(items):
+                        break
+                    attr = curses.color_pair(1) | curses.A_REVERSE \
+                        if idx == selected else curses.color_pair(1)
+                    text = self._slice_display_from(items[idx],
+                                                    hscroll)
+                    self.safe_addstr(3 + i, 2, f" {text} ", attr)
+                if detail_lines:
+                    separator_y = self.height - 2 - len(detail_lines)
+                    self.safe_addstr(
+                        separator_y, 2, "-" * max(0, self.width - 4),
+                        curses.color_pair(29))
+                    for i, line in enumerate(detail_lines):
+                        self.safe_addstr(
+                            separator_y + 1 + i, 2, line,
+                            curses.color_pair(1))
+                footer = "[Up/Down] Select  [Enter] Open  [Esc] Cancel"
+                if header or details:
+                    footer += "  [Left/Right] Scroll"
+                if on_delete is not None:
+                    footer += "  [d/Delete] Delete"
+                self.safe_addstr(self.height - 1, 2, footer,
+                                 curses.color_pair(29))
+                self.stdscr.refresh()
             try:
                 ch = self._get_ch()
             except curses.error:

@@ -155,7 +155,7 @@ The breadcrumb bar shows the file path and the function/class you're in; the sam
 | `bookmark [next\|prev\|list]` / `bookmarks` | | Toggle a bookmark on the current line (`*` in the gutter), jump between bookmarks, list them (in the list, `d` / Delete removes the selected bookmark) |
 | `jumpback` / `jumpforward` | | Go back/forward through jump history (grep, bookmarks, problems) |
 | `format` | | Format with the default tool for the language (ruff, prettier, gofmt, …; override in `formatters`) |
-| `lint` / `problems` | | Lint with the default tool for the language (override in `linters`), mark problem lines (`!` in the gutter, severity-colored underline on the problem word, message at end of line, cursor-line problem in the status bar; `show_diagnostics_inline` toggles this), jump from the list (line:col / level / code / message columns, selected problem shown in full below, Left/Right scrolls) |
+| `lint` / `problems` | | Lint with the default tool for the language (override in `linters`), mark problem lines (`!` in the gutter, severity-colored underline on the problem word, message at end of line, cursor-line problem in the status bar; `show_diagnostics_inline` toggles this), jump from the bottom panel (the editor stays visible; line:col / level / code / message columns, moving the selection previews the problem line, Enter jumps, Esc closes and restores the cursor, Left/Right scrolls) |
 | `record start\|stop\|play\|save [name]` | | Record editing ops, replay them, or save as a `.caffeine` macro |
 | `gemini` / `openai` / `claude [prompt]` | | Ask an AI; the selection, if any, is sent as context (the buffer is not). No prompt = asked for one |
 
