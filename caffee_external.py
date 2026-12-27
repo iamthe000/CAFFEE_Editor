@@ -374,6 +374,61 @@ def format_problem_list(diagnostics):
     return header, rows, details
 
 
+# 重大度の強さ (小さいほど強い)。行に複数あるときの代表選びに使う。
+_SEVERITY_RANK = {"ERROR": 0, "WARN": 1, "INFO": 2}
+
+
+def diagnostics_by_line(diagnostics):
+    """診断を行番号 -> リストにまとめ、各行は重大度順に並べる。"""
+    by_line = {}
+    for diag in diagnostics or []:
+        line = diag.get("line")
+        if not isinstance(line, int) or line < 0:
+            continue
+        by_line.setdefault(line, []).append(diag)
+    for diags in by_line.values():
+        diags.sort(key=lambda d: (
+            _SEVERITY_RANK.get(d.get("severity") or "", 3),
+            d.get("col") or 0))
+    return by_line
+
+
+def diagnostic_span(line, col):
+    """下線を引く範囲 (開始, 終了) を返す (終了は含まない)。
+
+    lint は開始位置しかくれないので、col の位置にある単語
+    (英数字と _) を範囲にする。単語でなければその1文字、
+    行末・行外なら行末の1文字分 (空行なら 0..0)。
+    """
+    if not line:
+        return (0, 0)
+    col = max(0, min(int(col or 0), len(line) - 1))
+    if line[col].isalnum() or line[col] == "_":
+        start = col
+        while start > 0 and (line[start - 1].isalnum()
+                             or line[start - 1] == "_"):
+            start -= 1
+        end = col
+        while end < len(line) and (line[end].isalnum()
+                                   or line[end] == "_"):
+            end += 1
+        return (start, end)
+    return (col, col + 1)
+
+
+def diagnostic_inline_text(diag):
+    """行末・ステータスバーに出す1行表示 (例: ERROR E501 line too long)。"""
+    if not diag:
+        return ""
+    severity = diag.get("severity") or ""
+    code = diag.get("code") or ""
+    message = " ".join((diag.get("message") or "").split())
+    if not severity and not code:
+        severity, code, message = split_diagnostic_message(message)
+    parts = [p for p in (severity, code, message) if p]
+    return " ".join(parts)
+
+
 def run_linter(command, filename=None, cwd=None):
     """lint を実行し (diagnostics, エラー) を返す。
 

@@ -461,6 +461,7 @@ DEFAULT_CONFIG = {
     "format_on_save": False, # 保存時にフォーマッタを実行するか
     "formatters": {}, # 拡張子/言語 -> コマンド (空なら対応言語のデフォルト、""で無効化)
     "linters": {}, # 拡張子/言語 -> コマンド (空なら対応言語のデフォルト、""で無効化)
+    "show_diagnostics_inline": True, # 診断を編集画面に出すか (重大度色の下線・行末メッセージ・カーソル行はステータスバーにも)
     "keybindings": {}, # アクション名 -> キー表記 ("^S", "M-q", "F5" 等)
     "check_updates": True, # 起動時にPyPIで新しい正式版を確認するか (成功したら24時間、失敗したら1時間空けて起動し直すまで再確認しない)
     "keep_search_highlight": False, # 検索UIを閉じた後もマッチのハイライトを残すか
@@ -4028,6 +4029,15 @@ class Editor(EditorDrawMixin):
                     c.get("diff_add", "GREEN")), cursor_bg)
                 curses.init_pair(37, self._get_color(
                     c.get("diff_remove", "RED")), cursor_bg)
+
+                # 診断 (lint) の重大度色。背景は端末デフォルトのまま
+                # で、下線属性と組み合わせて波線の代わりにする。
+                curses.init_pair(38, self._get_color(
+                    c.get("diagnostic_error", "RED")), -1)
+                curses.init_pair(39, self._get_color(
+                    c.get("diagnostic_warning", "YELLOW")), -1)
+                curses.init_pair(40, self._get_color(
+                    c.get("diagnostic_info", "CYAN")), -1)
 
             except curses.error:
                 pass
@@ -10132,6 +10142,7 @@ class Editor(EditorDrawMixin):
                    "show_minimap", "minimap_width", "tab_layout",
                    "vertical_tab_width", "show_breadcrumb",
                    "highlight_cursor_line", "show_current_function",
+                   "show_diagnostics_inline",
                    "show_relative_linenum", "explorer_icon_theme",
                    "explorer_show_details", "show_explorer_default",
                    "show_terminal_default", "vim_mode"):

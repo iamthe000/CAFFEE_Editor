@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from caffee_encoding import decode_bytes, encode_text
 from caffee_external import (
     DEFAULT_FORMATTERS, DEFAULT_LINTERS, command_for,
+    diagnostic_inline_text, diagnostic_span, diagnostics_by_line,
     format_problem_list, parse_diagnostics, run_formatter, run_linter,
     split_diagnostic_message)
 from caffee_keybindings import parse_key_spec, resolve_keybindings
@@ -198,6 +199,29 @@ class ExternalTest(unittest.TestCase):
         header, rows, _details = format_problem_list(diags)
         self.assertIn("File", header)
         self.assertIn("b.py", rows[2])
+
+    def test_inline_diagnostics(self):
+        diags = parse_diagnostics(
+            "a.py:3:5: W605 invalid escape\n"
+            "a.py:3:1: E501 line too long\n"
+            "a.py:9:1: F401 `os` imported but unused\n", "/proj")
+        by_line = diagnostics_by_line(diags)
+        # 同じ行は重大度順 (ERROR が代表になる)
+        self.assertEqual(
+            [d["code"] for d in by_line[2]], ["E501", "W605"])
+        self.assertEqual(len(by_line[8]), 1)
+        # 下線範囲は col の単語全体
+        self.assertEqual(diagnostic_span("import os.path", 7), (7, 9))
+        self.assertEqual(diagnostic_span("x = (1 + 2)", 4), (4, 5))
+        self.assertEqual(diagnostic_span("abc", 99), (2, 3))
+        self.assertEqual(diagnostic_span("", 0), (0, 0))
+        # 行末・ステータスバー用の1行表示
+        self.assertEqual(
+            diagnostic_inline_text(by_line[2][0]),
+            "ERROR E501 line too long")
+        self.assertEqual(
+            diagnostic_inline_text({"message": "W605 invalid escape"}),
+            "WARN W605 invalid escape")
 
 
 class NavigationTest(unittest.TestCase):
