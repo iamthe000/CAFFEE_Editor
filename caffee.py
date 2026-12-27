@@ -145,8 +145,8 @@ from caffee_encoding import (
     encoding_label,
 )
 from caffee_external import (
-    DEFAULT_FORMATTERS, DEFAULT_LINTERS, command_for, run_formatter,
-    run_linter)
+    DEFAULT_FORMATTERS, DEFAULT_LINTERS, command_for,
+    format_problem_list, run_formatter, run_linter)
 from caffee_keybindings import key_event_matches, resolve_keybindings
 from caffee_navigation import Bookmarks, JumpHistory
 from caffee_project import Gitignore, editorconfig_settings
@@ -9768,11 +9768,15 @@ class Editor(EditorDrawMixin):
         if not diagnostics:
             self.set_status("No problems. Run :lint first.", timeout=2)
             return
-        items = [
-            f"{os.path.basename(d['path'])}:{d['line'] + 1}:"
-            f"{d['col'] + 1}: {d['message']}" for d in diagnostics]
-        idx = self._select_from_list("--- Problems", items,
-                                     return_index=True)
+        header, items, details = format_problem_list(diagnostics)
+        names = {os.path.basename(d["path"]) for d in diagnostics}
+        title = f"--- Problems ({len(diagnostics)})"
+        if len(names) == 1:
+            title = (f"--- Problems: {next(iter(names))} "
+                     f"({len(diagnostics)})")
+        idx = self._select_from_list(title, items,
+                                     return_index=True,
+                                     header=header, details=details)
         if idx is None:
             return
         diag = diagnostics[idx]
@@ -10589,30 +10593,105 @@ class Editor(EditorDrawMixin):
         if choice is not None:
             self._command_open(choice)
 
+    @staticmethod
+    def _wrap_display_text(text, width):
+        """表示幅 width で折り返す (全角文字を割らない)。"""
+        if width <= 0:
+            return []
+        lines = []
+        for paragraph in (text or "").split("\n"):
+            if not paragraph:
+                lines.append("")
+                continue
+            current = ""
+            current_width = 0
+            for word in paragraph.split(" "):
+                word_width = get_string_display_width(word)
+                if current and current_width + 1 + word_width > width:
+                    lines.append(current)
+                    current, current_width = "", 0
+                # 幅より長い単語は表示幅で割る。
+                while word_width > width:
+                    head = slice_to_width(word, width)
+                    if not head:
+                        break
+                    lines.append(head)
+                    word = word[len(head):]
+                    word_width = get_string_display_width(word)
+                if current:
+                    current += " " + word
+                    current_width += 1 + word_width
+                else:
+                    current, current_width = word, word_width
+            lines.append(current)
+        return lines
+
+    @staticmethod
+    def _slice_display_from(text, start_width):
+        """表示幅 start_width の位置から後ろを返す (横スクロール用)。"""
+        if start_width <= 0:
+            return text
+        skipped = 0
+        clusters = grapheme_clusters(text)
+        for i, cluster in enumerate(clusters):
+            if skipped >= start_width:
+                return "".join(clusters[i:])
+            skipped += cluster_display_width(cluster)
+        return ""
+
     def _select_from_list(self, title, items, return_index=False,
-                          on_delete=None):
+                          on_delete=None, header=None, details=None):
         """リストから1件選ばせる。選択された項目か None を返す。
 
         return_index=True なら選択位置（int）か None を返す。
         on_delete(index) を渡すと d / Delete で選択中項目を消せる。
         on_delete が True を返した項目は items からも取り除く。
+        header は項目の上に置く列見出し、details は項目ごとの
+        詳細文字列で、選択中項目の分を下部に折り返して全文出す。
+        左右キーで項目を横スクロールできる。
         """
         selected = 0
+        hscroll = 0
         while True:
             self.stdscr.erase()
             self.height, self.width = self.stdscr.getmaxyx()
             self.safe_addstr(1, 2, title, curses.color_pair(1) | curses.A_BOLD)
-            max_items = max(1, self.height - 4)
+            detail_lines = []
+            if details and items and self.height >= 12:
+                detail_lines = self._wrap_display_text(
+                    details[selected], max(10, self.width - 4))
+                cap = min(8, self.height // 3)
+                if len(detail_lines) > cap:
+                    detail_lines = detail_lines[:cap]
+                    detail_lines[-1] += " …"
+            reserve = len(detail_lines) + 1 if detail_lines else 0
+            max_items = max(1, self.height - 4 - reserve)
             offset = 0
             if selected >= max_items:
                 offset = selected - max_items + 1
+            if header:
+                self.safe_addstr(
+                    2, 3, self._slice_display_from(header, hscroll),
+                    curses.color_pair(29) | curses.A_BOLD)
             for i in range(max_items):
                 idx = offset + i
                 if idx >= len(items):
                     break
                 attr = curses.color_pair(1) | curses.A_REVERSE if idx == selected else curses.color_pair(1)
-                self.safe_addstr(3 + i, 2, f" {items[idx]} ", attr)
+                text = self._slice_display_from(items[idx], hscroll)
+                self.safe_addstr(3 + i, 2, f" {text} ", attr)
+            if detail_lines:
+                separator_y = self.height - 2 - len(detail_lines)
+                self.safe_addstr(
+                    separator_y, 2, "-" * max(0, self.width - 4),
+                    curses.color_pair(29))
+                for i, line in enumerate(detail_lines):
+                    self.safe_addstr(
+                        separator_y + 1 + i, 2, line,
+                        curses.color_pair(1))
             footer = "[Up/Down] Select  [Enter] Open  [Esc] Cancel"
+            if header or details:
+                footer += "  [Left/Right] Scroll"
             if on_delete is not None:
                 footer += "  [d/Delete] Delete"
             self.safe_addstr(self.height - 1, 2, footer, curses.color_pair(29))
@@ -10627,12 +10706,26 @@ class Editor(EditorDrawMixin):
                 selected = (selected - 1) % len(items)
             elif ch == curses.KEY_DOWN:
                 selected = (selected + 1) % len(items)
+            elif ch == curses.KEY_PPAGE:
+                selected = max(0, selected - max_items)
+            elif ch == curses.KEY_NPAGE:
+                selected = min(len(items) - 1, selected + max_items)
+            elif ch == curses.KEY_HOME:
+                selected = 0
+            elif ch == curses.KEY_END:
+                selected = len(items) - 1
+            elif ch == curses.KEY_LEFT:
+                hscroll = max(0, hscroll - 10)
+            elif ch == curses.KEY_RIGHT:
+                hscroll += 10
             elif ch in (KEY_ENTER, KEY_RETURN):
                 return selected if return_index else items[selected]
             elif on_delete is not None and ch in (
                     ord("d"), curses.KEY_DC):
                 if items and on_delete(selected):
                     del items[selected]
+                    if details:
+                        del details[selected]
                     if not items:
                         return None
                     selected = min(selected, len(items) - 1)

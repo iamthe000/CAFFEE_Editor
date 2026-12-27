@@ -215,12 +215,84 @@ _DIAG_RE = re.compile(
 # mypy の "path:line: error: message" も同様。
 # dart analyze の "  error - path:line:col - message - code" 形式。
 _DART_DIAG_RE = re.compile(
-    r"^\s*(?:error|warning|info)\s+-\s+(?P<path>.+?):(?P<line>\d+)"
-    r":(?P<col>\d+)\s+-\s+(?P<msg>.*?)(?:\s+-\s+\S+)?$")
+    r"^\s*(?P<sev>error|warning|info)\s+-\s+(?P<path>.+?):(?P<line>\d+)"
+    r":(?P<col>\d+)\s+-\s+(?P<msg>.*?)(?:\s+-\s+(?P<code>\S+))?$")
+
+# 重大度の表記ゆれを一覧表示用の語に寄せる。
+_SEVERITY_WORDS = {
+    "error": "ERROR", "fatal": "ERROR", "e": "ERROR", "f": "ERROR",
+    "warning": "WARN", "warn": "WARN", "w": "WARN", "c": "WARN",
+    "info": "INFO", "information": "INFO", "note": "INFO",
+    "hint": "INFO", "i": "INFO", "r": "INFO",
+}
+
+_SEVERITY_PREFIX_RE = re.compile(
+    r"^(error|warning|warn|info|information|note|hint|fatal)"
+    r"(?:\[([^\]]+)\])?\s*[:\-]\s*(.*)$", re.IGNORECASE)
+_LETTER_PREFIX_RE = re.compile(r"^([EWCIFR]):\s+(.*)$")
+_CODE_PREFIX_RE = re.compile(
+    r"^\[?([A-Za-z]{1,5}\d{2,5}(?:/[\w.-]+)?)\]?\s*[:\-]?\s+(.*)$")
+_TRAILING_CODE_RE = re.compile(
+    r"^(.*?)\s+\[((?:error|warning|info)/[^\]]+|SC\d+|-W[\w-]+"
+    r"|[A-Za-z]{1,5}\d{2,5}|[a-z][\w-]*)\]$", re.IGNORECASE)
+_TRAILING_PAREN_CODE_RE = re.compile(
+    r"^(.*?)\s+\(([\w.-]+/[\w/.-]+|report\w+)\)$")
+
+
+def split_diagnostic_message(message):
+    """診断メッセージを (重大度, ルールコード, 本文) に分ける。
+
+    ruff の "E501 line too long"、mypy の "error: ..."、
+    eslint unix の "... [Error/no-unused-vars]"、
+    shellcheck の "... [SC2086]"、rubocop の "C: ... (Style/X)"
+    のような形から、重大度とコードだけを取り出す。
+    取り出せない部分は空文字で、本文は元のまま返す。
+    """
+    text = " ".join((message or "").split())
+    severity = ""
+    code = ""
+    m = _SEVERITY_PREFIX_RE.match(text)
+    if m:
+        severity = _SEVERITY_WORDS.get(m.group(1).lower(), "")
+        code = m.group(2) or ""
+        text = m.group(3).strip()
+    else:
+        m = _LETTER_PREFIX_RE.match(text)
+        if m:
+            severity = _SEVERITY_WORDS.get(m.group(1).lower(), "")
+            text = m.group(2).strip()
+    if not code:
+        m = _CODE_PREFIX_RE.match(text)
+        if m:
+            code = m.group(1)
+            text = m.group(2).strip()
+            if not severity and code[:1].upper() in "EWFI":
+                severity = _SEVERITY_WORDS.get(code[0].lower(), "")
+    if not code:
+        m = _TRAILING_CODE_RE.match(text)
+        if m:
+            text = m.group(1).strip()
+            raw_code = m.group(2)
+            if "/" in raw_code:
+                word, _, code = raw_code.partition("/")
+                if not severity:
+                    severity = _SEVERITY_WORDS.get(word.lower(), "")
+            else:
+                code = raw_code
+    if not code:
+        m = _TRAILING_PAREN_CODE_RE.match(text)
+        if m:
+            text = m.group(1).strip()
+            code = m.group(2)
+    return severity, code, text
 
 
 def parse_diagnostics(output, base_dir="."):
-    """lint 出力を [{path, line, col, message}] にする (line/col は0始まり)。"""
+    """lint 出力を診断のリストにする (line/col は0始まり)。
+
+    各診断は {path, line, col, severity, code, message}。
+    message は重大度・コードを取り除いた本文。
+    """
     results = []
     for raw in (output or "").splitlines():
         m = _DART_DIAG_RE.match(raw) or _DIAG_RE.match(raw.strip())
@@ -232,13 +304,74 @@ def parse_diagnostics(output, base_dir="."):
             continue
         if not os.path.isabs(path):
             path = os.path.join(base_dir, path)
+        severity, code, message = split_diagnostic_message(
+            m.group("msg"))
+        # dart analyze は重大度とコードがメッセージの外にある。
+        groups = m.groupdict()
+        if groups.get("sev") and not severity:
+            severity = _SEVERITY_WORDS.get(groups["sev"].lower(), "")
+        if groups.get("code") and not code:
+            code = groups["code"]
         results.append({
             "path": os.path.normpath(path),
             "line": max(0, int(m.group("line")) - 1),
             "col": max(0, int(m.group("col") or 1) - 1),
-            "message": m.group("msg").strip(),
+            "severity": severity,
+            "code": code,
+            "message": message,
         })
     return results
+
+
+def format_problem_list(diagnostics):
+    """診断一覧の (見出し行, 行リスト, 詳細リスト) を作る。
+
+    行は「行:列  重大度  コード  本文」の列揃え。
+    ファイルが複数にまたがるときだけファイル名の列を足す
+    (1ファイルだけなら呼び出し側がタイトルに出す)。
+    詳細は選択中の診断を全文表示するための文字列。
+    """
+    diagnostics = list(diagnostics or [])
+    # severity/code を持たない古い形式の診断はここで分ける。
+    normalized = []
+    for diag in diagnostics:
+        if "severity" not in diag and "code" not in diag:
+            severity, code, message = split_diagnostic_message(
+                diag.get("message"))
+            diag = {**diag, "severity": severity, "code": code,
+                    "message": message}
+        normalized.append(diag)
+    diagnostics = normalized
+    names = [os.path.basename(d.get("path") or "") for d in diagnostics]
+    show_file = len(set(names)) > 1
+    locs = [f"{d['line'] + 1}:{d['col'] + 1}" for d in diagnostics]
+    loc_width = max([len("Line:Col")] + [len(loc) for loc in locs])
+    codes = [d.get("code") or "-" for d in diagnostics]
+    code_width = min(24, max([len("Code")] + [len(c) for c in codes]))
+    file_width = min(20, max([len("File")] + [len(n) for n in names]))
+
+    def row(loc, level, code, name, message):
+        parts = [loc.rjust(loc_width), level.ljust(5),
+                 code[:code_width].ljust(code_width)]
+        if show_file:
+            parts.append(name[:file_width].ljust(file_width))
+        parts.append(message)
+        return "  ".join(parts)
+
+    header = row("Line:Col", "Level", "Code", "File", "Message")
+    rows = []
+    details = []
+    for diag, name, loc, code in zip(diagnostics, names, locs, codes):
+        level = diag.get("severity") or "-"
+        message = " ".join((diag.get("message") or "").split())
+        rows.append(row(loc, level, code, name, message))
+        detail_head = f"{name}:{loc}"
+        if level != "-":
+            detail_head += f"  {level}"
+        if code != "-":
+            detail_head += f"  {code}"
+        details.append(f"{detail_head}\n{message}")
+    return header, rows, details
 
 
 def run_linter(command, filename=None, cwd=None):

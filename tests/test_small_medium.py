@@ -10,7 +10,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from caffee_encoding import decode_bytes, encode_text
 from caffee_external import (
     DEFAULT_FORMATTERS, DEFAULT_LINTERS, command_for,
-    parse_diagnostics, run_formatter, run_linter)
+    format_problem_list, parse_diagnostics, run_formatter, run_linter,
+    split_diagnostic_message)
 from caffee_keybindings import parse_key_spec, resolve_keybindings
 from caffee_navigation import Bookmarks, JumpHistory
 from caffee_project import Gitignore, editorconfig_settings
@@ -152,6 +153,51 @@ class ExternalTest(unittest.TestCase):
         self.assertEqual(len(diags), 1)
         self.assertEqual(diags[0]["line"], 2)
         self.assertEqual(diags[0]["col"], 4)
+        self.assertEqual(diags[0]["severity"], "ERROR")
+        self.assertEqual(diags[0]["code"], "E501")
+        self.assertEqual(diags[0]["message"], "line too long")
+
+    def test_split_diagnostic_message(self):
+        cases = [
+            ("W605 invalid escape sequence",
+             ("WARN", "W605", "invalid escape sequence")),
+            ("error: Incompatible types  [assignment]",
+             ("ERROR", "assignment", "Incompatible types")),
+            ("'x' is not defined [Error/no-undef]",
+             ("ERROR", "no-undef", "'x' is not defined")),
+            ("Double quote string literals [SC2086]",
+             ("", "SC2086", "Double quote string literals")),
+            ("C: Prefer single-quoted strings (Style/StringLiterals)",
+             ("WARN", "Style/StringLiterals",
+              "Prefer single-quoted strings")),
+            ("MD013/line-length Line too long",
+             ("", "MD013/line-length", "Line too long")),
+            ("something plain", ("", "", "something plain")),
+        ]
+        for message, expected in cases:
+            self.assertEqual(split_diagnostic_message(message), expected)
+
+    def test_format_problem_list(self):
+        diags = parse_diagnostics(
+            "a.py:3:5: E501 line too long\n"
+            "a.py:120:1: F401 `os` imported but unused\n", "/proj")
+        header, rows, details = format_problem_list(diags)
+        # 1ファイルだけならファイル名の列は出さない
+        self.assertNotIn("File", header)
+        self.assertIn("Line:Col", header)
+        self.assertIn("Level", header)
+        # 行:列・重大度・コードの列が揃う
+        self.assertEqual(rows[0].index("ERROR"), rows[1].index("ERROR"))
+        self.assertEqual(rows[0].index("E501"), rows[1].index("F401"))
+        self.assertTrue(rows[0].endswith("line too long"))
+        self.assertIn("a.py:3:5", details[0])
+        self.assertIn("E501", details[0])
+        # 複数ファイルならファイル名の列が出る
+        diags += parse_diagnostics(
+            "b.py:1:1: W605 invalid escape\n", "/proj")
+        header, rows, _details = format_problem_list(diags)
+        self.assertIn("File", header)
+        self.assertIn("b.py", rows[2])
 
 
 class NavigationTest(unittest.TestCase):
@@ -277,6 +323,46 @@ class EditorIntegrationTest(unittest.TestCase):
         finally:
             caffee.curses.color_pair = original
         self.assertEqual(ed.bookmarks.all_entries(), [("a.py", 0)])
+
+    def test_problem_list_detail_and_hscroll(self):
+        ed = make_editor(["a", "b"])
+
+        class FakeScr:
+            def erase(self):
+                pass
+
+            def getmaxyx(self):
+                return (24, 40)
+
+            def refresh(self):
+                pass
+
+        drawn = []
+        ed.stdscr = FakeScr()
+        ed.safe_addstr = lambda y, x, s, attr=0: drawn.append(s)
+        ed._modal_escape_consumed = lambda ch: False
+        long_detail = "a.py:3:5  ERROR  E501\n" + "word " * 30 + "tail"
+        keys = iter([caffee.curses.KEY_RIGHT,
+                     caffee.curses.KEY_DOWN, caffee.KEY_ENTER])
+        ed._get_ch = lambda: next(keys)
+        original = caffee.curses.color_pair
+        caffee.curses.color_pair = lambda n: 0
+        try:
+            idx = ed._select_from_list(
+                "--- Problems: a.py (2)",
+                ["  3:5  ERROR  E501  line too long",
+                 "120:1  ERROR  F401  unused import"],
+                return_index=True,
+                header="Line:Col  Level  Code  Message",
+                details=[long_detail, "a.py:120:1  ERROR  F401\nunused"])
+        finally:
+            caffee.curses.color_pair = original
+        self.assertEqual(idx, 1)
+        text = "\n".join(drawn)
+        self.assertIn("Line:Col", text)
+        # 選択中の詳細は折り返されて全文 (末尾の tail) まで出る
+        self.assertIn("tail", text)
+        self.assertIn("[Left/Right] Scroll", text)
 
     def test_external_reload_unmodified(self):
         with tempfile.TemporaryDirectory() as d:
