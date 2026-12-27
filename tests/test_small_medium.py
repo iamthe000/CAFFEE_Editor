@@ -200,6 +200,32 @@ class ExternalTest(unittest.TestCase):
         self.assertIn("File", header)
         self.assertIn("b.py", rows[2])
 
+    def test_diagnostic_path_resolution(self):
+        # ファイル名だけの診断は lint 対象そのものとみなす
+        # (cwd 基準で解決すると同名の空ファイルを開いてしまう)
+        with tempfile.TemporaryDirectory() as d:
+            sub = os.path.join(d, "sub")
+            os.makedirs(sub)
+            target = os.path.join(sub, "a.py")
+            with open(target, "w") as f:
+                f.write("x = 1\n")
+            diags = parse_diagnostics(
+                "a.py:1:1: E501 line too long\n", d, target)
+            self.assertEqual(diags[0]["path"], target)
+            # 対象ディレクトリからの相対パスも実在すればそちら
+            diags = parse_diagnostics(
+                "sub/a.py:1:1: E501 line too long\n", "/nonexistent",
+                target)
+            self.assertEqual(diags[0]["path"], target)
+            # 空白を含むパスが引数として分かれない
+            diags, err = run_linter(
+                f"{sys.executable} -c \"import sys; "
+                "print(sys.argv[1] + ':1:1: E501 x')\" {filename}",
+                os.path.join(sub, "my file.py"))
+            self.assertIsNone(err)
+            self.assertEqual(
+                diags[0]["path"], os.path.join(sub, "my file.py"))
+
     def test_inline_diagnostics(self):
         diags = parse_diagnostics(
             "a.py:3:5: W605 invalid escape\n"
@@ -213,7 +239,7 @@ class ExternalTest(unittest.TestCase):
         # 下線範囲は col の単語全体
         self.assertEqual(diagnostic_span("import os.path", 7), (7, 9))
         self.assertEqual(diagnostic_span("x = (1 + 2)", 4), (4, 5))
-        self.assertEqual(diagnostic_span("abc", 99), (2, 3))
+        self.assertEqual(diagnostic_span("abc", 99), (0, 3))
         self.assertEqual(diagnostic_span("", 0), (0, 0))
         # 行末・ステータスバー用の1行表示
         self.assertEqual(

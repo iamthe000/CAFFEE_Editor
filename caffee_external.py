@@ -160,13 +160,17 @@ def command_for(mapping, filename, syntax_name=None, defaults=None):
 
 
 def _argv(command, filename):
-    """コマンド文字列を argv にする。{filename} は置換する。"""
+    """コマンド文字列を argv にする。{filename} は置換する。
+
+    先にトークンへ割ってから置換する。置換してから割ると、
+    空白を含むパスが複数の引数に分かれてしまう。
+    """
     uses_file = "{filename}" in command
-    text = command.replace("{filename}", filename or "")
     try:
-        argv = shlex.split(text)
+        argv = shlex.split(command)
     except ValueError:
-        argv = text.split()
+        argv = command.split()
+    argv = [arg.replace("{filename}", filename or "") for arg in argv]
     return argv, uses_file
 
 
@@ -287,11 +291,39 @@ def split_diagnostic_message(message):
     return severity, code, text
 
 
-def parse_diagnostics(output, base_dir="."):
+def _resolve_diagnostic_path(path, base_dir, target_path=None):
+    """診断のパスを実ファイルのパスに解決する。
+
+    lint ツールによっては、対象ファイルのディレクトリからの
+    相対パスやファイル名だけを出すものがある。そのまま cwd 基準で
+    解決すると、同名の空ファイルを開いてしまう。実在する候補を
+    優先し、ファイル名だけの場合は lint 対象そのものとみなす。
+    """
+    if os.path.isabs(path):
+        return os.path.normpath(path)
+    if target_path and os.path.basename(path) == \
+            os.path.basename(target_path) and \
+            os.path.dirname(path) in ("", "."):
+        return os.path.normpath(target_path)
+    candidates = [os.path.join(base_dir, path)]
+    if target_path:
+        candidates.append(os.path.join(
+            os.path.dirname(os.path.abspath(target_path)), path))
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return os.path.normpath(candidate)
+    if target_path and os.path.basename(path) == \
+            os.path.basename(target_path):
+        return os.path.normpath(target_path)
+    return os.path.normpath(candidates[0])
+
+
+def parse_diagnostics(output, base_dir=".", target_path=None):
     """lint 出力を診断のリストにする (line/col は0始まり)。
 
     各診断は {path, line, col, severity, code, message}。
     message は重大度・コードを取り除いた本文。
+    target_path は lint 対象ファイルで、相対パスの解決に使う。
     """
     results = []
     for raw in (output or "").splitlines():
@@ -302,8 +334,7 @@ def parse_diagnostics(output, base_dir="."):
         # "Found 3 errors" のような集計行や URL を弾く
         if "://" in path or not m.group("msg"):
             continue
-        if not os.path.isabs(path):
-            path = os.path.join(base_dir, path)
+        path = _resolve_diagnostic_path(path, base_dir, target_path)
         severity, code, message = split_diagnostic_message(
             m.group("msg"))
         # dart analyze は重大度とコードがメッセージの外にある。
@@ -449,7 +480,7 @@ def run_linter(command, filename=None, cwd=None):
     except OSError as e:
         return [], f"Linter error: {e}"
     output = proc.stdout.decode("utf-8", errors="replace")
-    diagnostics = parse_diagnostics(output, cwd or ".")
+    diagnostics = parse_diagnostics(output, cwd or ".", filename)
     if not diagnostics and proc.returncode != 0 and output.strip():
         # 診断として読めない失敗 (設定ファイルが無い、プロジェクト外で
         # cargo clippy を実行した等) を「問題なし」と誤報しない。

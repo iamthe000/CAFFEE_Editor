@@ -4215,7 +4215,20 @@ class Editor(EditorDrawMixin):
                 return False
         elif not self.filename or canonical_path(filename) != \
                 canonical_path(self.filename):
-            if not self._command_open(filename):
+            if not os.path.isfile(filename):
+                # 実在しないパスは開かない。同名のタブが開いて
+                # いればそちらへ (診断の相対パス解決ずれ対策)。
+                # 開くと同名の空ファイルになってしまう。
+                for i, tab in enumerate(self.tabs):
+                    if tab.filename and os.path.basename(
+                            tab.filename) == os.path.basename(filename):
+                        self._activate_tab(i)
+                        break
+                else:
+                    self.set_status(
+                        f"File not found: {filename}", timeout=3)
+                    return False
+            elif not self._command_open(filename):
                 return False
         self.move_cursor_to(y, x)
         return True
@@ -9790,8 +9803,19 @@ class Editor(EditorDrawMixin):
         if idx is None:
             return
         diag = diagnostics[idx]
+        path = diag["path"]
+        # 診断はこのタブのファイルに対するもの。相対パスや
+        # ファイル名だけの表記で解決がずれて同名の空ファイルを
+        # 開かないよう、絶対パスで別ファイルと分かる場合以外は
+        # 現在のファイル内のジャンプとして扱う。
+        if self.filename and os.path.basename(path) == \
+                os.path.basename(self.filename) and \
+                not (os.path.isabs(path) and
+                     canonical_path(path) !=
+                     canonical_path(self.filename)):
+            path = self.filename
         self._record_jump()
-        if self._jump_to((diag["path"], diag["line"], diag["col"])):
+        if self._jump_to((path, diag["line"], diag["col"])):
             self._record_jump()
 
     # --- マクロ記録 ---
