@@ -131,6 +131,15 @@ def _candidates(filename, syntax_name):
         candidates.append(base)
     if syntax_name:
         candidates.append(syntax_name)
+        # 言語名の別名でも引けるようにする
+        aliases = {
+            "c_cpp": ("cpp", "c", "c++"),
+            "javascript": ("js",),
+            "typescript": ("ts",),
+            "shell": ("sh", "bash"),
+            "makefile": ("make",),
+        }
+        candidates.extend(aliases.get(syntax_name, ()))
     candidates.append("*")
     return candidates
 

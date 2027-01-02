@@ -954,7 +954,8 @@ def _apply_text_edits(lines, edits, final_newline=False):
     for (start, end, new_text) in reversed(ordered):
         start_line, start_col = start
         end_line, end_col = end
-        parts = new_text.split("\n")
+        parts = new_text.replace(
+            "\r\n", "\n").replace("\r", "\n").split("\n")
         if len(parts) == 1:
             merged = [new_work[start_line][:start_col]
                       + parts[0]

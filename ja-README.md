@@ -238,9 +238,9 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 - `use_editorconfig` — `.editorconfig` からインデント幅／スタイル、改行、行末空白・末尾改行、（新規ファイルの）文字コードを読む（デフォルト `true`）
 - `auto_reload_external` — ファイルが外部で変わったとき、未編集のタブは自動再読み込み、編集中のタブは通知のみ（デフォルト `true`）
 - `trim_trailing_whitespace_on_save` / `ensure_final_newline_on_save` — 保存時の整形（どちらもデフォルト `false`。EditorConfig でファイルごとに有効化できる）
-- `format_on_save` / `formatters` / `linters` — 拡張子・言語ごとの外部ツール。対応言語にはデフォルトがあるので、ツールが入っていれば設定なしで使えます: Python は ruff、JavaScript/TypeScript/JSON/HTML/CSS/Markdown は prettier + eslint/stylelint/htmlhint/markdownlint、C/C++ は clang-format + clang-tidy、Go は gofmt + go vet、Rust は rustfmt + cargo clippy、Java は google-java-format、Ruby は rubocop、PHP は php-cs-fixer + phpstan、シェルは shfmt + shellcheck、Lua は stylua + luacheck、Perl は perltidy + perlcritic、Kotlin は ktlint、Swift は swift-format + swiftlint、Dart は dart format/analyze、Elixir は mix format + credo、Makefile は mbake。ツールが入っていなければ通知するだけで、保存は止まりません。拡張子ごとに上書き（例: `"formatters": {".py": "black -"}`）や、`""` でデフォルトの無効化もできます。`{filename}` がなければ標準入力→標準出力、あればツールがファイルを書き換える形。`:format` で手動実行、`:lint` で診断、`:problems` で次の問題行へ
+- `format_on_save` / `formatters` / `linters` — 拡張子・言語ごとの外部ツール。対応言語にはデフォルトがあるので、ツールが入っていれば設定なしで使えます: Python は ruff、JavaScript/TypeScript/JSON/HTML/CSS/Markdown は prettier + eslint/stylelint/htmlhint/markdownlint、C/C++ は clang-format + clang-tidy、Go は gofmt + go vet、Rust は rustfmt + cargo clippy、Java は google-java-format、Ruby は rubocop、PHP は php-cs-fixer + phpstan、シェルは shfmt + shellcheck、Lua は stylua + luacheck、Perl は perltidy + perlcritic、Kotlin は ktlint、Swift は swift-format + swiftlint、Dart は dart format/analyze、Elixir は mix format + credo、Makefile は mbake。ツールが入っていなければ通知するだけで、保存は止まりません。拡張子・言語ごとに上書き（例: `"formatters": {".py": "black -"}`、`"formatters": {"python": "black -"}`）や、`""` / `false` / `null` でデフォルトの無効化もできます。`{filename}` がなければ標準入力→標準出力、あればツールがファイルを書き換える形。`:format` で手動実行、`:lint` で診断、`:problems` で次の問題行へ
 - `auto_lint_interval` — 自動lintの間隔（秒）。例: `"auto_lint_interval": 5`（または `:set auto_lint_interval 5`）。デフォルトは `0`（オフ）。設定すると、編集が止まって少し経ってから、その間隔に1回まで背景で現在のファイルをチェックします。未保存の変更も同じフォルダの一時コピーでチェックするので保存は不要で、入力が止まることもありません。赤いメッセージバーは結果が変わったときだけ出ます。`0` に戻すとオフになります
-- `keybindings` — アクションのキー割り当て変更。例: `"keybindings": {"save": "^S", "quit_editor": "M-q", "search": "F5"}`（`^X`/`Ctrl+X`、`M-x`/`Alt+x`、`F1`〜`F12`、単一文字）
+- `keybindings` — アクションのキーを別のキーへ移動。例: `"keybindings": {"save": "^S", "quit_editor": "M-q", "search": "F5"}`（`^X`/`Ctrl+X`、`M-x`/`Alt+x`、`F1`〜`F12`、`S-F12`/`Shift+F12`、単一文字）。追加ではなく置き換えで、例えば `save` を `^S` に移すと既定の `^O` では保存できなくなります。フッター表示も新しいキーに追随します
 - `lsp_enabled` / `lsp_command` / `lsp_install_declined` — Python/Go用LSP（デフォルトON。サーバーが無ければ初回だけ `~/.caffee_setting/lsp/` への導入を確認します）。`lsp_command` でサーバーを明示指定できます。文字列はPython用（例: `"lsp_command": "pylsp"`）、辞書は言語別（例: `"lsp_command": {"go": "gopls"}`。空文字はその言語を無効化し、導入確認も出しません）。`lsp_install_declined` は導入確認を断った言語のリストで、その言語は二度と聞かれません（`:lsp install` は使えます）
 - ファイルは文字コード自動判定（UTF-8、BOM、Shift_JIS、EUC-JP、UTF-16/32）で読み、保存も同じ符号化で書き戻す。UTF-8以外はステータスバーに表示される
 
@@ -313,7 +313,7 @@ ENDIF
 - タブやバッファ、キー処理、コマンドなど、エディタの状態と密に絡むものは本体の `caffee.py` に。
 - 画面なしでテストできる、状態を持たないロジックは用途を表す名前のモジュールへ。ただし細かく割りすぎず、大まかな単位で。何でも入る置き場も作りません。
 
-現在の構成（17モジュール）:
+現在の構成（19モジュール）:
 
 | ファイル | 中身 |
 |----------|------|
@@ -339,7 +339,7 @@ ENDIF
 
 配布はpipが主です。手動でコピーする場合は `caffee.py` だけでなく `caffee_*.py` 全部を同じ場所に置いてください。
 
-テストは `tests/` にあります（執筆時点で833件）。バグ修正には回帰テストを付けます。実行は `python -m unittest discover -s tests`。
+テストは `tests/` にあります（執筆時点で853件）。バグ修正には回帰テストを付けます。実行は `python -m unittest discover -s tests`。
 
 ブランチ運用: 作業PRは `develop` 宛て、リリースは `develop` から `main` への別PRです（`main` にタグを打つとPyPIへ自動で出ます）。大きな機能は長期のbetaブランチで育てます。その間も細かい修正は `develop` に入れ、定期的にbetaへ取り込み、安定したらbetaを `develop` に合流させます。
 
