@@ -55,7 +55,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 - **ビルド&実行** — `Ctrl+B` で、未保存なら保存してから、現在のファイルを統合ターミナルで実行します。拡張子ごとの実行コマンドが17言語・22拡張子分あります（C++の `.cpp`/`.cc`、TypeScriptの `.ts`/`.tsx`、シェルの `.sh`/`.bash`、Kotlinの `.kt`/`.kts`、Elixirの `.ex`/`.exs` はそれぞれ同じコマンドです）。プラグインで追加もできます。
 - **マクロとプラグイン** — 小さなマクロ言語CAFFEINE（後述）と、`~/.caffee_setting/plugins/` のPythonプラグイン。
 - **AIコマンド** — `:gemini`、`:openai`、`:claude` でAIに質問できます。コンテキストとして送られるのは選択範囲がある時だけで、選択がなければプロンプトだけが送られます。バッファ全体は送られません。APIキーが要ります。設定の項を参照。
-- **LSP（beta、PythonとGo）** — 言語サーバー（Python: `basedpyright-langserver`、`pyright-langserver`、`pylsp` の順で検出。Go: `gopls`）が入っていれば、言語ごと・プロジェクトルートごとに自動で使います（PythonとGoのタブを同時に開けば両サーバーが並行して動きます。Goのルートは一番近い `go.work` / `go.mod`、無ければファイルのあるディレクトリ）。Goの補完は候補確定時に自動importの編集も当てます。診断はいつものインライン表示、`F12`（`:definition`）で定義ジャンプ、`Alt+H`（`:hover`）で型・ドキュメントをステータスバーに表示、補完候補もサーバーから来ます（予測変換が先に出て、サーバーの応答で差し替わります）。有効な間はステータスバーに `LSP:<サーバー名>` と出ます。自動ダウンロード・自動インストールはしません。サーバーが無い、死んだ、応答しない場合は静かに従来方式（lint・予測変換・grepの定義候補）へ戻り、`LSP:off` と理由が一度だけ出ます（`:lsp` で現在の状態を確認できます）。LSP診断が有効な間は `:lint` / 自動lint は二重表示防止のため動きません。無効化は `"lsp_enabled": false`。サーバー指定の `lsp_command` は、文字列なら従来通りPython用（`"lsp_command": "pyright-langserver --stdio"`）、辞書なら言語別（`"lsp_command": {"python": "pylsp", "go": "gopls"}`。空文字の言語は無効化）です。
+- **LSP（beta、PythonとGo）** — 言語サーバー（Python: `basedpyright-langserver`、`pyright-langserver`、`pylsp` の順で検出。Go: `gopls`）が入っていれば、言語ごと・プロジェクトルートごとに自動で使います（PythonとGoのタブを同時に開けば両サーバーが並行して動きます。Goのルートは一番近い `go.work` / `go.mod`、無ければファイルのあるディレクトリ）。Goの補完は候補確定時に自動importの編集も当てます。診断はいつものインライン表示、`F12`（`:definition`）で定義ジャンプ、`Alt+H`（`:hover`）で型・ドキュメントをステータスバーに表示、補完候補もサーバーから来ます（予測変換が先に出て、サーバーの応答で差し替わります）。有効な間はステータスバーに `LSP:<サーバー名>` と出ます。サーバーが見つからない言語では、初回だけ「インストールしますか？」と確認します（PythonはPyPIの `python-lsp-server` を専用venvへ、Goは `go install` で `gopls` を。Goの方はGo toolchainが別途必要です）。保存先は `~/.caffee_setting/lsp/<言語>/` で、PATHは汚しません。承諾したときだけダウンロードし、バックグラウンドで入れて、再起動なしで有効になります。断った言語は `lsp_install_declined` に記録され二度と聞かれませんが、`:lsp install [python|go]` で後から入れられます。`:lsp uninstall [python|go]` は管理フォルダのサーバーだけ消します（PATH上の既存サーバーは触りません）。検出順は `lsp_command` 上書き → 管理サーバー → PATH です。サーバーが無い、死んだ、応答しない場合は静かに従来方式（lint・予測変換・grepの定義候補）へ戻り、`LSP:off` と理由が一度だけ出ます（`:lsp` で現在の状態を確認できます）。LSP診断が有効な間は `:lint` / 自動lint は二重表示防止のため動きません。無効化は `"lsp_enabled": false`。サーバー指定の `lsp_command` は、文字列なら従来通りPython用（`"lsp_command": "pyright-langserver --stdio"`）、辞書なら言語別（`"lsp_command": {"python": "pylsp", "go": "gopls"}`。空文字の言語は無効化）です。
 
 ブレッドクラムバーにはファイルパスと、今いる関数/クラスが出ます。同じ名前はステータスバーにも `fn:<名前>` と出るので（下の `show_current_function` 参照）、ブレッドクラムを切っても消えません。Nerd Fontがあればアイコンもまともに出ます。入っていない場合はインストールを手伝う表示が出ます。
 
@@ -162,6 +162,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 | `definition` / `def` | | カーソル位置の単語の定義へジャンプ（Python/GoはLSP、それ以外・失敗時はgrep候補。`F12`） |
 | `hover` | | カーソル位置の単語の型・ドキュメント表示（LSP、Python/Go。`Alt+H`） |
 | `lsp` | | LSPの状態表示（サーバー名、または使えない理由） |
+| `lsp install [python|go]` / `lsp uninstall [python|go]` | | `~/.caffee_setting/lsp/` 配下の管理サーバーの導入/削除（言語省略時は現在のファイルの言語） |
 | `record start\|stop\|play\|save [name]` | | 編集操作を記録して再生、または `.caffeine` マクロとして保存 |
 | `gemini` / `openai` / `claude [prompt]` | | AIへ質問。選択範囲があればそれをコンテキストに送る（バッファ全体は送らない）。プロンプト省略時は入力を求められる |
 
@@ -228,7 +229,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 - `format_on_save` / `formatters` / `linters` — 拡張子・言語ごとの外部ツール。対応言語にはデフォルトがあるので、ツールが入っていれば設定なしで使えます: Python は ruff、JavaScript/TypeScript/JSON/HTML/CSS/Markdown は prettier + eslint/stylelint/htmlhint/markdownlint、C/C++ は clang-format + clang-tidy、Go は gofmt + go vet、Rust は rustfmt + cargo clippy、Java は google-java-format、Ruby は rubocop、PHP は php-cs-fixer + phpstan、シェルは shfmt + shellcheck、Lua は stylua + luacheck、Perl は perltidy + perlcritic、Kotlin は ktlint、Swift は swift-format + swiftlint、Dart は dart format/analyze、Elixir は mix format + credo、Makefile は mbake。ツールが入っていなければ通知するだけで、保存は止まりません。拡張子ごとに上書き（例: `"formatters": {".py": "black -"}`）や、`""` でデフォルトの無効化もできます。`{filename}` がなければ標準入力→標準出力、あればツールがファイルを書き換える形。`:format` で手動実行、`:lint` で診断、`:problems` で次の問題行へ
 - `auto_lint_interval` — 自動lintの間隔（秒）。例: `"auto_lint_interval": 5`（または `:set auto_lint_interval 5`）。デフォルトは `0`（オフ）。設定すると、編集が止まって少し経ってから、その間隔に1回まで背景で現在のファイルをチェックします。未保存の変更も同じフォルダの一時コピーでチェックするので保存は不要で、入力が止まることもありません。赤いメッセージバーは結果が変わったときだけ出ます。`0` に戻すとオフになります
 - `keybindings` — アクションのキー割り当て変更。例: `"keybindings": {"save": "^S", "quit_editor": "M-q", "search": "F5"}`（`^X`/`Ctrl+X`、`M-x`/`Alt+x`、`F1`〜`F12`、単一文字）
-- `lsp_enabled` / `lsp_command` — Python/Go用LSP（デフォルトON。ただしサーバーが入っている場合のみ有効）。`lsp_command` でサーバーを明示指定できます。文字列はPython用（例: `"lsp_command": "pylsp"`）、辞書は言語別（例: `"lsp_command": {"go": "gopls"}`）
+- `lsp_enabled` / `lsp_command` / `lsp_install_declined` — Python/Go用LSP（デフォルトON。サーバーが無ければ初回だけ `~/.caffee_setting/lsp/` への導入を確認します）。`lsp_command` でサーバーを明示指定できます。文字列はPython用（例: `"lsp_command": "pylsp"`）、辞書は言語別（例: `"lsp_command": {"go": "gopls"}`。空文字はその言語を無効化し、導入確認も出しません）。`lsp_install_declined` は導入確認を断った言語のリストで、その言語は二度と聞かれません（`:lsp install` は使えます）
 - ファイルは文字コード自動判定（UTF-8、BOM、Shift_JIS、EUC-JP、UTF-16/32）で読み、保存も同じ符号化で書き戻す。UTF-8以外はステータスバーに表示される
 
 数値項目は安全な範囲に丸められるので、打ち間違えても起動できなくなることはありません。

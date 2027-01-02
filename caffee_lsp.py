@@ -9,8 +9,10 @@ beta は Python と Go。診断・定義ジャンプ・ホバー・補完の
 Python と Go のタブを同時に開けば両サーバーが並行して動く。
 
 設計の要点 (壊れ方を「LSPだけ効かなくなる」に閉じ込める):
-- サーバーが見つからなければ何も起きない。自動ダウンロードや
-  自動インストールはしない。
+- サーバーが見つからなければ従来方式のまま。ダウンロードや
+  インストールは、初回確認プロンプトでユーザーが承諾したときか
+  :lsp install を明示的に実行したときだけ行い、CAFFEE専用
+  フォルダ (~/.caffee_setting/lsp/<言語>/) に隔離する。
 - 受信は専用スレッド、結果の反映はメインループの poll() だけ。
   UI スレッドはサーバー応答を待たない (全リクエストに期限付き)。
 - サーバーが死ぬ・固まる・繰り返し失敗したら、その言語・ルートでは
@@ -30,6 +32,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -102,6 +105,285 @@ LANGUAGE_REGISTRY = {
 
 # 後方互換: 旧名は Python のサーバー候補を指す。
 DEFAULT_SERVERS = LANGUAGE_REGISTRY["python"].servers
+
+
+@dataclasses.dataclass(frozen=True)
+class ManagedInstallSpec:
+    """CAFFEE が管理フォルダへ入れられるサーバー1件分。
+
+    server_name: 実行ファイル名 (拡張子なし)
+    source_label: 確認プロンプトに出す入手元
+    method_label: 確認プロンプトに出すインストール方法の要約
+    """
+
+    language_id: str
+    server_name: str
+    source_label: str
+    method_label: str
+
+
+# バージョンは固定しない。pylsp / gopls とも、固定すると古い版の
+# 不具合や脆弱性を抱え続けるため、公式レジストリの最新版を入れる。
+# 壊れた版を引いた場合は :lsp uninstall で管理版を消せば、
+# PATH 上のサーバーや従来方式へ戻れる。
+MANAGED_INSTALLERS = {
+    "python": ManagedInstallSpec(
+        language_id="python",
+        server_name="pylsp",
+        source_label="python-lsp-server from PyPI",
+        method_label="pip in a dedicated venv",
+    ),
+    "go": ManagedInstallSpec(
+        language_id="go",
+        server_name="gopls",
+        source_label="golang.org/x/tools/gopls (Go module)",
+        method_label="'go install'",
+    ),
+}
+
+INSTALL_TIMEOUT_SEC = 600.0  # インストール全体の上限
+
+
+def default_managed_dir():
+    """管理サーバーの保存先 (~/.caffee_setting/lsp)。"""
+    return os.path.join(os.path.expanduser("~"),
+                        ".caffee_setting", "lsp")
+
+
+def managed_language_dir(language_id, base_dir=None):
+    base = base_dir or default_managed_dir()
+    return os.path.join(base, language_id)
+
+
+def _exe_name(name, platform=None):
+    platform = sys.platform if platform is None else platform
+    return name + ".exe" if platform.startswith("win") else name
+
+
+def managed_server_path(language_id, base_dir=None, platform=None):
+    """管理フォルダ内のサーバー実行ファイルの想定パス。
+
+    存在確認はしない。対象外言語なら None。
+    Python は venv 内 (bin/ か Windows の Scripts/)、
+    Go は GOBIN 直下 (bin/)。
+    """
+    spec = MANAGED_INSTALLERS.get(language_id)
+    if spec is None:
+        return None
+    platform = sys.platform if platform is None else platform
+    lang_dir = managed_language_dir(language_id, base_dir)
+    if language_id == "python":
+        sub = "Scripts" if platform.startswith("win") else "bin"
+        return os.path.join(lang_dir, "venv", sub,
+                            _exe_name(spec.server_name, platform))
+    return os.path.join(lang_dir, "bin",
+                        _exe_name(spec.server_name, platform))
+
+
+def _is_executable_file(path):
+    if not path or not os.path.isfile(path):
+        return False
+    if sys.platform.startswith("win"):
+        return True
+    return os.access(path, os.X_OK)
+
+
+def find_managed_server(language_id, base_dir=None):
+    """管理フォルダに使えるサーバーがあればそのパス、無ければ None。"""
+    path = managed_server_path(language_id, base_dir)
+    return path if _is_executable_file(path) else None
+
+
+class ManagedInstallError(Exception):
+    """管理サーバーのインストール失敗。code で理由を区別できる。"""
+
+    def __init__(self, message, code="failed"):
+        super().__init__(message)
+        self.code = code
+
+
+def _default_install_runner(argv, env=None, timeout=None):
+    # シェルは経由しない。公式レジストリ (PyPI / Goモジュール)
+    # からの取得だけを行うコマンドを引数配列で実行する。
+    return subprocess.run(
+        argv, env=env, timeout=timeout,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, errors="replace")
+
+
+def _run_install_step(runner, argv, env, deadline, clock):
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise ManagedInstallError(
+            "install timed out", code="timeout")
+    try:
+        result = runner(argv, env=env, timeout=remaining)
+    except subprocess.TimeoutExpired:
+        raise ManagedInstallError(
+            "install timed out", code="timeout") from None
+    except OSError as e:
+        raise ManagedInstallError(
+            f"cannot run {argv[0]}: {e}") from e
+    if result.returncode != 0:
+        output = (result.stdout or "").strip().splitlines()
+        detail = output[-1].strip() if output else ""
+        message = f"{os.path.basename(argv[0])} failed"
+        if detail:
+            message += f": {detail[:160]}"
+        raise ManagedInstallError(message)
+
+
+def _rewrite_venv_paths(staging_dir, target_dir):
+    """venv 内の絶対パスを staging から target へ書き換える。
+
+    venv は本来移動できない。コンソールスクリプトの shebang や
+    activate スクリプトが作成時のパスを埋め込んでいるため、
+    差し替え前に target のパスへ直す (POSIX)。
+    """
+    bin_dir = os.path.join(staging_dir, "venv", "bin")
+    if not os.path.isdir(bin_dir):
+        return
+    old = staging_dir.encode()
+    new = target_dir.encode()
+    for name in os.listdir(bin_dir):
+        path = os.path.join(bin_dir, name)
+        if not os.path.isfile(path) or os.path.islink(path):
+            continue
+        try:
+            if os.path.getsize(path) > 1024 * 1024:
+                continue
+            with open(path, "rb") as f:
+                content = f.read()
+        except OSError:
+            continue
+        if old in content and b"\x00" not in content:
+            with open(path, "wb") as f:
+                f.write(content.replace(old, new))
+
+
+def install_managed_server(language_id, base_dir=None, runner=None,
+                           which=None, python_executable=None,
+                           timeout=INSTALL_TIMEOUT_SEC, clock=None,
+                           progress=None):
+    """管理フォルダへサーバーを入れる。ブロッキングなので別スレッドで。
+
+    一時フォルダに組み立ててから差し替えるので、失敗しても既存の
+    管理サーバーは壊れず、中途半端なフォルダも残らない
+    (Windows の Python だけは exe ランチャに絶対パスが埋まるため
+    保存先へ直接組み立てる。失敗時は新規作成分だけ掃除する)。
+    成功したら実行ファイルのパスを返す。失敗は ManagedInstallError。
+    progress があれば段階の説明文字列を渡す。
+    """
+    spec = MANAGED_INSTALLERS.get(language_id)
+    if spec is None:
+        raise ManagedInstallError(
+            f"no managed installer for {language_id}",
+            code="unsupported")
+    runner = runner or _default_install_runner
+    which = which or shutil.which
+    clock = clock or time.monotonic
+    deadline = clock() + timeout
+    base = base_dir or default_managed_dir()
+    target_dir = managed_language_dir(language_id, base)
+    in_place = language_id == "python" \
+        and sys.platform.startswith("win")
+    staging_dir = target_dir if in_place else os.path.join(
+        base, f".{language_id}.installing-{os.getpid()}")
+    had_target = os.path.isdir(target_dir)
+    if not in_place:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    try:
+        os.makedirs(staging_dir, exist_ok=in_place)
+        if language_id == "python":
+            python = python_executable or sys.executable
+            venv_dir = os.path.join(staging_dir, "venv")
+            if progress:
+                progress("creating venv")
+            _run_install_step(
+                runner, [python, "-m", "venv", venv_dir],
+                None, deadline, clock)
+            sub = "Scripts" if sys.platform.startswith("win") \
+                else "bin"
+            venv_python = os.path.join(
+                venv_dir, sub, _exe_name("python"))
+            if progress:
+                progress("pip install python-lsp-server (PyPI)")
+            _run_install_step(
+                runner,
+                [venv_python, "-m", "pip", "install",
+                 "--disable-pip-version-check", "--no-input",
+                 "python-lsp-server"],
+                None, deadline, clock)
+        else:  # go
+            go = which("go")
+            if not go:
+                raise ManagedInstallError(
+                    "Go toolchain ('go' command) is required "
+                    "to install gopls",
+                    code="missing_toolchain")
+            gobin = os.path.join(staging_dir, "bin")
+            os.makedirs(gobin)
+            env = dict(os.environ)
+            env["GOBIN"] = gobin
+            if progress:
+                progress("go install golang.org/x/tools/gopls")
+            _run_install_step(
+                runner,
+                [go, "install",
+                 "golang.org/x/tools/gopls@latest"],
+                env, deadline, clock)
+        # staging 内の実行ファイルを確認する (target へ移す前)。
+        staged_exe = os.path.join(
+            staging_dir,
+            os.path.relpath(
+                managed_server_path(language_id, base), target_dir))
+        if not _is_executable_file(staged_exe):
+            raise ManagedInstallError(
+                f"{spec.server_name} was not created")
+        if language_id == "python" \
+                and not sys.platform.startswith("win"):
+            _rewrite_venv_paths(staging_dir, target_dir)
+        if not in_place:
+            # 差し替え。既存があれば退避してから入れ、失敗時は戻す。
+            backup_dir = target_dir + f".old-{os.getpid()}"
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            if had_target:
+                os.rename(target_dir, backup_dir)
+            try:
+                os.rename(staging_dir, target_dir)
+            except OSError:
+                if had_target and not os.path.isdir(target_dir):
+                    os.rename(backup_dir, target_dir)
+                raise
+            shutil.rmtree(backup_dir, ignore_errors=True)
+    except ManagedInstallError:
+        if not in_place or not had_target:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    except OSError as e:
+        if not in_place or not had_target:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise ManagedInstallError(str(e)) from e
+    return managed_server_path(language_id, base)
+
+
+def uninstall_managed_server(language_id, base_dir=None):
+    """管理フォルダのサーバーだけ消す。消したら True。
+
+    PATH 上の既存サーバーには触らない。
+    """
+    if language_id not in MANAGED_INSTALLERS:
+        return False
+    base = os.path.abspath(base_dir or default_managed_dir())
+    target_dir = os.path.abspath(
+        managed_language_dir(language_id, base))
+    # 管理フォルダの外は絶対に消さない
+    if os.path.dirname(target_dir) != base:
+        return False
+    if not os.path.isdir(target_dir):
+        return False
+    shutil.rmtree(target_dir)
+    return True
 
 INITIALIZE_TIMEOUT_SEC = 15.0
 REQUEST_TIMEOUT_SEC = 3.0
@@ -269,12 +551,15 @@ def read_message(stream):
 
 # --- サーバー検出 ---
 
-def find_server_command(override="", which=None, language="python"):
+def find_server_command(override="", which=None, language="python",
+                        managed_dir=None):
     """使うサーバーのコマンドを決める。
 
     戻り値: (argv or None, 表示名, 使えない理由 or "")
-    override が指定されていればそれだけを試す (無ければフォールバック)。
-    自動インストールはしない。
+    検出順: lsp_command 上書き → CAFFEE管理サーバー → PATH。
+    上書きが指定されていればそれだけを試す (無ければフォールバック)。
+    管理サーバーを PATH より先にするのは、承諾して入れた版を
+    確実に使うため。PATH の版を使いたい場合は lsp_command で指す。
     """
     spec = LANGUAGE_REGISTRY.get(language) \
         if isinstance(language, str) else language
@@ -292,12 +577,30 @@ def find_server_command(override="", which=None, language="python"):
         if not found:
             return None, argv[0], f"{argv[0]} not found"
         return [found] + argv[1:], os.path.basename(argv[0]), ""
+    managed = find_managed_server(spec.id, managed_dir)
+    if managed:
+        return [managed], MANAGED_INSTALLERS[spec.id].server_name, ""
     for name, args in spec.servers:
         found = which(name)
         if found:
             return [found] + list(args), name, ""
     names = "/".join(name for name, _ in spec.servers)
     return None, "", f"no {spec.display_name} language server ({names})"
+
+
+def server_available(language_id, which=None, managed_dir=None):
+    """管理フォルダか PATH にその言語のサーバーがあるか。
+
+    lsp_command 上書きは見ない (上書き有無は呼び出し側で判定する)。
+    初回インストール確認を出すかどうかの判定用。
+    """
+    spec = LANGUAGE_REGISTRY.get(language_id)
+    if spec is None:
+        return False
+    if find_managed_server(language_id, managed_dir):
+        return True
+    which = which or shutil.which
+    return any(which(name) for name, _args in spec.servers)
 
 
 # --- 結果の変換 (純粋関数。テストしやすいよう分離) ---
@@ -498,7 +801,7 @@ class LspClient:
 
     def __init__(self, enabled=True, command_override="",
                  root_path=None, which=None, popen=None,
-                 clock=None, language="python"):
+                 clock=None, language="python", managed_dir=None):
         spec = LANGUAGE_REGISTRY.get(language) \
             if isinstance(language, str) else language
         if spec is None:
@@ -508,6 +811,7 @@ class LspClient:
         self.enabled = bool(enabled)
         self.command_override = command_override or ""
         self.root_path = root_path or os.getcwd()
+        self.managed_dir = managed_dir
         self._which = which
         self._popen = popen or subprocess.Popen
         self._clock = clock or time.monotonic
@@ -563,7 +867,7 @@ class LspClient:
             return False
         argv, name, error = find_server_command(
             self.command_override, which=self._which,
-            language=self.spec)
+            language=self.spec, managed_dir=self.managed_dir)
         if not argv:
             self.server_name = name
             self._set_unavailable(error)
@@ -1009,12 +1313,14 @@ class LspManager:
     """
 
     def __init__(self, enabled=True, command_override="",
-                 root_path=None, which=None, popen=None, clock=None):
+                 root_path=None, which=None, popen=None, clock=None,
+                 managed_dir=None):
         self.enabled = bool(enabled)
         # lsp_command 設定の正規化結果 {言語id: コマンド}
         self.command_overrides = normalize_lsp_command(
             command_override)
         self.root_path = root_path or os.getcwd()
+        self.managed_dir = managed_dir
         self._which = which
         self._popen = popen
         self._clock = clock
@@ -1046,7 +1352,7 @@ class LspManager:
                 command_override=override or "",
                 root_path=root, which=self._which,
                 popen=self._popen, clock=self._clock,
-                language=spec)
+                language=spec, managed_dir=self.managed_dir)
             self._clients[key] = client
         return client
 
@@ -1122,6 +1428,32 @@ class LspManager:
                 event.setdefault("root", client.root_path)
                 events.append(event)
         return events
+
+    def language_override(self, language_id):
+        """その言語の lsp_command 上書き (無ければ None)。
+
+        空文字は「その言語を無効化」の明示指定。
+        """
+        return self.command_overrides.get(language_id)
+
+    def reset_language(self, language_id):
+        """その言語のクライアントを止めて捨てる。
+
+        管理サーバーのインストール/アンインストール後に呼ぶと、
+        次の同期で新しい検出結果で起動し直す (再起動不要)。
+        他言語のクライアントには触らない。
+        """
+        for key, client in list(self._clients.items()):
+            if key[0] != language_id:
+                continue
+            try:
+                client.shutdown()
+            except Exception:
+                pass
+            del self._clients[key]
+        for path, key in list(self._document_clients.items()):
+            if key[0] == language_id:
+                del self._document_clients[path]
 
     def shutdown(self):
         for client in list(self._clients.values()):

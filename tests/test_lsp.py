@@ -18,13 +18,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import caffee
 import caffee_lsp
 from caffee_lsp import (
-    LANGUAGE_REGISTRY, LspClient, LspManager, convert_completion,
-    convert_completion_items, convert_definition,
-    convert_diagnostics, convert_hover, encode_message,
-    find_project_root, find_server_command, is_lsp_filename,
-    language_for_filename, normalize_lsp_command, path_to_uri,
-    py_index_to_utf16, read_message, uri_to_path, utf16_length,
-    utf16_to_py_index,
+    LANGUAGE_REGISTRY, LspClient, LspManager, ManagedInstallError,
+    convert_completion, convert_completion_items,
+    convert_definition, convert_diagnostics, convert_hover,
+    encode_message, find_managed_server, find_project_root,
+    find_server_command, install_managed_server, is_lsp_filename,
+    language_for_filename, managed_server_path,
+    normalize_lsp_command, path_to_uri, py_index_to_utf16,
+    read_message, server_available, uninstall_managed_server,
+    uri_to_path, utf16_length, utf16_to_py_index,
 )
 
 FAKE_SERVER = r'''
@@ -751,6 +753,297 @@ class TestEditorGoIntegration(unittest.TestCase):
             ed._definition_grep_fallback("greet")
         self.assertTrue(captured["items"][0].startswith("a.go:"))
 
+
+
+def _make_executable(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("#!/bin/sh\n")
+    os.chmod(path, 0o755)
+
+
+class _FakeCompleted:
+    def __init__(self, returncode=0, stdout=""):
+        self.returncode = returncode
+        self.stdout = stdout
+
+
+class TestManagedInstall(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = os.path.join(self.tmp.name, "lsp")
+
+    def test_managed_paths_windows(self):
+        self.assertTrue(managed_server_path(
+            "python", self.base, platform="win32").endswith(
+                os.path.join("python", "venv", "Scripts",
+                             "pylsp.exe")))
+        self.assertTrue(managed_server_path(
+            "go", self.base, platform="win32").endswith(
+                os.path.join("go", "bin", "gopls.exe")))
+        self.assertIsNone(managed_server_path("rust", self.base))
+
+    def test_detection_order_override_managed_path(self):
+        managed = managed_server_path("python", self.base)
+        _make_executable(managed)
+        which = lambda name: "/usr/bin/" + name
+        # 管理サーバーが PATH より先
+        argv, name, _err = find_server_command(
+            "", which=which, language="python",
+            managed_dir=self.base)
+        self.assertEqual(argv, [managed])
+        self.assertEqual(name, "pylsp")
+        # 上書きが最優先
+        argv, name, _err = find_server_command(
+            "pyright-langserver --stdio", which=which,
+            language="python", managed_dir=self.base)
+        self.assertEqual(argv[0], "/usr/bin/pyright-langserver")
+        # 管理が無ければ PATH
+        argv, name, _err = find_server_command(
+            "", which=which, language="go", managed_dir=self.base)
+        self.assertEqual(argv, ["/usr/bin/gopls"])
+        self.assertTrue(server_available(
+            "python", which=lambda name: None,
+            managed_dir=self.base))
+        self.assertFalse(server_available(
+            "go", which=lambda name: None, managed_dir=self.base))
+
+    def test_install_python_with_fake_runner(self):
+        calls = []
+
+        def runner(argv, env=None, timeout=None):
+            calls.append(argv)
+            if argv[1:3] == ["-m", "venv"]:
+                _make_executable(os.path.join(
+                    argv[3], "bin", "python"))
+            elif argv[1:4] == ["-m", "pip", "install"]:
+                self.assertIn("python-lsp-server", argv)
+                venv_dir = os.path.dirname(
+                    os.path.dirname(argv[0]))
+                pylsp = os.path.join(venv_dir, "bin", "pylsp")
+                _make_executable(pylsp)
+                # 実物のコンソールスクリプト同様、作成時の
+                # 絶対パスが shebang に埋まっている状態にする
+                with open(pylsp, "w", encoding="utf-8") as f:
+                    f.write(f"#!{argv[0]}\n")
+                os.chmod(pylsp, 0o755)
+            return _FakeCompleted()
+
+        path = install_managed_server(
+            "python", base_dir=self.base, runner=runner,
+            python_executable="/usr/bin/python3")
+        self.assertEqual(path, managed_server_path(
+            "python", self.base))
+        # shebang が保存先のパスへ書き換わっている
+        with open(path, encoding="utf-8") as f:
+            shebang = f.readline().strip()
+        self.assertNotIn(".installing-", shebang)
+        self.assertIn(os.path.join("python", "venv"), shebang)
+        self.assertEqual(find_managed_server("python", self.base),
+                         path)
+        self.assertEqual(len(calls), 2)
+        # staging が残っていない
+        self.assertEqual(sorted(os.listdir(self.base)), ["python"])
+
+    def test_install_failure_cleans_staging_and_keeps_old(self):
+        old = managed_server_path("python", self.base)
+        _make_executable(old)
+
+        def runner(argv, env=None, timeout=None):
+            if argv[1:3] == ["-m", "venv"]:
+                _make_executable(os.path.join(
+                    argv[3], "bin", "python"))
+                return _FakeCompleted()
+            return _FakeCompleted(1, "ERROR: no network")
+
+        with self.assertRaises(ManagedInstallError) as ctx:
+            install_managed_server(
+                "python", base_dir=self.base, runner=runner)
+        self.assertIn("no network", str(ctx.exception))
+        # 既存の管理サーバーは壊れず、staging も残らない
+        self.assertTrue(os.path.isfile(old))
+        self.assertEqual(sorted(os.listdir(self.base)), ["python"])
+
+    def test_install_go_uses_gobin(self):
+        seen = {}
+
+        def runner(argv, env=None, timeout=None):
+            seen["argv"] = argv
+            seen["gobin"] = env["GOBIN"]
+            _make_executable(os.path.join(env["GOBIN"], "gopls"))
+            return _FakeCompleted()
+
+        path = install_managed_server(
+            "go", base_dir=self.base, runner=runner,
+            which=lambda name: "/usr/local/go/bin/go")
+        self.assertEqual(seen["argv"][1:], [
+            "install", "golang.org/x/tools/gopls@latest"])
+        self.assertIn(".go.installing-", seen["gobin"])
+        self.assertEqual(path, managed_server_path("go", self.base))
+        self.assertTrue(os.path.isfile(path))
+
+    def test_install_go_without_toolchain(self):
+        with self.assertRaises(ManagedInstallError) as ctx:
+            install_managed_server(
+                "go", base_dir=self.base,
+                runner=lambda *a, **k: _FakeCompleted(),
+                which=lambda name: None)
+        self.assertEqual(ctx.exception.code, "missing_toolchain")
+        self.assertFalse(os.path.exists(
+            os.path.join(self.base, "go")))
+
+    def test_uninstall_only_managed(self):
+        _make_executable(managed_server_path("go", self.base))
+        self.assertTrue(uninstall_managed_server(
+            "go", base_dir=self.base))
+        self.assertFalse(os.path.exists(
+            os.path.join(self.base, "go")))
+        self.assertFalse(uninstall_managed_server(
+            "go", base_dir=self.base))
+
+
+class TestInstallPromptEditor(unittest.TestCase):
+    def make_editor(self, filename="/tmp/sample.py"):
+        ed = caffee.Editor.__new__(caffee.Editor)
+        ed.config = copy.deepcopy(caffee.DEFAULT_CONFIG)
+        ed.tabs = [caffee.EditorTab(
+            caffee.Buffer(["x = 1"]), filename, None, None)]
+        ed.active_tab_idx = 0
+        ed.cursor_y = 0
+        ed.cursor_x = 0
+        ed.status_message = ""
+        ed.status_expire_time = None
+        ed.search_mode = False
+        ed.active_pane = "editor"
+        ed._lsp_synced = {}
+        ed._lsp_reason_shown = {}
+        ed._lsp_install_prompted = set()
+        ed._lsp_install_candidate = None
+        ed._lsp_installing = set()
+        import queue as queue_module
+        ed._lsp_install_events = queue_module.Queue()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        ed._lsp_managed_dir = lambda: os.path.join(
+            self.tmp.name, "lsp")
+        ed._lsp = LspManager(
+            enabled=True, command_override="",
+            root_path=self.tmp.name,
+            which=lambda name: None,
+            managed_dir=ed._lsp_managed_dir())
+        return ed
+
+    def settle_candidate(self, ed):
+        # 落ち着き待ちを済ませた状態にする
+        ed._maybe_lsp_install_prompt()
+        lang, since, snapshot = ed._lsp_install_candidate
+        ed._lsp_install_candidate = (lang, since - 10, snapshot)
+
+    def test_prompt_conditions(self):
+        ed = self.make_editor()
+        self.assertEqual(
+            ed._lsp_install_prompt_language(ed.current_tab),
+            "python")
+        # 断った言語には出さない
+        ed.config["lsp_install_declined"] = ["python"]
+        self.assertIsNone(
+            ed._lsp_install_prompt_language(ed.current_tab))
+        ed.config["lsp_install_declined"] = []
+        # 上書き・無効化されている言語には出さない
+        ed._lsp = LspManager(
+            enabled=True,
+            command_override={"python": ""},
+            which=lambda name: None,
+            managed_dir=ed._lsp_managed_dir())
+        self.assertIsNone(
+            ed._lsp_install_prompt_language(ed.current_tab))
+        # サーバーが既にあれば出さない
+        ed._lsp = LspManager(
+            enabled=True, command_override="",
+            which=lambda name: "/usr/bin/" + name,
+            managed_dir=ed._lsp_managed_dir())
+        with mock.patch.object(
+                caffee, "server_available", return_value=True):
+            self.assertIsNone(
+                ed._lsp_install_prompt_language(ed.current_tab))
+
+    def test_decline_is_persisted_and_not_reasked(self):
+        ed = self.make_editor()
+        saved = {}
+        ed._prompt_for_confirmation = lambda msg: False
+        ed._update_and_save_user_config = \
+            lambda updates: saved.update(updates) or True
+        self.settle_candidate(ed)
+        self.assertTrue(ed._maybe_lsp_install_prompt())
+        self.assertEqual(saved, {"lsp_install_declined": ["python"]})
+        self.assertEqual(ed.config["lsp_install_declined"],
+                         ["python"])
+        # 同じセッションでも次回でも聞かない
+        ed._lsp_install_prompted = set()
+        self.assertIsNone(
+            ed._lsp_install_prompt_language(ed.current_tab))
+
+    def test_esc_is_session_only(self):
+        ed = self.make_editor()
+        ed._prompt_for_confirmation = lambda msg: None
+        self.settle_candidate(ed)
+        self.assertTrue(ed._maybe_lsp_install_prompt())
+        self.assertEqual(ed.config["lsp_install_declined"], [])
+        # このセッションでは繰り返さない
+        self.assertIsNone(
+            ed._lsp_install_prompt_language(ed.current_tab))
+
+    def test_accept_starts_install_and_activates(self):
+        ed = self.make_editor()
+        ed._prompt_for_confirmation = lambda msg: True
+        started = []
+        ed._start_lsp_install = \
+            lambda lang: started.append(lang) or True
+        self.settle_candidate(ed)
+        self.assertTrue(ed._maybe_lsp_install_prompt())
+        self.assertEqual(started, ["python"])
+        # 完了イベントでクライアントが作り直され即有効化される
+        client = ed._lsp.client_for_file("/tmp/sample.py")
+        client.state = "unavailable"
+        ed._lsp_installing = {"python"}
+        ed._lsp_install_events.put(
+            ("done", "python", "/managed/pylsp"))
+        self.assertTrue(ed._poll_lsp_install_events())
+        self.assertEqual(ed._lsp_installing, set())
+        self.assertIsNone(ed._lsp.client_for_file(
+            "/tmp/sample.py", create=False))
+        self.assertIn("installed", ed.status_message)
+
+    def test_lsp_install_uninstall_commands(self):
+        ed = self.make_editor()
+        started = []
+        ed._start_lsp_install = \
+            lambda lang: started.append(lang) or True
+        ed._command_lsp("install")
+        self.assertEqual(started, ["python"])
+        ed._command_lsp("install", "go")
+        self.assertEqual(started, ["python", "go"])
+        ed._command_lsp("install", "rust")
+        self.assertIn("Usage", ed.status_message)
+        # uninstall は管理フォルダだけ消す
+        managed = managed_server_path(
+            "python", ed._lsp_managed_dir())
+        _make_executable(managed)
+        ed._command_lsp("uninstall", "python")
+        self.assertFalse(os.path.exists(managed))
+        self.assertIn("removed", ed.status_message)
+        ed._command_lsp("uninstall", "python")
+        self.assertIn("no managed", ed.status_message)
+
+    def test_go_prompt_without_toolchain(self):
+        ed = self.make_editor(filename="/tmp/main.go")
+        with mock.patch.object(
+                caffee.shutil, "which", return_value=None):
+            self.assertTrue(ed._maybe_lsp_install_prompt())
+        self.assertIn("Go toolchain", ed.status_message)
+        # 断った扱いにはしない
+        self.assertEqual(ed.config["lsp_install_declined"], [])
 
 
 if __name__ == "__main__":

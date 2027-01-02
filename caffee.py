@@ -34,6 +34,7 @@ import stat
 import tempfile
 import shlex
 import threading
+import queue as queue_module
 
 from caffee_text import (
     char_display_width,
@@ -152,8 +153,12 @@ from caffee_external import (
     normalize_auto_lint_interval, run_formatter, run_linter)
 from caffee_keybindings import key_event_matches, resolve_keybindings
 from caffee_lsp import (
-    LspManager, is_lsp_filename, language_for_filename,
-    normalize_lsp_command, utf16_to_py_index)
+    LANGUAGE_REGISTRY, MANAGED_INSTALLERS, LspManager,
+    ManagedInstallError, find_managed_server,
+    install_managed_server, is_lsp_filename,
+    language_for_filename, managed_language_dir,
+    normalize_lsp_command, server_available,
+    uninstall_managed_server, utf16_to_py_index)
 from caffee_navigation import Bookmarks, JumpHistory
 from caffee_project import Gitignore, editorconfig_settings
 from caffee_transform import cleanup_on_save, transform_lines
@@ -471,6 +476,7 @@ DEFAULT_CONFIG = {
     "auto_lint_interval": 0, # 自動lintの間隔(秒)。0=オフ (デフォルト)。1以上でその秒数ごとに背景でチェックし、結果が変わったときだけ通知
     "lsp_enabled": True, # LSPを使うか (デフォルトON。Python/Go、サーバーが見つかれば自動で使い、無ければ従来方式)
     "lsp_command": "", # LSPサーバーコマンドの上書き。文字列ならPython用、{"go": "gopls"} の辞書なら言語別 (空文字の言語は無効化)。空なら自動検出
+    "lsp_install_declined": [], # サーバー自動インストールの確認を断った言語idのリスト (断った言語は二度と聞かない。:lsp install で手動導入は可能)
     "keybindings": {}, # アクション名 -> キー表記 ("^S", "M-q", "F5" 等)
     "check_updates": True, # 起動時にPyPIで新しい正式版を確認するか (成功したら24時間、失敗したら1時間空けて起動し直すまで再確認しない)
     "keep_search_highlight": False, # 検索UIを閉じた後もマッチのハイライトを残すか
@@ -2030,7 +2036,8 @@ class SettingsManager:
         for key, value in self.config.items():
             # dict/list 項目は設定画面では編集できない (setting.jsonで編集)
             if key in ["colors", "displayed_keybindings",
-                       "snippets", "templates"]: continue
+                       "snippets", "templates",
+                       "lsp_install_declined"]: continue
             self.items.append({"key": key, "value": value, "type": "setting"})
 
         # カスタム項目
@@ -2052,7 +2059,8 @@ class SettingsManager:
         keys = {item["key"] for item in self.items}
         if any(k not in keys for k in self.config
                if k not in ("colors", "displayed_keybindings",
-                            "snippets", "templates")):
+                            "snippets", "templates",
+                            "lsp_install_declined")):
             self.refresh_list()
             return
         for item in self.items:
@@ -3425,6 +3433,10 @@ class Editor(EditorDrawMixin):
         self._lsp_reason_shown = {} # (言語,ルート) -> 通知済みのLSP不可理由
         self._lsp_completion_edits = {} # 候補 -> additionalTextEdits (自動import等)
         self._lsp_completion_edits_context = None # その候補の文脈
+        self._lsp_install_prompted = set() # このセッションで確認済み/抑制中の言語
+        self._lsp_install_candidate = None # (言語, 検知時刻, スナップショット)
+        self._lsp_installing = set() # インストール実行中の言語
+        self._lsp_install_events = queue_module.Queue() # 進捗/完了通知
         self.tabs = []
         self.active_tab_idx = 0
         self.height, self.width = stdscr.getmaxyx()
@@ -3450,7 +3462,8 @@ class Editor(EditorDrawMixin):
         self._lsp = LspManager(
             enabled=bool(self.config.get("lsp_enabled", True)),
             command_override=self.config.get("lsp_command", ""),
-            root_path=os.getcwd())
+            root_path=os.getcwd(),
+            managed_dir=self._lsp_managed_dir())
 
         # AI API設定もプラグインより前に読む
         self.ai_api_config, ai_api_error = load_ai_api_config()
@@ -10255,7 +10268,198 @@ class Editor(EditorDrawMixin):
         self._lsp_completion_edits_context = None
         self._lsp = LspManager(enabled=enabled,
                                command_override=override,
-                               root_path=os.getcwd())
+                               root_path=os.getcwd(),
+                               managed_dir=self._lsp_managed_dir())
+
+    def _lsp_managed_dir(self):
+        """CAFFEE管理サーバーの保存先 (~/.caffee_setting/lsp)。"""
+        return os.path.join(get_config_dir(), "lsp")
+
+    def _lsp_install_declined(self):
+        declined = self.config.get("lsp_install_declined") or []
+        return {lang for lang in declined if isinstance(lang, str)}
+
+    def _lsp_install_prompt_language(self, tab):
+        """初回インストール確認を出してよい言語id。駄目なら None。
+
+        サーバーが既にある / lsp_command で上書き・無効化されて
+        いる / 断ったことがある / このセッションで確認済み /
+        インストール中、のいずれかなら出さない。
+        """
+        manager = getattr(self, "_lsp", None)
+        if manager is None or not manager.enabled:
+            return None
+        spec = language_for_filename(getattr(tab, "filename", None))
+        if spec is None or spec.id not in MANAGED_INSTALLERS:
+            return None
+        if manager.language_override(spec.id) is not None:
+            return None
+        if spec.id in self._lsp_install_declined():
+            return None
+        if spec.id in getattr(self, "_lsp_install_prompted", set()):
+            return None
+        if spec.id in getattr(self, "_lsp_installing", set()):
+            return None
+        if server_available(spec.id,
+                            managed_dir=self._lsp_managed_dir()):
+            return None
+        return spec.id
+
+    def _maybe_lsp_install_prompt(self):
+        """対象ファイルを開いた初回だけ、導入確認を出す。
+
+        入力中に出してキー入力を奪わないよう、同じタブ・同じ内容・
+        同じカーソル位置で少し落ち着いてから出す。検索UIや他ペイン、
+        補完候補表示中、ステータス表示中は出さない。
+        プロンプトを出したら True。
+        """
+        if getattr(self, "search_mode", False):
+            return False
+        if getattr(self, "active_pane", "editor") != "editor":
+            return False
+        if getattr(self, "suggestion_active", False):
+            return False
+        if self._status_busy():
+            return False
+        tab = self.current_tab
+        if getattr(tab, "read_only", False):
+            return False
+        language_id = self._lsp_install_prompt_language(tab)
+        if language_id is None:
+            self._lsp_install_candidate = None
+            return False
+        if language_id == "go" and not shutil.which("go"):
+            # gopls は公式バイナリ配布が無く go install でしか
+            # 入れられない。toolchain が無い間は確認を出さず、
+            # 一度だけ理由を伝える (断った扱いにはしないので、
+            # Go を入れた後のセッションでは確認が出る)。
+            self._lsp_install_prompted.add(language_id)
+            self._lsp_install_candidate = None
+            self.set_status(
+                "LSP off: gopls is not installed and the Go "
+                "toolchain ('go') was not found. Install Go, "
+                "then run :lsp install go.", timeout=6)
+            return True
+        snapshot = (tab.filename, self.cursor_y, self.cursor_x,
+                    self._lint_snapshot_key(tab))
+        candidate = getattr(self, "_lsp_install_candidate", None)
+        now = time.monotonic()
+        if candidate is None or candidate[0] != language_id \
+                or candidate[2] != snapshot:
+            self._lsp_install_candidate = (language_id, now, snapshot)
+            return False
+        if now - candidate[1] < 0.8:
+            return False
+        self._lsp_install_candidate = None
+        self._lsp_install_prompted.add(language_id)
+        install_spec = MANAGED_INSTALLERS[language_id]
+        dest = managed_language_dir(
+            language_id, self._lsp_managed_dir())
+        answer = self._prompt_for_confirmation(
+            f"Install {install_spec.server_name} "
+            f"({install_spec.source_label}) into {dest}? "
+            f"Runs {install_spec.method_label}. (y/n)")
+        if answer is True:
+            self._start_lsp_install(language_id)
+        elif answer is False:
+            # 断ったら二度と聞かない (永続記録)。
+            declined = sorted(
+                self._lsp_install_declined() | {language_id})
+            self.config["lsp_install_declined"] = declined
+            self._update_and_save_user_config(
+                {"lsp_install_declined": declined})
+            self.set_status(
+                f"LSP: will not ask again for "
+                f"{LANGUAGE_REGISTRY[language_id].display_name}. "
+                f"Run :lsp install {language_id} to install later.",
+                timeout=5)
+        # Esc (None) は今回だけ見送り。次回セッションでまた聞く。
+        return True
+
+    def _start_lsp_install(self, language_id):
+        """管理サーバーをバックグラウンドで入れる。開始したら True。"""
+        installing = getattr(self, "_lsp_installing", None)
+        if installing is None:
+            installing = self._lsp_installing = set()
+        if language_id in installing:
+            self.set_status(
+                f"LSP: {MANAGED_INSTALLERS[language_id].server_name} "
+                "install already running.", timeout=3)
+            return False
+        installing.add(language_id)
+        events = getattr(self, "_lsp_install_events", None)
+        if events is None:
+            events = self._lsp_install_events = queue_module.Queue()
+        managed_dir = self._lsp_managed_dir()
+        server_name = MANAGED_INSTALLERS[language_id].server_name
+
+        def work():
+            try:
+                path = install_managed_server(
+                    language_id, base_dir=managed_dir,
+                    progress=lambda stage: events.put(
+                        ("progress", language_id, stage)))
+                events.put(("done", language_id, path))
+            except ManagedInstallError as e:
+                events.put(("error", language_id, str(e)))
+            except Exception as e:  # 導入失敗でエディタを落とさない
+                events.put(("error", language_id, str(e)))
+
+        threading.Thread(target=work, daemon=True,
+                         name="caffee-lsp-install").start()
+        self.set_status(
+            f"LSP: installing {server_name} in the background...",
+            timeout=5)
+        return True
+
+    def _poll_lsp_install_events(self):
+        """インストール進捗/完了をステータスへ反映。再描画が要れば True。"""
+        events = getattr(self, "_lsp_install_events", None)
+        if events is None:
+            return False
+        redraw = False
+        while True:
+            try:
+                kind, language_id, detail = events.get_nowait()
+            except queue_module.Empty:
+                break
+            redraw = True
+            server_name = MANAGED_INSTALLERS[language_id].server_name
+            if kind == "progress":
+                if not self._status_busy():
+                    self.set_status(
+                        f"LSP: installing {server_name} "
+                        f"({detail})...", timeout=5)
+            elif kind == "done":
+                self._lsp_installing.discard(language_id)
+                # 開いている該当言語ドキュメントで即有効化する。
+                manager = getattr(self, "_lsp", None)
+                if manager is not None:
+                    manager.reset_language(language_id)
+                for tab in getattr(self, "tabs", []) or []:
+                    spec = language_for_filename(tab.filename)
+                    if spec is not None and spec.id == language_id:
+                        self._lsp_synced.pop(
+                            os.path.abspath(tab.filename), None)
+                        if getattr(tab, "_lsp_diagnostics_active",
+                                   False):
+                            tab.diagnostics = []
+                            tab._lsp_diagnostics_active = False
+                            tab._auto_lint_done_snapshot = None
+                for key in list(
+                        getattr(self, "_lsp_reason_shown", {})):
+                    if key[0] == language_id:
+                        del self._lsp_reason_shown[key]
+                self.set_status(
+                    f"LSP: {server_name} installed. "
+                    "It is active now.", timeout=5)
+            else:  # error
+                self._lsp_installing.discard(language_id)
+                self.set_status(
+                    f"LSP: {server_name} install failed: {detail} "
+                    f"(retry with :lsp install {language_id})",
+                    timeout=8)
+        return redraw
 
     def _lsp_client_for(self, tab):
         manager = getattr(self, "_lsp", None)
@@ -10274,16 +10478,16 @@ class Editor(EditorDrawMixin):
 
         UIをブロックしない。再描画が要れば True。
         """
+        redraw = self._poll_lsp_install_events()
         manager = getattr(self, "_lsp", None)
         if manager is None or not manager.enabled:
-            return False
+            return redraw
         tabs = getattr(self, "tabs", []) or []
         lsp_tabs = [t for t in tabs
                     if is_lsp_filename(t.filename)
                     and not getattr(t, "read_only", False)]
         if not lsp_tabs and not manager.clients:
-            return False
-        redraw = False
+            return redraw
         # 開いている対象タブと同期する (閉じたものは didClose)。
         # 言語・ルートごとの振り分けはマネージャ側。
         desired_paths = set()
@@ -10304,6 +10508,9 @@ class Editor(EditorDrawMixin):
                 del self._lsp_synced[path]
         for event in manager.poll():
             redraw = self._lsp_apply_event(event) or redraw
+        # サーバーが無い言語は初回だけ導入確認を出す
+        if self._maybe_lsp_install_prompt():
+            redraw = True
         # 状態表示の変化と、使えない理由の言語単位・一度だけの通知
         status_key = tuple(
             (c.language, c.root_path, c.status_text, c.reason)
@@ -10315,7 +10522,9 @@ class Editor(EditorDrawMixin):
             if tabs else None
         if current_client is not None \
                 and current_client.state in ("unavailable", "failed") \
-                and current_client.reason:
+                and current_client.reason \
+                and self._lsp_install_prompt_language(
+                    self.current_tab) is None:
             shown_key = (current_client.language,
                          current_client.root_path)
             if self._lsp_reason_shown.get(shown_key) != \
@@ -10609,8 +10818,78 @@ class Editor(EditorDrawMixin):
         if sent:
             self.set_status("LSP: hover...", timeout=3)
 
+    def _command_lsp_install(self, action, args):
+        """:lsp install/uninstall [python|go]。管理サーバーの手動導入/削除。
+
+        言語省略時は現在のファイルの言語。断った後・失敗後でも
+        明示的に入れ直せる。uninstall は管理フォルダだけ消し、
+        PATH 上の既存サーバーには触らない。
+        """
+        aliases = {"python": "python", "py": "python", "go": "go"}
+        if len(args) > 1:
+            self.set_status(
+                f"Usage: lsp {action} [python|go]", timeout=3)
+            return
+        if args:
+            language_id = aliases.get(args[0].lower())
+            if language_id is None:
+                self.set_status(
+                    f"Usage: lsp {action} [python|go]", timeout=3)
+                return
+        else:
+            spec = language_for_filename(self.filename)
+            if spec is None or spec.id not in MANAGED_INSTALLERS:
+                self.set_status(
+                    f"Usage: lsp {action} [python|go] "
+                    "(or open a Python/Go file)", timeout=4)
+                return
+            language_id = spec.id
+        server_name = MANAGED_INSTALLERS[language_id].server_name
+        if action == "install":
+            # 明示実行なので、断った記録があっても入れる。
+            # 記録自体は残す (確認を再開しないため)。
+            self._start_lsp_install(language_id)
+            return
+        if language_id in getattr(self, "_lsp_installing", set()):
+            self.set_status(
+                f"LSP: {server_name} install is running; "
+                "wait for it to finish.", timeout=4)
+            return
+        try:
+            removed = uninstall_managed_server(
+                language_id, base_dir=self._lsp_managed_dir())
+        except OSError as e:
+            self.set_status(
+                f"LSP: could not remove managed {server_name}: {e}",
+                timeout=5)
+            return
+        if not removed:
+            self.set_status(
+                f"LSP: no managed {server_name} installed "
+                f"({managed_language_dir(language_id, self._lsp_managed_dir())}).",
+                timeout=4)
+            return
+        manager = getattr(self, "_lsp", None)
+        if manager is not None:
+            manager.reset_language(language_id)
+        for tab in getattr(self, "tabs", []) or []:
+            spec = language_for_filename(tab.filename)
+            if spec is not None and spec.id == language_id:
+                self._lsp_synced.pop(
+                    os.path.abspath(tab.filename), None)
+                if getattr(tab, "_lsp_diagnostics_active", False):
+                    tab.diagnostics = []
+                    tab._lsp_diagnostics_active = False
+                    tab._auto_lint_done_snapshot = None
+        self.set_status(
+            f"LSP: managed {server_name} removed.", timeout=4)
+
     def _command_lsp(self, *args):
-        if self._reject_extra_args(args, "lsp"):
+        if args and args[0] in ("install", "uninstall"):
+            self._command_lsp_install(args[0], args[1:])
+            return
+        if self._reject_extra_args(
+                args, "lsp [install|uninstall [python|go]]"):
             return
         manager = getattr(self, "_lsp", None)
         if manager is None:
@@ -10653,7 +10932,8 @@ class Editor(EditorDrawMixin):
             self.set_status(
                 f"LSP off ({client.spec.display_name}): "
                 f"{client.reason or client.state} "
-                "(setting.json: lsp_enabled / lsp_command)" + suffix,
+                f"(:lsp install {client.language} to install, "
+                "setting.json: lsp_enabled / lsp_command)" + suffix,
                 timeout=5)
 
     # --- マクロ記録 ---

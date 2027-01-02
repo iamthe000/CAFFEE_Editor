@@ -1,7 +1,7 @@
 # caffee.py と caffee_draw.py で共有する定数
 
 EDITOR_NAME = "CAFFEE"
-VERSION = "2.16.0b2"
+VERSION = "2.16.0b3"
 
 # --- デフォルトのキーバインディング定義 ---
 DEFAULT_KEYBINDINGS = {
