@@ -12,6 +12,7 @@ from caffee_constants import DEFAULT_KEYBINDINGS, EDITOR_NAME, VERSION
 from caffee_external import (
     diagnostic_inline_text, diagnostic_span, diagnostics_by_line)
 from caffee_files import shorten_home_path
+from caffee_multicursor import cursor_selection, rect_cursors
 from caffee_text import (
     char_display_width,
     cluster_display_width,
@@ -610,6 +611,8 @@ class EditorDrawMixin:
         # 選択・検索ハイライトはアクティブペインだけ
         # (非アクティブペインはカーソル位置の表示に留める)
         sel_range = None
+        extra_sel_ranges = []
+        extra_cursors = []
         if is_active_pane and view.get("mark_pos"):
             def _clamp(pos):
                 y = max(0, min(pos[0], len(buffer) - 1)) if len(buffer) else 0
@@ -617,6 +620,31 @@ class EditorDrawMixin:
                 return (y, x)
             sel_range = tuple(sorted(
                 [_clamp(view["mark_pos"]), _clamp((cursor_y, cursor_x))]))
+        if is_active_pane and len(buffer):
+            # マルチカーソル副カーソル / 矩形選択の各行
+            _tab_w = self.config.get("tab_width", 4)
+            if not isinstance(_tab_w, int) or _tab_w < 1:
+                _tab_w = 4
+            _rect = view.get("rect_anchor")
+            if _rect is not None:
+                _head_col = display_width_between(
+                    buffer[cursor_y], 0, cursor_x, _tab_w)
+                _cursors, _primary = rect_cursors(
+                    buffer.lines, _rect[0], _rect[1],
+                    cursor_y, _head_col, tab_width=_tab_w)
+                for _i, _cursor in enumerate(_cursors):
+                    _sel = cursor_selection(_cursor)
+                    if _sel and _sel[0] != _sel[1]:
+                        extra_sel_ranges.append(_sel)
+                    if _i != _primary:
+                        extra_cursors.append(
+                            (_cursor[0], _cursor[1]))
+            else:
+                for _cursor in view.get("multi_cursors") or []:
+                    _sel = cursor_selection(_cursor)
+                    if _sel and _sel[0] != _sel[1]:
+                        extra_sel_ranges.append(_sel)
+                    extra_cursors.append((_cursor[0], _cursor[1]))
         # 検索ハイライトは表示中の行分だけ集める (全件走査しない)。
         # 古い結果は search_results プロパティ側で無効化済み。
         search_by_line = {}
@@ -759,8 +787,9 @@ class EditorDrawMixin:
                     for j in range(max(s0, col_offset),
                                    min(e0, len(line_attrs))):
                         line_attrs[j] = hl
-                if sel_range:
-                    (sy, sx), (ey, ex) = sel_range
+                for _range in ([sel_range] if sel_range else []) \
+                        + extra_sel_ranges:
+                    (sy, sx), (ey, ex) = _range
                     if sy <= file_line_idx <= ey:
                         lo = sx if file_line_idx == sy else 0
                         hi = ex if file_line_idx == ey else len(line_attrs)
@@ -860,6 +889,35 @@ class EditorDrawMixin:
                         ch = " "
                     self.safe_addstr(screen_y, screen_x, ch,
                                      curses.A_REVERSE)
+
+        if is_active_pane and extra_cursors and len(buffer):
+            # 副カーソルを反転ブロックで示す (主カーソルは端末カーソル)
+            _tab_w = self.config.get("tab_width", 4)
+            if not isinstance(_tab_w, int) or _tab_w < 1:
+                _tab_w = 4
+            for _cy, _cx in extra_cursors:
+                if not (0 <= _cy < len(buffer)):
+                    continue
+                _screen_y = edit_y + _cy - scroll_offset
+                if not (edit_y <= _screen_y < edit_y + edit_h):
+                    continue
+                _line = buffer[_cy]
+                _clamped_x = max(0, min(_cx, len(_line)))
+                if _clamped_x < col_offset:
+                    continue
+                _screen_x = edit_x + linenum_width + \
+                    display_width_between(
+                        _line, col_offset, _clamped_x, _tab_w)
+                if _cx > len(_line):
+                    _screen_x += _cx - len(_line)
+                if _screen_x >= edit_x + edit_w:
+                    continue
+                _ch = _line[_clamped_x] \
+                    if _clamped_x < len(_line) else " "
+                if _ch == "\t" or cluster_display_width(_ch) != 1:
+                    _ch = " "
+                self.safe_addstr(_screen_y, _screen_x, _ch,
+                                 curses.A_REVERSE)
 
     def draw_search_ui(self):
         """Draws the search/replace UI at the bottom of the screen."""
@@ -1075,6 +1133,13 @@ class EditorDrawMixin:
                     cursor_diags[0]) + extra
 
         pos_info = f" {self.cursor_y + 1}:{self.cursor_x + 1} "
+        _tab = getattr(self, "current_tab", None)
+        if getattr(_tab, "rect_anchor", None) is not None:
+            _rows = abs(self.cursor_y - _tab.rect_anchor[0]) + 1
+            pos_info = f" RECT:{_rows} " + pos_info
+        elif getattr(_tab, "multi_cursors", None):
+            pos_info = f" MC:{len(_tab.multi_cursors) + 1} " \
+                + pos_info
         _lsp = getattr(self, "_lsp", None)
         if _lsp is not None and _lsp.enabled:
             from caffee_lsp import is_lsp_filename
