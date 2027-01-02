@@ -37,14 +37,12 @@ import threading
 import queue as queue_module
 
 from caffee_text import (
-    char_display_width,
     cluster_display_width,
     grapheme_clusters,
     split_incomplete_ansi,
     display_column_to_index,
     display_width_between,
     format_csv_to_table,
-    get_char_width,
     get_string_display_width,
     human_readable_size,
     slice_to_width,
@@ -54,16 +52,13 @@ from caffee_text import (
     join_content,
     snap_to_cluster_boundary,
     split_clipboard_lines,
-    split_content,
     split_content_detailed,
     word_left_index,
     word_right_index,
 )
-from caffee_constants import DEFAULT_KEYBINDINGS, EDITOR_NAME, VERSION
+from caffee_constants import DEFAULT_KEYBINDINGS, VERSION
 from caffee_draw import (
     EditorDrawMixin,
-    syntax_display_name,
-    layout_tab_bar,
     split_pane_rects,
     find_current_symbol,
     start_screen_layout,
@@ -87,15 +82,14 @@ from caffee_files import (
     OPENALL_MAX_FILES,
     OPENALL_MAX_TOTAL_SIZE,
     collect_openall_candidates,
-    collect_openall_files,
     is_openall_excluded_root,
     is_secret_filename,
     openall_file_ok,
     parse_openall_command,
     unique_backup_name,
-    shorten_home_path,
     explorer_name_matches,
     sort_explorer_items,
+    write_file_bytes,
 )
 from caffee_search import (
     REPLACE_ALL_MATCH_LIMIT,
@@ -103,13 +97,10 @@ from caffee_search import (
     SEARCH_MATCH_LIMIT,
     SEARCH_TIMEOUT_SEC,
     SearchTimeout,
-    add_search_history,
     compile_search_pattern,
     expand_replacement,
-    find_all_matches,
     find_all_matches_limited,
     grep_search,
-    load_search_history,
     load_search_history_entries,
     add_search_history_entry,
     normalize_search_history_entry,
@@ -123,14 +114,11 @@ from caffee_search import (
 )
 from caffee_snippets import (
     snippet_language_for_filename,
-    SNIPPET_LANGUAGE_BY_EXT,
-    expand_snippet,
     expand_snippet_detailed,
     find_snippet_trigger,
     get_snippets,
 )
 from caffee_state import (
-    add_recent_file,
     add_recent_files,
     load_recent_files,
     clamp_config_value,
@@ -151,10 +139,12 @@ from caffee_external import (
     DEFAULT_FORMATTERS, DEFAULT_LINTERS, command_for,
     diagnostic_inline_text, diagnostics_signature,
     normalize_auto_lint_interval, run_formatter, run_linter)
-from caffee_keybindings import key_event_matches, resolve_keybindings
+from caffee_keybindings import (
+    default_key_suppressed, is_remapped, key_event_matches,
+    resolve_keybindings)
 from caffee_lsp import (
     LANGUAGE_REGISTRY, MANAGED_INSTALLERS, LspManager,
-    ManagedInstallError, find_managed_server,
+    ManagedInstallError,
     install_managed_server, is_lsp_filename,
     language_for_filename, managed_language_dir,
     normalize_lsp_command, plan_workspace_edit, server_available,
@@ -1939,11 +1929,12 @@ class KeybindingSettingsManager:
         displayed = self.config.get("displayed_keybindings", [])
         
         # DEFAULT_KEYBINDINGS のキーの順序を保持するために sorted を使う
+        custom = self.config.get("keybindings", {}) or {}
         for key_id in sorted(DEFAULT_KEYBINDINGS.keys()):
             binding = DEFAULT_KEYBINDINGS[key_id]
             self.items.append({
                 "id": key_id,
-                "key": binding["key"],
+                "key": custom.get(key_id) or binding["key"],
                 "label": binding["label"],
                 "enabled": key_id in displayed
             })
@@ -2042,6 +2033,7 @@ class SettingsManager:
             # dict/list 項目は設定画面では編集できない (setting.jsonで編集)
             if key in ["colors", "displayed_keybindings",
                        "snippets", "templates",
+                       "formatters", "linters", "keybindings",
                        "lsp_install_declined"]: continue
             self.items.append({"key": key, "value": value, "type": "setting"})
 
@@ -2065,6 +2057,8 @@ class SettingsManager:
         if any(k not in keys for k in self.config
                if k not in ("colors", "displayed_keybindings",
                             "snippets", "templates",
+                            "formatters", "linters",
+                            "keybindings",
                             "lsp_install_declined")):
             self.refresh_list()
             return
@@ -8952,7 +8946,8 @@ class Editor(EditorDrawMixin):
         _format_warning = None
         if self.config.get("format_on_save", False):
             _cmd = command_for(self.config.get("formatters", {}),
-                               filename, defaults=DEFAULT_FORMATTERS)
+                               filename, self._syntax_name(filename),
+                               defaults=DEFAULT_FORMATTERS)
             if _cmd and "{filename}" in _cmd:
                 _format_file_mode = _cmd  # 保存後に実行して読み直す
             elif _cmd:
@@ -9025,66 +9020,7 @@ class Editor(EditorDrawMixin):
                     backup_warning = f"Backup warning: {e}"
 
             content = _encoded
-            save_warning = None
-            if hard_linked:
-                # ハードリンクは同じ inode へ直接書いて維持する
-                # (tmp + replace だとリンクが切れて他方が旧内容のまま)。
-                # 原子性は失われるが、リンク維持を優先する。
-                with open(write_path, 'wb') as f:
-                    f.write(content)
-                    f.flush()
-                    try: os.fsync(f.fileno())
-                    except OSError: pass
-            else:
-                directory = os.path.dirname(os.path.abspath(write_path))
-                try:
-                    fd, tmp_name = tempfile.mkstemp(
-                        dir=directory, prefix=".caffee-", suffix=".tmp")
-                except OSError as mk_err:
-                    # 親ディレクトリが読み取り専用でも、ファイル自体が
-                    # 書けるなら直接上書きで保存する (原子性は失われる
-                    # ので理由をステータスに明示する)。新規作成は
-                    # できないので、理由を添えて失敗させる。
-                    if orig_mode is None \
-                            or not os.access(write_path, os.W_OK):
-                        raise OSError(
-                            f"cannot create a temporary file in "
-                            f"{directory} (directory is not writable?): "
-                            f"{mk_err}") from mk_err
-                    with open(write_path, 'wb') as f:
-                        f.write(content)
-                        f.flush()
-                        try: os.fsync(f.fileno())
-                        except OSError: pass
-                    save_warning = (
-                        f"saved in place because the directory is "
-                        f"not writable ({mk_err})")
-                else:
-                    try:
-                        with os.fdopen(fd, 'wb') as f:
-                            f.write(content)
-                            f.flush()
-                            try: os.fsync(f.fileno())
-                            except OSError: pass
-                        if orig_mode is not None:
-                            try: os.chmod(tmp_name, orig_mode)
-                            except OSError: pass
-                        else:
-                            # mkstemp は 0600。新規ファイルは通常の
-                            # open と同じく umask 相当 (0666 & ~umask)
-                            # にする
-                            try:
-                                current_umask = os.umask(0)
-                                os.umask(current_umask)
-                                os.chmod(tmp_name,
-                                         0o666 & ~current_umask)
-                            except OSError:
-                                pass
-                        os.replace(tmp_name, write_path)
-                    except BaseException:
-                        try: os.remove(tmp_name)
-                        except OSError: pass
-                        raise
+            save_warning = write_file_bytes(write_path, content)
 
             self.filename = filename
             if _format_file_mode:
@@ -10051,9 +9987,35 @@ class Editor(EditorDrawMixin):
             cursor[1], len(lines[self.cursor_y])))
         return True
 
-    def _syntax_name(self):
+    def _syntax_name(self, filename=None):
+        """formatters/linters の言語キー用の言語名を返す。
+
+        syntax_rules の辞書自体には言語名が入っていないので、
+        ファイル名から逆引きする (プラグイン登録ルールも対象)。
+        """
         rules = self.current_syntax_rules or {}
-        return rules.get("name") or rules.get("language")
+        name = rules.get("name") or rules.get("language")
+        if name:
+            return name
+        filename = filename or self.filename
+        if not filename:
+            return None
+        base = os.path.basename(filename)
+        by_name = {
+            "Makefile": "makefile", "makefile": "makefile",
+            "GNUmakefile": "makefile",
+            ".bashrc": "shell", ".zshrc": "shell",
+            ".bash_profile": "shell", ".zprofile": "shell",
+        }
+        if base in by_name:
+            return by_name[base]
+        ext = os.path.splitext(filename)[1].lower()
+        for lang, lang_rules in (
+                getattr(self, "syntax_rules", None)
+                or DEFAULT_SYNTAX_RULES).items():
+            if ext in lang_rules.get("extensions", []):
+                return lang
+        return None
 
     def _command_format(self, *args):
         if self._reject_extra_args(args, "format"):
@@ -10220,7 +10182,8 @@ class Editor(EditorDrawMixin):
         if now - getattr(self, "_auto_lint_last_check", 0.0) < interval:
             return redraw
         command = command_for(self.config.get("linters", {}),
-                              tab.filename, self._syntax_name(),
+                              tab.filename,
+                              self._syntax_name(tab.filename),
                               defaults=DEFAULT_LINTERS)
         if not command:
             return redraw
@@ -10822,7 +10785,8 @@ class Editor(EditorDrawMixin):
                 continue
             start_py = utf16_to_py_index(lines[start_line], start_col)
             end_py = utf16_to_py_index(lines[end_line], end_col)
-            new_lines = edit["new_text"].split("\n")
+            new_lines = edit["new_text"].replace(
+                "\r\n", "\n").replace("\r", "\n").split("\n")
             merged = ([lines[start_line][:start_py] + new_lines[0]]
                       + new_lines[1:-1]
                       + [new_lines[-1] + lines[end_line][end_py:]]
@@ -11289,10 +11253,9 @@ class Editor(EditorDrawMixin):
                     endings)
                 try:
                     raw = encode_text(text, encoding, bom)
-                    tmp_path = path + ".caffee-edit-tmp"
-                    with open(tmp_path, "wb") as f:
-                        f.write(raw)
-                    os.replace(tmp_path, path)
+                    # 通常保存と同じ経路 (権限・symlink・
+                    # hardlink を壊さない)
+                    write_file_bytes(path, raw)
                 except (OSError, UnicodeEncodeError) as e:
                     return False, (
                         f"failed writing {path}: {e} "
@@ -12023,7 +11986,8 @@ class Editor(EditorDrawMixin):
         return True
 
     def _dispatch_custom_keybinding(self, key_code=None,
-                                    char_input=None, alt_char=None):
+                                    char_input=None, alt_char=None,
+                                    shift_fkey=None):
         """設定で割り当て直したキーがあれば実行して True。"""
         bindings = getattr(self, "_custom_keybindings", None) or {}
         if not bindings or self.active_pane != 'editor':
@@ -12032,12 +11996,35 @@ class Editor(EditorDrawMixin):
         if isinstance(key_code, int) and \
                 curses.KEY_F1 <= key_code <= curses.KEY_F12:
             fkey = key_code - curses.KEY_F1 + 1
+        elif isinstance(key_code, int) and \
+                curses.KEY_F1 + 12 <= key_code <= curses.KEY_F1 + 23:
+            # ncurses は Shift+F1〜F12 を F13〜F24 として渡す
+            shift_fkey = key_code - curses.KEY_F1 - 11
         for action, parsed in bindings.items():
             if key_event_matches(parsed, key_code=key_code,
                                  char_input=char_input,
-                                 alt_char=alt_char, fkey=fkey):
+                                 alt_char=alt_char, fkey=fkey,
+                                 shift_fkey=shift_fkey):
                 return self._run_keybinding_action(action)
         return False
+
+    def _default_key_suppressed(self, key_code=None,
+                                char_input=None, alt_char=None,
+                                shift_fkey=None):
+        """移動済みアクションの既定キーなら True (実行しない)。"""
+        bindings = getattr(self, "_custom_keybindings", None) or {}
+        if not bindings:
+            return False
+        fkey = None
+        if isinstance(key_code, int) and \
+                curses.KEY_F1 <= key_code <= curses.KEY_F12:
+            fkey = key_code - curses.KEY_F1 + 1
+        elif isinstance(key_code, int) and \
+                curses.KEY_F1 + 12 <= key_code <= curses.KEY_F1 + 23:
+            shift_fkey = key_code - curses.KEY_F1 - 11
+        return default_key_suppressed(
+            bindings, key_code=key_code, char_input=char_input,
+            alt_char=alt_char, fkey=fkey, shift_fkey=shift_fkey)
 
     def quit_editor(self):
         """エディタ全体を終了する。終了したら True、中止なら False。
@@ -13458,15 +13445,27 @@ class Editor(EditorDrawMixin):
         if char == "|":
             self.switch_split_pane()
             return True
-        if char in ("x", "X"):
+        # 終了だけは Vim normal でも効く従来動作を保つ。
+        # ただし quit_editor を移動した場合は既定の Alt+X を
+        # 無効化し、移動先キーで終了する
+        bindings = getattr(self, "_custom_keybindings", None) or {}
+        if char in ("x", "X") and not is_remapped(
+                bindings, "quit_editor"):
             # Ctrl+X (タブを閉じる) に対して Alt+X はエディタ終了
             self.quit_editor()
             return True
         if getattr(self, "vim_mode", False) \
                 and getattr(self, "vim_state", "insert") != 'insert':
+            # Vim normal でも終了の移動先だけは受け付ける
+            if is_remapped(bindings, "quit_editor") and \
+                    key_event_matches(
+                        bindings.get("quit_editor"), alt_char=char):
+                self.quit_editor()
             return True
         if self._dispatch_custom_keybinding(alt_char=char):
             return True
+        if self._default_key_suppressed(alt_char=char):
+            return True  # 移動済みアクションの既定キーは無効
         if char in ("a", "A", "\r", "\n"):
             # Alt+A が主キー。Alt+Enter は端末に全画面切替等で
             # 取られることがあるため別名として残すだけ
@@ -13524,16 +13523,22 @@ class Editor(EditorDrawMixin):
             self._terminal_write("\x1b" + seq)
             return True
         if seq == "[24;2~":
-            # Shift+F12: 参照検索
+            # Shift+F12: 参照検索 (移動されていれば既定は無効)
             if self.active_pane == 'editor' \
                     and not getattr(self, "search_mode", False):
-                self._command_references()
+                if self._dispatch_custom_keybinding(shift_fkey=12):
+                    return True
+                if not self._default_key_suppressed(shift_fkey=12):
+                    self._command_references()
             return True
         fkey = self._csi_fkey(seq)
         if fkey is not None:
             if self.active_pane == 'editor' \
                     and not getattr(self, "search_mode", False):
                 if self._dispatch_custom_keybinding(
+                        key_code=curses.KEY_F1 + fkey - 1):
+                    return True
+                if self._default_key_suppressed(
                         key_code=curses.KEY_F1 + fkey - 1):
                     return True
                 if fkey == 12:
@@ -14698,23 +14703,31 @@ class Editor(EditorDrawMixin):
                 and key_code in (CTRL_V, CTRL_T):
             # Vim normal では貼り付け/テンプレート挿入で本文を変えない
             return None
+        bindings = getattr(self, "_custom_keybindings", None) or {}
         if key_code == CTRL_F and pane in (
                 'editor', 'explorer', 'full_screen_explorer'):
-            return 'explorer'
+            return None if is_remapped(bindings, 'explorer') \
+                else 'explorer'
         if key_code == CTRL_N and pane in ('editor', 'terminal'):
-            return 'terminal'
+            return None if is_remapped(bindings, 'terminal') \
+                else 'terminal'
         if pane != 'editor':
             return None
         if key_code == CTRL_BACKSLASH or key_code == getattr(
                 curses, "KEY_F6", -999):
-            return 'split_pane'
-        return {
+            # F6 は split_pane の別名。移動時は両方無効
+            return None if is_remapped(bindings, 'split_pane') \
+                else 'split_pane'
+        action = {
             CTRL_T: 'template',
             CTRL_B: 'build',
             CTRL_S: 'new_tab',
             CTRL_V: 'paste',
             CTRL_L: 'next_tab',
         }.get(key_code)
+        if action and is_remapped(bindings, action):
+            return None
+        return action
 
     def main_loop(self):
         # アイドル時は再描画しない (キー/ターミナル出力/状態変化があった時だけ)
@@ -14910,6 +14923,13 @@ class Editor(EditorDrawMixin):
 
             if self.active_pane == 'editor' and not self.search_mode \
                     and self._dispatch_custom_keybinding(
+                        key_code if key_code != -1 else None,
+                        char_input):
+                continue
+
+            # 移動済みアクションの既定キーは無効 (追加ではなく置き換え)
+            if self.active_pane == 'editor' and not self.search_mode \
+                    and self._default_key_suppressed(
                         key_code if key_code != -1 else None,
                         char_input):
                 continue

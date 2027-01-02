@@ -1,47 +1,53 @@
 """設定ファイルでのキーバインド変更。
 
 setting.json の "keybindings": {"save": "^S", "quit_editor": "M-q"}
-のように、アクション名 → キー表記で上書きする。
-キー表記: ^X / Ctrl+X、M-x / Alt+x、F1〜F12、単一文字。
+のように、アクション名 → キー表記で割り当てを移動する。
+指定したアクションの既定キーは無効になる (追加ではなく置き換え)。
+キー表記: ^X / Ctrl+X、M-x / Alt+x、F1〜F12、S-F12 / Shift+F12、
+単一文字。
 """
 import re
 
-# アクション名 → 既定キーコード (caffee.py の CTRL_* と同じ値)
-DEFAULT_ACTION_KEYS = {
-    "close_tab": 24,       # ^X
-    "quit_editor": None,   # M-X (Alt)
-    "new_start": 19,       # ^S
-    "next_tab": 12,        # ^L
-    "save": 15,            # ^O
-    "cut": 11,             # ^K
-    "paste": 22,           # ^V
-    "search": 23,          # ^W
-    "undo": 26,            # ^Z
-    "redo": 18,            # ^R
-    "copy": 3,             # ^C
-    "build": 2,            # ^B
-    "mark": 30,            # ^6
-    "select_all": 1,       # ^A
-    "goto": 7,             # ^G
-    "delete_line": 25,     # ^Y
-    "comment": 31,         # ^/
-    "explorer": 6,         # ^F
-    "terminal": 14,        # ^N
-    "line_home": 17,       # ^Q
-    "line_end": 5,         # ^E
-    "command": 16,         # ^P
-    "diff": 4,             # ^D
-    "template": 20,        # ^T
-    "relative_linenum": 21,  # ^U
-    "split_pane": 28,      # ^\
-    "lsp_definition": None,  # F12
-    "lsp_hover": None,       # M-h (Alt)
-    "lsp_rename": None,      # F2
-    "lsp_references": None,  # Shift+F12
-    "lsp_code_action": None, # M-a (Alt; Alt+Enter alias)
-    "multicursor_next": None,  # M-n (Alt)
-    "multicursor_rect": None,  # M-r (Alt)
+# アクション名 → 既定キー表記 (caffee_constants.DEFAULT_KEYBINDINGS
+# の "key" と同じ表記。フッター表示と判定の両方で使う)
+DEFAULT_ACTION_SPECS = {
+    "close_tab": "^X",
+    "quit_editor": "M-X",
+    "new_start": "^S",
+    "next_tab": "^L",
+    "save": "^O",
+    "cut": "^K",
+    "paste": "^V",
+    "search": "^W",
+    "undo": "^Z",
+    "redo": "^R",
+    "copy": "^C",
+    "build": "^B",
+    "mark": "^6",
+    "select_all": "^A",
+    "goto": "^G",
+    "delete_line": "^Y",
+    "comment": "^/",
+    "explorer": "^F",
+    "terminal": "^N",
+    "line_home": "^Q",
+    "line_end": "^E",
+    "command": "^P",
+    "diff": "^D",
+    "template": "^T",
+    "relative_linenum": "^U",
+    "split_pane": "^\\",
+    "lsp_definition": "F12",
+    "lsp_hover": "M-h",
+    "lsp_rename": "F2",
+    "lsp_references": "S-F12",
+    "lsp_code_action": "M-a",
+    "multicursor_next": "M-n",
+    "multicursor_rect": "M-r",
 }
+
+# 旧名 (アクション名の一覧として使われていた)
+DEFAULT_ACTION_KEYS = DEFAULT_ACTION_SPECS
 
 _CTRL_SPECIALS = {"[": 27, "\\": 28, "]": 29, "^": 30, "_": 31,
                   "/": 31, "6": 30, " ": 0, "@": 0}
@@ -51,11 +57,16 @@ def parse_key_spec(spec):
     """キー表記を (kind, value) にする。解釈できなければ None。
 
     kind: "ctrl" (value=キーコード) / "alt" (value=1文字) /
-          "fkey" (value=1..12) / "char" (value=1文字)
+          "fkey" (value=1..12) / "sfkey" (Shift+Fキー) /
+          "char" (value=1文字)
     """
     if not isinstance(spec, str) or not spec.strip():
         return None
     text = spec.strip()
+    m = re.fullmatch(r"(?:S-|Shift\+)[Ff](\d{1,2})", text,
+                     re.IGNORECASE)
+    if m and 1 <= int(m.group(1)) <= 12:
+        return "sfkey", int(m.group(1))
     m = re.fullmatch(r"[Ff](\d{1,2})", text)
     if m and 1 <= int(m.group(1)) <= 12:
         return "fkey", int(m.group(1))
@@ -88,7 +99,7 @@ def resolve_keybindings(user_map):
     if not isinstance(user_map, dict):
         return out
     for action, spec in user_map.items():
-        if action not in DEFAULT_ACTION_KEYS:
+        if action not in DEFAULT_ACTION_SPECS:
             continue
         parsed = parse_key_spec(spec)
         if parsed is not None:
@@ -97,7 +108,7 @@ def resolve_keybindings(user_map):
 
 
 def key_event_matches(parsed, key_code=None, char_input=None,
-                      alt_char=None, fkey=None):
+                      alt_char=None, fkey=None, shift_fkey=None):
     """キーイベントが parsed に一致するか。"""
     if parsed is None:
         return False
@@ -105,9 +116,62 @@ def key_event_matches(parsed, key_code=None, char_input=None,
     if kind == "ctrl":
         return key_code == value
     if kind == "alt":
-        return alt_char is not None and alt_char == value
+        if alt_char is None:
+            return False
+        if len(value) == 1 and value.isalpha() \
+                and len(alt_char) == 1 and alt_char.isalpha():
+            return alt_char.lower() == value.lower()
+        return alt_char == value
     if kind == "fkey":
         return fkey == value
+    if kind == "sfkey":
+        return shift_fkey == value
     if kind == "char":
         return char_input == value
+    return False
+
+
+def default_parsed(action):
+    """アクションの既定キーを parse 済み形式で返す。"""
+    spec = DEFAULT_ACTION_SPECS.get(action)
+    return parse_key_spec(spec) if spec else None
+
+
+def is_remapped(bindings, action):
+    """action が既定と違うキーへ移動されているか。"""
+    if not bindings or action not in bindings:
+        return False
+    return bindings[action] != default_parsed(action)
+
+
+def default_key_suppressed(bindings, key_code=None,
+                           char_input=None, alt_char=None,
+                           fkey=None, shift_fkey=None):
+    """イベントが「移動済みアクションの既定キー」かどうか。
+
+    True なら既定動作を実行してはいけない。カスタムキー自体に
+    一致するイベントは抑制しない (そちらが実行される)。
+    Alt+Enter は lsp_code_action の別名なので、移動時は一緒に
+    無効化する。
+    """
+    if not bindings:
+        return False
+    for parsed in bindings.values():
+        if key_event_matches(parsed, key_code=key_code,
+                             char_input=char_input,
+                             alt_char=alt_char, fkey=fkey,
+                             shift_fkey=shift_fkey):
+            return False
+    for action in bindings:
+        if not is_remapped(bindings, action):
+            continue
+        if key_event_matches(default_parsed(action),
+                             key_code=key_code,
+                             char_input=char_input,
+                             alt_char=alt_char, fkey=fkey,
+                             shift_fkey=shift_fkey):
+            return True
+        if action == "lsp_code_action" \
+                and alt_char in ("\r", "\n"):
+            return True
     return False

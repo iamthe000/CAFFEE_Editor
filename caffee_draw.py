@@ -1063,7 +1063,9 @@ class EditorDrawMixin:
                 binding_info = DEFAULT_KEYBINDINGS.get(binding_id)
                 if not binding_info: continue
 
-                key_str = binding_info["key"]
+                custom = self.config.get("keybindings", {}) or {}
+                key_str = custom.get(binding_id) \
+                    or binding_info["key"]
                 label = binding_info["label"]
                 item_str = f"{key_str} {label}  "
                 if get_string_display_width(current_line_text) \

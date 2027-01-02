@@ -135,7 +135,9 @@ def _apply_edits(lines, edits):
     for (sy, sx), (ey, ex), text in sorted(
             edits, key=lambda e: e[0], reverse=True):
         prefix = new_lines[sy][:sx]
-        if sx > len(new_lines[sy]):
+        if text and sx > len(new_lines[sy]):
+            # 空白埋めは入力時のみ。削除 (text="") で短い行に
+            # 空白が増えてはいけない
             prefix += " " * (sx - len(new_lines[sy]))
         suffix = new_lines[ey][ex:] if ex <= len(new_lines[ey]) \
             else ""
@@ -226,7 +228,9 @@ def delete_forward(lines, cursors, primary_index=0):
             edits.append((sel[0], sel[1], ""))
         elif x < len(lines[y]):
             edits.append(((y, x), (y, x + 1), ""))
-        elif y + 1 < len(lines):
+        elif x == len(lines[y]) and y + 1 < len(lines):
+            # 行末ちょうどなら行結合。矩形選択で短い行の行末を
+            # 超えたカーソル (x > 行長) では結合しない
             edits.append(((y, x), (y + 1, 0), ""))
         else:
             edits.append(((y, x), (y, x), ""))
@@ -395,7 +399,25 @@ def add_cursor_vertical(lines, cursors, primary_index, direction,
     return normalized, new_primary, True
 
 
-_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+# 英数字、ひらがな、カタカナ、漢字はそれぞれ別の単語として扱う
+# (「これはテストです」全体が1単語にならないように)
+_WORD_RE = re.compile(
+    r"[A-Za-z0-9_]+"
+    r"|[\u3040-\u309f]+"
+    r"|[\u30a0-\u30ff\uff66-\uff9f]+"
+    r"|[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+
+
+def _word_class_pattern(ch):
+    """ch と同じ文字種1文字にマッチする正規表現を返す。"""
+    code = ord(ch)
+    if ch.isascii() and (ch.isalnum() or ch == "_"):
+        return r"[A-Za-z0-9_]"
+    if 0x3040 <= code <= 0x309F:
+        return r"[\u3040-\u309f]"
+    if 0x30A0 <= code <= 0x30FF or 0xFF66 <= code <= 0xFF9F:
+        return r"[\u30a0-\u30ff\uff66-\uff9f]"
+    return r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"
 
 
 def word_range_at(line, x):
@@ -447,9 +469,16 @@ def select_next_occurrence(lines, cursors, primary_index=0):
             selected_ranges.add(other)
             if other[1] > last_end:
                 last_end = other[1]
-    pattern = re.compile(
-        (r"\b" + re.escape(target) + r"\b") if whole_word
-        else re.escape(target))
+    if whole_word:
+        # \b は日本語の単語境界で効かないので、対象と同じ
+        # 文字種が前後に続いていないことを直接見る
+        # (「これはテストです」のテストも単語として拾う)
+        wc = _word_class_pattern(target[0])
+        pattern = re.compile(
+            "(?<!" + wc + ")" + re.escape(target)
+            + "(?!" + wc + ")")
+    else:
+        pattern = re.compile(re.escape(target))
     occurrences = []
     for y, line in enumerate(lines):
         for match in pattern.finditer(line):
