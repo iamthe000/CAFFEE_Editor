@@ -157,8 +157,13 @@ from caffee_lsp import (
     ManagedInstallError, find_managed_server,
     install_managed_server, is_lsp_filename,
     language_for_filename, managed_language_dir,
-    normalize_lsp_command, server_available,
+    normalize_lsp_command, plan_workspace_edit, server_available,
     uninstall_managed_server, utf16_to_py_index)
+from caffee_multicursor import (
+    add_cursor_vertical, cursor_selection, delete_backward,
+    delete_forward, insert_texts, make_cursor, move_cursors,
+    normalize_cursors, rect_cursors, select_next_occurrence,
+    selection_texts)
 from caffee_navigation import Bookmarks, JumpHistory
 from caffee_project import Gitignore, editorconfig_settings
 from caffee_transform import cleanup_on_save, transform_lines
@@ -3353,6 +3358,12 @@ class EditorTab:
         self.suggestion_active = False
         self.selected_suggestion_idx = 0
         self.suggestion_word_start = None # (y, x) 補完中の単語の開始位置
+        # マルチカーソル: 主カーソル (cursor_y/x + mark_pos) 以外の
+        # 副カーソル列 [(y, x, anchor_y, anchor_x, desired_col)]。
+        # 矩形選択中は rect_anchor = (開始行, 開始表示列) で、
+        # 主カーソルが矩形の head。各行カーソルは都度導出する。
+        self.multi_cursors = []
+        self.rect_anchor = None
 
     @property
     def newline(self):
@@ -3464,6 +3475,8 @@ class Editor(EditorDrawMixin):
             command_override=self.config.get("lsp_command", ""),
             root_path=os.getcwd(),
             managed_dir=self._lsp_managed_dir())
+        self._lsp.set_apply_edit_handler(
+            self._lsp_apply_edit_request)
 
         # AI API設定もプラグインより前に読む
         self.ai_api_config, ai_api_error = load_ai_api_config()
@@ -3709,6 +3722,12 @@ class Editor(EditorDrawMixin):
             'definition': self._command_definition,
             'def': self._command_definition,
             'hover': self._command_hover,
+            'rename': self._command_rename,
+            'references': self._command_references,
+            'refs': self._command_references,
+            'codeaction': self._command_code_action,
+            'multicursor': self._command_multicursor,
+            'mc': self._command_multicursor,
             'lsp': self._command_lsp,
             'record': self._command_record,
         }
@@ -5757,13 +5776,24 @@ class Editor(EditorDrawMixin):
         キャンセルを「n」と区別したい呼び出し側は None を見ること
         (単に `if not ...` で受ける側は従来どおり中止になる)。
         """
+        # LSP応答のような非同期イベントから呼ばれると、メイン
+        # ループの読み取りタイムアウト (100ms) が残っている
+        # ことがある。そのまま読むと無入力で即キャンセルに
+        # なるので、ブロッキング読みに切り替える
+        try:
+            self.stdscr.timeout(-1)
+        except (curses.error, AttributeError):
+            pass
         while True:
             self.set_status(prompt_msg, timeout=None)
             self.draw_ui()
             self.stdscr.refresh()
             try:
                 ch = self._get_wch()
-            except (curses.error, KeyboardInterrupt):
+            except curses.error:
+                # タイムアウト等はキャンセルではない。待ち続ける
+                continue
+            except KeyboardInterrupt:
                 self.set_status("")
                 return None
             if isinstance(ch, str) and len(ch) == 1:
@@ -7492,6 +7522,7 @@ class Editor(EditorDrawMixin):
         # (行だけでなく改行コード・末尾改行の違いも未保存扱い)
         self.modified = not self.current_tab.matches_saved()
         self.mark_pos = None
+        self._clear_multicursor()
         self.search_results = []
         self.active_search_idx = -1
 
@@ -8213,6 +8244,9 @@ class Editor(EditorDrawMixin):
         if getattr(self, "_snippet_selection", False) \
                 and self._snippet_replace_selection(char_input):
             return
+        if self._multi_active():
+            self._multi_insert_char(char_input)
+            return
         sel = self.get_selection_range()
         if sel and sel[0] != sel[1]:
             self.save_history()
@@ -8266,6 +8300,20 @@ class Editor(EditorDrawMixin):
         if getattr(self, "_snippet_selection", False) \
                 and self._snippet_replace_selection("\n"):
             return
+        if self._multi_active():
+            cursors, _primary, _rect = self._gather_cursors()
+            texts = []
+            for cursor in cursors:
+                indent = ""
+                if self.config.get("auto_indent", True) \
+                        and not is_burst:
+                    match = re.match(
+                        r'^(\s*)',
+                        self.buffer.lines[cursor[0]])
+                    indent = match.group(1) if match else ""
+                texts.append("\n" + indent)
+            self._multi_insert(texts)
+            return
         self._invalidate_transient_state(keep_mark=True)
         self.save_history()
         self._delete_selection_for_input()
@@ -8296,6 +8344,24 @@ class Editor(EditorDrawMixin):
             return
         tab_width = clamp_config_value(
             "tab_width", self._tab_width_value())
+        if self._multi_active():
+            # マルチカーソル中は各カーソルへタブ/空白を入れる
+            # (選択行インデントは単一カーソル時のみ)
+            cursors, _primary, _rect = self._gather_cursors()
+            texts = []
+            for cursor in cursors:
+                if self._use_soft_tabs():
+                    column = display_width_between(
+                        self.buffer.lines[cursor[0]], 0,
+                        min(cursor[1],
+                            len(self.buffer.lines[cursor[0]])),
+                        tab_width)
+                    texts.append(
+                        " " * (tab_width - (column % tab_width)))
+                else:
+                    texts.append("\t")
+            self._multi_insert(texts)
+            return
         sel = self.get_selection_range()
         if sel and sel[0] != sel[1] \
                 and not getattr(self, "_snippet_selection", False):
@@ -8346,6 +8412,19 @@ class Editor(EditorDrawMixin):
         self.modified = True
 
     def perform_copy(self):
+        if self._multi_active():
+            cursors, _primary, _rect = self._gather_cursors()
+            texts = selection_texts(self.buffer.lines, cursors)
+            if not any(texts):
+                self.set_status("No selection to copy.", timeout=3)
+                return
+            # 各カーソルの選択を改行で繋いでコピーする。貼り付け時
+            # にカーソル数と行数が合えば各カーソルへ配る。
+            self._update_clipboard(
+                "\n".join(texts).split("\n"), is_line=False)
+            self.set_status(
+                f"Copied {len(texts)} selection(s).", timeout=3)
+            return
         sel = self.get_selection_range()
         if not sel or sel[0] == sel[1]:
             self.set_status("No selection to copy.", timeout=3)
@@ -8370,6 +8449,42 @@ class Editor(EditorDrawMixin):
     def perform_cut(self):
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
+            return
+        if self._multi_active():
+            cursors, primary, _rect = self._gather_cursors()
+            texts = selection_texts(self.buffer.lines, cursors)
+            if any(texts):
+                self._update_clipboard(
+                    "\n".join(texts).split("\n"), is_line=False)
+                new_lines, new_cursors, new_primary = \
+                    insert_texts(
+                        self.buffer.lines, cursors, "",
+                        primary_index=primary)
+                self._multi_edit(
+                    new_lines, new_cursors, new_primary)
+                self.set_status(
+                    f"Cut {len(texts)} selection(s).", timeout=2)
+            else:
+                # 選択なしは各カーソルの行をカットする
+                rows = sorted({c[0] for c in cursors})
+                self._update_clipboard(
+                    [self.buffer.lines[y] for y in rows],
+                    is_line=True)
+                self._clear_snippet_session()
+                self._clear_suggestions()
+                self.save_history()
+                remaining = [
+                    line for y, line
+                    in enumerate(self.buffer.lines)
+                    if y not in rows] or [""]
+                self.buffer.lines = remaining
+                self._clear_multicursor()
+                self.move_cursor(
+                    min(rows[0], len(remaining) - 1), 0,
+                    update_desired_x=True)
+                self.modified = True
+                self.set_status(
+                    f"Cut {len(rows)} line(s).", timeout=2)
             return
         # 選択範囲自体はカット対象なので mark は残して失効させる
         sel = self.get_selection_range()
@@ -8427,6 +8542,10 @@ class Editor(EditorDrawMixin):
                     "\n".join(self.clipboard)):
             self.set_status("Pasted from system clipboard.", timeout=2)
             return
+        if self._multi_active():
+            self._multi_paste_text("\n".join(self.clipboard))
+            self.set_status("Pasted from system clipboard.", timeout=2)
+            return
         self._invalidate_transient_state(keep_mark=True)
         self.save_history()
         self._delete_selection_for_input()
@@ -8459,6 +8578,10 @@ class Editor(EditorDrawMixin):
         if getattr(self, "_snippet_selection", False) \
                 and self._snippet_replace_selection(text):
             return
+        if self._multi_active():
+            self._multi_paste_text(text)
+            self.set_status("Pasted from terminal.", timeout=2)
+            return
         self._invalidate_transient_state(keep_mark=True)
         self.save_history()
         self._delete_selection_for_input()
@@ -8482,6 +8605,7 @@ class Editor(EditorDrawMixin):
         self.set_status(f"Pasted {len(lines)} lines from terminal.", timeout=2)
 
     def toggle_comment(self):
+        self._clear_multicursor()
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
             return
@@ -8563,6 +8687,7 @@ class Editor(EditorDrawMixin):
         self.set_status(("Commented" if any_not_commented else "Uncommented") + " lines.")
 
     def delete_line(self):
+        self._clear_multicursor()
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
             return
@@ -9020,6 +9145,7 @@ class Editor(EditorDrawMixin):
             return False
 
     def select_all(self):
+        self._clear_multicursor()
         had_mark = self.mark_pos is not None
         self._invalidate_transient_state()
         if had_mark:
@@ -10270,6 +10396,8 @@ class Editor(EditorDrawMixin):
                                command_override=override,
                                root_path=os.getcwd(),
                                managed_dir=self._lsp_managed_dir())
+        self._lsp.set_apply_edit_handler(
+            self._lsp_apply_edit_request)
 
     def _lsp_managed_dir(self):
         """CAFFEE管理サーバーの保存先 (~/.caffee_setting/lsp)。"""
@@ -10571,6 +10699,10 @@ class Editor(EditorDrawMixin):
                     tab._auto_lint_done_snapshot = None
             return True
         context = event.get("context") or {}
+        if kind in ("prepare_rename", "rename", "references",
+                    "code_action", "code_action_resolve",
+                    "execute_command"):
+            return self._lsp_feature_event(event, context)
         if kind == "completion":
             return self._lsp_apply_completion(event, context)
         if kind == "hover":
@@ -10818,6 +10950,483 @@ class Editor(EditorDrawMixin):
         if sent:
             self.set_status("LSP: hover...", timeout=3)
 
+    # --- LSP リネーム / 参照検索 / コードアクション ---
+
+    def _lsp_unavailable_status(self, feature):
+        client = self._lsp_client_for(self.current_tab)
+        if client is not None:
+            reason = client.reason or client.state
+        elif language_for_filename(self.filename) is None:
+            reason = "not supported for this file type"
+        else:
+            reason = "not available"
+        self.set_status(
+            f"LSP off: {reason} ({feature} needs a language "
+            "server)", timeout=3)
+
+    def _lsp_feature_context(self, word=""):
+        return {
+            "tab_id": id(self.current_tab),
+            "path": os.path.abspath(self.filename),
+            "y": self.cursor_y, "x": self.cursor_x,
+            "word": word,
+            "line_text": self.buffer.lines[self.cursor_y],
+            "snapshot": self._lint_snapshot_key(self.current_tab),
+        }
+
+    def _lsp_context_fresh(self, context):
+        return context.get("tab_id") == id(self.current_tab) \
+            and context.get("snapshot") == \
+            self._lint_snapshot_key(self.current_tab)
+
+    def _command_rename(self, *args):
+        if self._reject_extra_args(args, "rename"):
+            return
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
+        word = self._word_at_cursor()
+        if not word:
+            self.set_status("No word at cursor.", timeout=2)
+            return
+        if not self._lsp_active_for(self.current_tab):
+            self._lsp_unavailable_status("rename")
+            return
+        client = self._lsp_client_for(self.current_tab)
+        if client is not None and not client.supports_rename:
+            self.set_status(
+                f"LSP: {client.server_name} does not support "
+                "rename.", timeout=3)
+            return
+        context = self._lsp_feature_context(word)
+        if client is not None and client.supports_prepare_rename:
+            sent = self._lsp.request_prepare_rename(
+                context["path"], self.cursor_y, self.cursor_x,
+                context["line_text"], context)
+            if sent:
+                self.set_status(
+                    f"LSP: checking rename of '{word}'...",
+                    timeout=3)
+                return
+        self._rename_prompt(context, word)
+
+    def _rename_prompt(self, context, placeholder):
+        if not self._lsp_context_fresh(context):
+            self.set_status(
+                "Buffer changed; rename cancelled.", timeout=3)
+            return
+        new_name = self.prompt_user(
+            f"Rename '{placeholder}' to: ", placeholder)
+        if new_name is None:
+            self.set_status("Rename cancelled.", timeout=2)
+            return
+        new_name = new_name.strip()
+        if not new_name or new_name == placeholder:
+            self.set_status("Rename cancelled.", timeout=2)
+            return
+        if not self._lsp_context_fresh(context):
+            self.set_status(
+                "Buffer changed; rename cancelled.", timeout=3)
+            return
+        context = dict(context, new_name=new_name,
+                       old_name=placeholder)
+        sent = self._lsp.request_rename(
+            context["path"], context["y"], context["x"],
+            context["line_text"], new_name, context)
+        if sent:
+            self.set_status(
+                f"LSP: renaming '{placeholder}' to "
+                f"'{new_name}'...", timeout=5)
+        else:
+            self._lsp_unavailable_status("rename")
+
+    def _command_references(self, *args):
+        if self._reject_extra_args(args, "references"):
+            return
+        word = self._word_at_cursor()
+        if not word:
+            self.set_status("No word at cursor.", timeout=2)
+            return
+        if not self._lsp_active_for(self.current_tab):
+            self._lsp_unavailable_status("references")
+            return
+        client = self._lsp_client_for(self.current_tab)
+        if client is not None and not client.supports_references:
+            self.set_status(
+                f"LSP: {client.server_name} does not support "
+                "references.", timeout=3)
+            return
+        context = self._lsp_feature_context(word)
+        context["origin"] = self._current_pos()
+        sent = self._lsp.request_references(
+            context["path"], self.cursor_y, self.cursor_x,
+            context["line_text"], context)
+        if sent:
+            self.set_status(
+                f"LSP: finding references to '{word}'...",
+                timeout=5)
+
+    def _command_code_action(self, *args):
+        if self._reject_extra_args(args, "codeaction"):
+            return
+        if self.current_tab.read_only:
+            self.set_status("This is a read-only buffer.", timeout=2)
+            return
+        if not self._lsp_active_for(self.current_tab):
+            self._lsp_unavailable_status("code actions")
+            return
+        client = self._lsp_client_for(self.current_tab)
+        if client is not None and not client.supports_code_action:
+            self.set_status(
+                f"LSP: {client.server_name} does not support "
+                "code actions.", timeout=3)
+            return
+        sel = self.get_selection_range()
+        if sel and sel[0] != sel[1]:
+            start, end = sel
+        else:
+            start = end = (self.cursor_y, self.cursor_x)
+        diagnostics = []
+        for diag in getattr(self.current_tab, "diagnostics",
+                            []) or []:
+            raw = diag.get("lsp_diagnostic")
+            if not isinstance(raw, dict):
+                continue
+            diag_start = (diag.get("line") or 0,
+                          diag.get("col") or 0)
+            diag_end = (diag.get("end_line", diag_start[0]),
+                        diag.get("end_col", diag_start[1]))
+            if diag_start <= end and start <= diag_end:
+                diagnostics.append(raw)
+        context = self._lsp_feature_context(self._word_at_cursor())
+        sent = self._lsp.request_code_action(
+            context["path"], start, end, self.buffer.lines,
+            diagnostics, context)
+        if sent:
+            self.set_status("LSP: code actions...", timeout=5)
+
+    def _run_code_action(self, action, context):
+        """選択されたコードアクションを実行する。"""
+        if not self._lsp_context_fresh(context):
+            self.set_status(
+                "Buffer changed; run the code action again.",
+                timeout=3)
+            return
+        title = action.get("title") or "code action"
+        edit = action.get("edit")
+        command = action.get("command")
+        if edit:
+            applied, reason, counts = self._apply_workspace_edit(
+                edit, confirm=False, label=title)
+            if not applied:
+                self.set_status(
+                    f"Code action failed: {reason}", timeout=5)
+                return
+            if not command:
+                self.set_status(
+                    f"{title}: {counts[0]} file(s), "
+                    f"{counts[1]} edit(s).", timeout=3)
+                return
+        if command:
+            sent = self._lsp.request_execute_command(
+                context["path"], command,
+                dict(context, title=title))
+            if sent:
+                self.set_status(f"LSP: {title}...", timeout=5)
+            else:
+                self._lsp_unavailable_status("code actions")
+            return
+        client = self._lsp_client_for(self.current_tab)
+        if client is not None \
+                and client.supports_code_action_resolve:
+            sent = self._lsp.request_code_action_resolve(
+                context["path"], action.get("raw") or {},
+                dict(context, title=title))
+            if sent:
+                self.set_status(f"LSP: {title}...", timeout=5)
+                return
+        self.set_status(
+            f"Code action '{title}' has nothing to apply.",
+            timeout=3)
+
+    # --- WorkspaceEdit の安全な一括適用 ---
+
+    def _tab_for_path(self, path):
+        target = canonical_path(path)
+        for tab in getattr(self, "tabs", []) or []:
+            if tab.filename and \
+                    canonical_path(tab.filename) == target:
+                return tab
+        return None
+
+    def _lines_for_edit_path(self, path):
+        tab = self._tab_for_path(path)
+        if tab is not None:
+            return (list(tab.buffer.lines),
+                    bool(getattr(tab, "final_newline", False)))
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            text, encoding, bom, _label = decode_bytes(raw)
+        except (OSError, UnicodeDecodeError):
+            return None
+        lines, newline, final_newline, endings = \
+            split_content_detailed(text)
+        cache = getattr(self, "_edit_disk_cache", None)
+        if cache is not None:
+            cache[canonical_path(path)] = (
+                encoding, bom, newline, final_newline, endings)
+        return lines, final_newline
+
+    def _save_history_for_tab(self, tab):
+        """現在タブ以外にも undo 履歴を積む (LSP編集用)。"""
+        self._flush_pending_history(tab)
+        lines, endings, final_newline, newline = \
+            self._tab_content_state(tab)
+        tab._pending_history = (
+            lines, endings, final_newline, newline,
+            tab.cursor_y, tab.cursor_x, tab.modified)
+        tab.modified = True
+
+    def _apply_workspace_edit(self, edit, confirm=False,
+                              label="Edit"):
+        """WorkspaceEdit を全件検証してから一括適用する。
+
+        開いているバッファはバッファへ (未保存変更を壊さず、
+        undo で戻せる)、開いていないファイルはディスクへ書く。
+        1件でも不正なら何も適用しない。
+        戻り値: (applied, reason, (files, edits))
+        """
+        self._edit_disk_cache = {}
+        plan, error = plan_workspace_edit(
+            edit, self._lines_for_edit_path)
+        if error:
+            return False, error, (0, 0)
+        if not plan:
+            return False, "no edits", (0, 0)
+        edit_count = sum(len(item["edits"])
+                         for item in plan.values())
+        counts = (len(plan), edit_count)
+        # 適用前の最終確認: 読み取り専用タブ・書けないファイルが
+        # あれば、部分適用になる前に全体を中止する
+        for path in plan:
+            tab = self._tab_for_path(path)
+            if tab is not None:
+                if getattr(tab, "read_only", False):
+                    return False, f"{path} is read-only", counts
+            elif not os.access(path, os.W_OK):
+                return False, f"{path} is not writable", counts
+        if confirm:
+            answer = self._prompt_for_confirmation(
+                f"{label}: {counts[0]} file(s), "
+                f"{counts[1]} edit(s). Apply? (y/n/Esc)")
+            if not answer:
+                return False, "cancelled", counts
+        written = []
+        for path, item in plan.items():
+            tab = self._tab_for_path(path)
+            if tab is not None:
+                if list(item["new_lines"]) == \
+                        list(tab.buffer.lines) and \
+                        bool(getattr(tab, "final_newline",
+                                     False)) == \
+                        item.get("final_newline", False):
+                    continue
+                self._save_history_for_tab(tab)
+                tab.buffer.lines = list(item["new_lines"])
+                tab.final_newline = bool(
+                    item.get("final_newline", False))
+                tab.modified = not tab.matches_saved()
+                self._clear_multicursor(tab)
+                tab.cursor_y = max(
+                    0, min(tab.cursor_y, len(tab.buffer) - 1))
+                tab.cursor_x = max(0, min(
+                    tab.cursor_x,
+                    len(tab.buffer.lines[tab.cursor_y])))
+                if tab.mark_pos is not None:
+                    mark_y = max(0, min(
+                        tab.mark_pos[0], len(tab.buffer) - 1))
+                    tab.mark_pos = (
+                        mark_y,
+                        max(0, min(
+                            tab.mark_pos[1],
+                            len(tab.buffer.lines[mark_y]))))
+                # 次の _maybe_lsp で didChange を送り直す
+                synced = getattr(self, "_lsp_synced", None)
+                if synced is not None:
+                    synced.pop(os.path.abspath(path), None)
+                written.append(path)
+            else:
+                encoding, bom, newline, final_newline, endings = \
+                    self._edit_disk_cache.get(
+                        canonical_path(path),
+                        ("utf-8", False, "\n", True, None))
+                text = join_content(
+                    item["new_lines"], newline,
+                    item.get("final_newline", final_newline),
+                    endings)
+                try:
+                    raw = encode_text(text, encoding, bom)
+                    tmp_path = path + ".caffee-edit-tmp"
+                    with open(tmp_path, "wb") as f:
+                        f.write(raw)
+                    os.replace(tmp_path, path)
+                except (OSError, UnicodeEncodeError) as e:
+                    return False, (
+                        f"failed writing {path}: {e} "
+                        f"({len(written)} file(s) already "
+                        "applied)"), counts
+                written.append(path)
+        return True, "", counts
+
+    def _lsp_apply_edit_request(self, edit, label=None):
+        """サーバーからの workspace/applyEdit 要求を受ける。"""
+        applied, reason, counts = self._apply_workspace_edit(
+            edit, confirm=False, label=label or "applyEdit")
+        if applied:
+            self.set_status(
+                f"LSP edit applied: {counts[0]} file(s), "
+                f"{counts[1]} edit(s).", timeout=3)
+            return {"applied": True}
+        self.set_status(
+            f"LSP edit not applied: {reason}", timeout=5)
+        return {"applied": False, "failureReason": reason}
+
+    def _lsp_feature_event(self, event, context):
+        """リネーム/参照/コードアクション系イベントの処理。"""
+        kind = event.get("type")
+        error = event.get("error")
+        if kind == "prepare_rename":
+            if error:
+                self.set_status(
+                    f"Cannot rename here: {error}", timeout=4)
+                return True
+            result = event.get("result")
+            if result is None:
+                self.set_status(
+                    "Cannot rename this symbol.", timeout=3)
+                return True
+            placeholder = context.get("word") or ""
+            if isinstance(result, tuple) and len(result) == 3:
+                placeholder = result[2] or placeholder
+            self._rename_prompt(context, placeholder)
+            return True
+        if kind == "rename":
+            if error:
+                self.set_status(
+                    f"Rename failed: {error}", timeout=5)
+                return True
+            if not self._lsp_context_fresh(context):
+                self.set_status(
+                    "Buffer changed; rename cancelled.",
+                    timeout=3)
+                return True
+            label = (f"Rename '{context.get('old_name')}' to "
+                     f"'{context.get('new_name')}'")
+            applied, reason, counts = self._apply_workspace_edit(
+                event.get("result"), confirm=True, label=label)
+            if applied:
+                self.set_status(
+                    f"{label}: {counts[0]} file(s), "
+                    f"{counts[1]} edit(s).", timeout=4)
+            elif reason == "cancelled":
+                self.set_status("Rename cancelled.", timeout=2)
+            elif reason == "no edits":
+                self.set_status(
+                    "Rename produced no edits.", timeout=3)
+            else:
+                self.set_status(
+                    f"Rename not applied: {reason}", timeout=5)
+            return True
+        if kind == "references":
+            if error:
+                self.set_status(
+                    f"References failed: {error}", timeout=4)
+                return True
+            targets = event.get("result") or []
+            word = context.get("word") or ""
+            if not targets:
+                self.set_status(
+                    f"No references to '{word}'.", timeout=3)
+                return True
+            items = []
+            for path, line, col in targets:
+                preview = ""
+                tab = self._tab_for_path(path)
+                if tab is not None and \
+                        line < len(tab.buffer.lines):
+                    preview = tab.buffer.lines[line].strip()
+                else:
+                    try:
+                        with open(path, encoding="utf-8",
+                                  errors="replace") as f:
+                            for i, text in enumerate(f):
+                                if i == line:
+                                    preview = text.strip()
+                                    break
+                    except OSError:
+                        pass
+                items.append(
+                    f"{path}:{line + 1}:{col + 1}: {preview}")
+            title = (f"--- References: {word} "
+                     f"({len(targets)} locations)")
+            idx = self._select_from_list(
+                title, items, return_index=True)
+            if idx is None:
+                return True
+            path, line, col = targets[idx]
+            self._record_jump(context.get("origin"))
+            if self._jump_to((path, line, col)):
+                self._record_jump()
+                self.set_status(
+                    f"{path}:{line + 1}:{col + 1}", timeout=3)
+            return True
+        if kind == "code_action":
+            if error:
+                self.set_status(
+                    f"Code actions failed: {error}", timeout=4)
+                return True
+            actions = event.get("result") or []
+            if not actions:
+                self.set_status(
+                    "No code actions here.", timeout=3)
+                return True
+            items = [
+                action["title"] + (
+                    f"  [{action['kind']}]"
+                    if action.get("kind") else "")
+                for action in actions]
+            idx = self._select_from_list(
+                "--- Code actions", items, return_index=True)
+            if idx is None:
+                return True
+            self._run_code_action(actions[idx], context)
+            return True
+        if kind == "code_action_resolve":
+            if error:
+                self.set_status(
+                    f"Code action failed: {error}", timeout=4)
+                return True
+            action = event.get("result")
+            if not action:
+                self.set_status(
+                    "Code action has nothing to apply.",
+                    timeout=3)
+                return True
+            self._run_code_action(action, context)
+            return True
+        if kind == "execute_command":
+            if error:
+                self.set_status(
+                    f"{context.get('title') or 'Command'} "
+                    f"failed: {error}", timeout=5)
+            else:
+                self.set_status(
+                    f"{context.get('title') or 'Command'} done.",
+                    timeout=3)
+            return True
+        return False
+
     def _command_lsp_install(self, action, args):
         """:lsp install/uninstall [python|go]。管理サーバーの手動導入/削除。
 
@@ -10906,7 +11515,8 @@ class Editor(EditorDrawMixin):
             if spec is None:
                 self.set_status(
                     "LSP: Python / Go files only. "
-                    "F12 definition, Alt+H hover.", timeout=4)
+                    "F12 definition, Alt+H hover, F2 rename, "
+                "Shift+F12 references, Alt+Enter code action.", timeout=4)
             else:
                 self.set_status(
                     f"LSP: {spec.display_name} server not started yet.",
@@ -10922,7 +11532,8 @@ class Editor(EditorDrawMixin):
             self.set_status(
                 f"LSP: {client.server_name} "
                 f"({client.spec.display_name}, {client.root_path}). "
-                "F12 definition, Alt+H hover." + suffix, timeout=5)
+                "F12 definition, Alt+H hover, F2 rename, "
+                "Shift+F12 references, Alt+Enter code action." + suffix, timeout=5)
         elif client.state == "starting":
             self.set_status(
                 f"LSP: starting {client.server_name} "
@@ -10935,6 +11546,323 @@ class Editor(EditorDrawMixin):
                 f"(:lsp install {client.language} to install, "
                 "setting.json: lsp_enabled / lsp_command)" + suffix,
                 timeout=5)
+
+    # --- マルチカーソル / 矩形選択 ---
+    # 主カーソルは従来通り cursor_y/x + mark_pos。副カーソルは
+    # tab.multi_cursors、矩形選択は tab.rect_anchor (開始行, 開始
+    # 表示列) で主カーソルが head。編集ロジックは
+    # caffee_multicursor の純粋関数に任せ、ここでは状態の
+    # 受け渡しと undo (全体で save_history 1回) を持つ。
+    # キー: Ctrl+Alt+↑/↓ カーソル追加、Alt+N 次の同一単語、
+    # Alt+R 矩形選択、Esc 解除。Ctrl+D は diff と衝突するため
+    # 使わない。マウスは端末のテキスト選択を奪うため有効化しない。
+
+    def _multi_active(self, tab=None):
+        tab = tab if tab is not None else self.current_tab
+        return bool(getattr(tab, "multi_cursors", None)
+                    or getattr(tab, "rect_anchor", None))
+
+    def _clear_multicursor(self, tab=None):
+        tab = tab if tab is not None else self.current_tab
+        tab.multi_cursors = []
+        tab.rect_anchor = None
+
+    def _gather_cursors(self):
+        """(カーソル列, 主カーソルindex, 矩形か) を返す。"""
+        tab = self.current_tab
+        lines = self.buffer.lines
+        rect = getattr(tab, "rect_anchor", None)
+        if rect is not None:
+            anchor_y, anchor_col = rect
+            head_col = display_width_between(
+                lines[self.cursor_y], 0, self.cursor_x,
+                self._tab_width_value())
+            cursors, primary = rect_cursors(
+                lines, anchor_y, anchor_col,
+                self.cursor_y, head_col,
+                tab_width=self._tab_width_value())
+            tagged = [(c, i == primary)
+                      for i, c in enumerate(cursors)]
+            tagged.sort(key=lambda item: (item[0][0], item[0][1]))
+            cursors = [c for c, _is_primary in tagged]
+            primary = next(
+                i for i, (_c, is_primary) in enumerate(tagged)
+                if is_primary)
+            return cursors, primary, True
+        primary = make_cursor(
+            self.cursor_y, self.cursor_x,
+            anchor=self.mark_pos,
+            desired_col=self.desired_x)
+        # コピー/貼り付けの配分が文書順になるよう整列し、
+        # 主カーソルの位置を追跡する
+        tagged = [(primary, True)] + [
+            (c, False) for c in
+            getattr(tab, "multi_cursors", []) or []]
+        tagged.sort(key=lambda item: (item[0][0], item[0][1]))
+        cursors = [c for c, _is_primary in tagged]
+        primary_index = next(
+            i for i, (_c, is_primary) in enumerate(tagged)
+            if is_primary)
+        return cursors, primary_index, False
+
+    def _store_cursors(self, cursors, primary_index):
+        """カーソル列を主/副へ振り分けて保存する (矩形は解除)。"""
+        tab = self.current_tab
+        tab.rect_anchor = None
+        if not cursors:
+            tab.multi_cursors = []
+            return
+        primary = cursors[primary_index]
+        tab.multi_cursors = [
+            c for i, c in enumerate(cursors) if i != primary_index]
+        if primary[2] is not None:
+            self.mark_pos = (primary[2], primary[3])
+        else:
+            self.mark_pos = None
+        self.move_cursor(primary[0], primary[1],
+                         update_desired_x=False)
+        if primary[4] is not None:
+            self.desired_x = primary[4]
+        else:
+            self.desired_x = display_width_between(
+                self.buffer.lines[self.cursor_y], 0, self.cursor_x,
+                self._tab_width_value())
+
+    def _multi_edit(self, new_lines, cursors, primary_index):
+        """マルチカーソル編集を undo 1回分として適用する。"""
+        self._clear_snippet_session()
+        self._clear_suggestions()
+        self.save_history()
+        if list(new_lines) != list(self.buffer.lines):
+            self.buffer.lines = list(new_lines)
+        self._store_cursors(cursors, primary_index)
+        self.modified = True
+
+    def _multi_insert(self, texts):
+        cursors, primary, _rect = self._gather_cursors()
+        new_lines, new_cursors, new_primary = insert_texts(
+            self.buffer.lines, cursors, texts,
+            primary_index=primary)
+        self._multi_edit(new_lines, new_cursors, new_primary)
+
+    def _multi_insert_char(self, char_input):
+        """マルチカーソル中の文字入力 (括弧の自動クローズ含む)。"""
+        cursors, primary, _rect = self._gather_cursors()
+        lines = self.buffer.lines
+        auto_close = self.config.get("auto_close_brackets", True)
+        if auto_close and char_input in AUTO_CLOSE_PAIRS.values():
+            # 全カーソルの次が同じ閉じ括弧なら、入力せず跨ぐ
+            if all(cursor_selection(c) is None
+                   and c[1] < len(lines[c[0]])
+                   and lines[c[0]][c[1]] == char_input
+                   for c in cursors):
+                moved, new_primary = move_cursors(
+                    lines, cursors, "right",
+                    tab_width=self._tab_width_value(),
+                    primary_index=primary)
+                self._store_cursors(moved, new_primary)
+                return
+        if auto_close and char_input in AUTO_CLOSE_PAIRS \
+                and char_input not in ('"', "'", '`'):
+            closing = AUTO_CLOSE_PAIRS[char_input]
+            new_lines, new_cursors, new_primary = insert_texts(
+                lines, cursors, char_input + closing,
+                primary_index=primary)
+            # カーソルをペアの内側へ戻す
+            new_cursors = [
+                make_cursor(c[0], max(0, c[1] - 1),
+                            desired_col=c[4])
+                for c in new_cursors]
+            self._multi_edit(new_lines, new_cursors, new_primary)
+            return
+        self._multi_insert(char_input)
+
+    def _multi_paste_text(self, text):
+        """マルチカーソルへ貼る。
+
+        貼るテキストの行数がカーソル数と一致すれば1行ずつ配る
+        (矩形コピーの貼り戻し)。合わなければ全文を各カーソルへ。
+        """
+        cursors, primary, _rect = self._gather_cursors()
+        paste_lines = text.split("\n")
+        if len(cursors) > 1 and len(paste_lines) == len(cursors):
+            texts = paste_lines
+        else:
+            texts = text
+        new_lines, new_cursors, new_primary = insert_texts(
+            self.buffer.lines, cursors, texts,
+            primary_index=primary)
+        self._multi_edit(new_lines, new_cursors, new_primary)
+
+    def _multi_backspace(self):
+        cursors, primary, _rect = self._gather_cursors()
+        new_lines, new_cursors, new_primary = delete_backward(
+            self.buffer.lines, cursors, primary_index=primary)
+        self._multi_edit(new_lines, new_cursors, new_primary)
+
+    def _multi_delete_forward(self):
+        cursors, primary, _rect = self._gather_cursors()
+        new_lines, new_cursors, new_primary = delete_forward(
+            self.buffer.lines, cursors, primary_index=primary)
+        self._multi_edit(new_lines, new_cursors, new_primary)
+
+    def _multi_delete_word(self, direction):
+        cursors, primary, _rect = self._gather_cursors()
+        lines = self.buffer.lines
+        ranged = []
+        for cursor in cursors:
+            sel = cursor_selection(cursor)
+            if sel and sel[0] != sel[1]:
+                ranged.append(cursor)
+                continue
+            y, x = cursor[0], cursor[1]
+            if direction < 0:
+                if x > 0:
+                    anchor = (y, word_left_index(lines[y], x))
+                elif y > 0:
+                    anchor = (y - 1, len(lines[y - 1]))
+                else:
+                    anchor = (y, x)
+            else:
+                if x < len(lines[y]):
+                    end = word_right_index(lines[y], x)
+                    anchor = (y, end if end > x else x + 1)
+                elif y + 1 < len(lines):
+                    anchor = (y + 1, 0)
+                else:
+                    anchor = (y, x)
+            ranged.append(make_cursor(y, x, anchor=anchor))
+        ranged, primary = normalize_cursors(
+            ranged, lines, primary)
+        new_lines, new_cursors, new_primary = insert_texts(
+            lines, ranged, "", primary_index=primary)
+        self._multi_edit(new_lines, new_cursors, new_primary)
+
+    def _multi_move(self, action):
+        """矢印/Home/End (shift_ 付きは選択拡張) を全カーソルへ。
+
+        矩形選択中は主カーソル (head) だけ動かして矩形を伸縮する。
+        """
+        tab = self.current_tab
+        self._invalidate_transient_state(keep_mark=True)
+        if getattr(tab, "rect_anchor", None) is not None:
+            base = action[6:] if action.startswith("shift_") \
+                else action
+            if base == "left":
+                self.move_cursor(self.cursor_y, self.cursor_x - 1,
+                                 update_desired_x=True)
+            elif base == "right":
+                self.move_cursor(self.cursor_y, self.cursor_x + 1,
+                                 update_desired_x=True)
+            elif base == "up":
+                self.move_cursor(self.cursor_y - 1, self.desired_x,
+                                 x_is_display_column=True)
+            elif base == "down":
+                self.move_cursor(self.cursor_y + 1, self.desired_x,
+                                 x_is_display_column=True)
+            elif base == "home":
+                self.move_cursor(self.cursor_y, 0,
+                                 update_desired_x=True)
+            elif base == "end":
+                self.move_cursor(
+                    self.cursor_y,
+                    len(self.buffer.lines[self.cursor_y]),
+                    update_desired_x=True)
+            return
+        cursors, primary, _rect = self._gather_cursors()
+        moved, new_primary = move_cursors(
+            self.buffer.lines, cursors, action,
+            tab_width=self._tab_width_value(),
+            primary_index=primary)
+        self._store_cursors(moved, new_primary)
+
+    def _multi_add_vertical(self, direction):
+        if getattr(self.current_tab, "rect_anchor", None) \
+                is not None:
+            self.set_status(
+                "Rectangular selection is active (Esc to clear).",
+                timeout=2)
+            return
+        self._clear_snippet_session(keep_mark=True)
+        self._clear_suggestions()
+        cursors, primary, _rect = self._gather_cursors()
+        new_cursors, new_primary, added = add_cursor_vertical(
+            self.buffer.lines, cursors, primary, direction,
+            tab_width=self._tab_width_value())
+        if not added:
+            self.set_status("No line to add a cursor on.",
+                            timeout=2)
+            return
+        self._store_cursors(new_cursors, new_primary)
+        self.set_status(
+            f"{len(new_cursors)} cursors (Esc to clear).",
+            timeout=2)
+
+    def _multi_next_occurrence(self):
+        if getattr(self.current_tab, "rect_anchor", None) \
+                is not None:
+            self.set_status(
+                "Rectangular selection is active (Esc to clear).",
+                timeout=2)
+            return
+        self._clear_snippet_session(keep_mark=True)
+        self._clear_suggestions()
+        cursors, primary, _rect = self._gather_cursors()
+        new_cursors, new_primary, target = \
+            select_next_occurrence(
+                self.buffer.lines, cursors, primary)
+        if not target:
+            self.set_status("No word at cursor.", timeout=2)
+            return
+        if len(new_cursors) == len(cursors) \
+                and new_cursors == cursors:
+            self.set_status(
+                f"No more occurrences of '{target}'.", timeout=2)
+            return
+        self._store_cursors(new_cursors, new_primary)
+        if len(new_cursors) > 1:
+            self.set_status(
+                f"{len(new_cursors)} cursors (Esc to clear).",
+                timeout=2)
+
+    def _toggle_rect_selection(self):
+        tab = self.current_tab
+        if getattr(tab, "rect_anchor", None) is not None:
+            tab.rect_anchor = None
+            self.set_status("Rectangular selection off.",
+                            timeout=2)
+            return
+        self._clear_snippet_session()
+        self._clear_suggestions()
+        tab.multi_cursors = []
+        self.mark_pos = None
+        col = display_width_between(
+            self.buffer.lines[self.cursor_y], 0, self.cursor_x,
+            self._tab_width_value())
+        tab.rect_anchor = (self.cursor_y, col)
+        self.set_status(
+            "Rectangular selection: arrows extend, type to edit "
+            "all rows, Esc to clear.", timeout=3)
+
+    def _command_multicursor(self, *args):
+        action = args[0].lower() if args else ""
+        if len(args) > 1 or action not in (
+                "above", "below", "next", "rect", "clear"):
+            self.set_status(
+                "Usage: multicursor above|below|next|rect|clear",
+                timeout=3)
+            return
+        if action == "above":
+            self._multi_add_vertical(-1)
+        elif action == "below":
+            self._multi_add_vertical(1)
+        elif action == "next":
+            self._multi_next_occurrence()
+        elif action == "rect":
+            self._toggle_rect_selection()
+        else:
+            self._clear_multicursor()
+            self.set_status("Multi-cursor cleared.", timeout=2)
 
     # --- マクロ記録 ---
     def _record_op(self, op):
@@ -11048,6 +11976,11 @@ class Editor(EditorDrawMixin):
             "split_pane": self.switch_split_pane,
             "lsp_definition": self._command_definition,
             "lsp_hover": self._command_hover,
+            "lsp_rename": self._command_rename,
+            "lsp_references": self._command_references,
+            "lsp_code_action": self._command_code_action,
+            "multicursor_next": self._multi_next_occurrence,
+            "multicursor_rect": self._toggle_rect_selection,
         }
         if action == "mark":
             if self.mark_pos is not None:
@@ -11727,6 +12660,7 @@ class Editor(EditorDrawMixin):
 
     # --- 行の複製 / 移動 ---
     def duplicate_current_line(self, direction=1):
+        self._clear_multicursor()
         if self.current_tab.read_only:
             return
         if not self.buffer.lines:
@@ -11738,6 +12672,7 @@ class Editor(EditorDrawMixin):
         self.modified = True
 
     def move_current_line(self, direction):
+        self._clear_multicursor()
         if self.current_tab.read_only:
             return
         target = self.cursor_y + direction
@@ -11840,6 +12775,12 @@ class Editor(EditorDrawMixin):
         selected = 0
         hscroll = 0
         offset = 0
+        # 非同期イベント (LSP応答) から呼ばれてもメインループの
+        # 読み取りタイムアウトで空回りしないようブロッキングに
+        try:
+            self.stdscr.timeout(-1)
+        except (curses.error, AttributeError):
+            pass
         while True:
             self.stdscr.erase()
             self.height, self.width = self.stdscr.getmaxyx()
@@ -12014,6 +12955,8 @@ class Editor(EditorDrawMixin):
             "[1;2H": "shift_home", "[1;2F": "shift_end",
             "[1;6H": "ctrl_shift_home", "[1;6F": "ctrl_shift_end",
             "[1;3H": "alt_home", "[1;3F": "alt_end",
+            "[1;7A": "ctrl_alt_up", "[1;7B": "ctrl_alt_down",
+            "[1;7C": "ctrl_alt_right", "[1;7D": "ctrl_alt_left",
         }.get(seq)
 
     @staticmethod
@@ -12054,6 +12997,8 @@ class Editor(EditorDrawMixin):
             'kHOM6': 'ctrl_shift_home', 'kEND6': 'ctrl_shift_end',
             'kHOM3': 'alt_home', 'kEND3': 'alt_end',
             'kUP6': 'ctrl_shift_up', 'kDN6': 'ctrl_shift_down',
+            'kUP7': 'ctrl_alt_up', 'kDN7': 'ctrl_alt_down',
+            'kLFT7': 'ctrl_alt_left', 'kRIT7': 'ctrl_alt_right',
             'kPRV2': 'shift_page_up', 'kNXT2': 'shift_page_down',
             'kPRV5': 'ctrl_page_up', 'kNXT5': 'ctrl_page_down',
             'KEY_SR': 'shift_up', 'KEY_SUP': 'shift_up',
@@ -12141,6 +13086,9 @@ class Editor(EditorDrawMixin):
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
             return
+        if self._multi_active():
+            self._multi_delete_word(direction)
+            return
         if self._delete_selection_plain():
             return
         line = self.buffer.lines[self.cursor_y]
@@ -12194,6 +13142,9 @@ class Editor(EditorDrawMixin):
         """Deleteキー: カーソル位置の文字 (行末なら次の行) を削除。"""
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
+            return
+        if self._multi_active():
+            self._multi_delete_forward()
             return
         if self._delete_selection_plain():
             return
@@ -12273,7 +13224,15 @@ class Editor(EditorDrawMixin):
 
     def _handle_editor_key_action(self, action):
         """本文向けの特殊キー操作を実行したら True。"""
-        if action in ("ctrl_left", "alt_left"):
+        if action in ("ctrl_alt_up", "ctrl_alt_down"):
+            self._multi_add_vertical(
+                -1 if action == "ctrl_alt_up" else 1)
+        elif self._multi_active() and action in (
+                "left", "right", "up", "down", "home", "end",
+                "shift_left", "shift_right", "shift_up",
+                "shift_down", "shift_home", "shift_end"):
+            self._multi_move(action)
+        elif action in ("ctrl_left", "alt_left"):
             self._move_word(-1)
         elif action in ("ctrl_right", "alt_right"):
             self._move_word(1)
@@ -12484,8 +13443,14 @@ class Editor(EditorDrawMixin):
             return True
         if self._dispatch_custom_keybinding(alt_char=char):
             return True
-        if char in ("h", "H"):
+        if char in ("\r", "\n"):
+            self._command_code_action()
+        elif char in ("h", "H"):
             self._command_hover()
+        elif char in ("n", "N"):
+            self._multi_next_occurrence()
+        elif char in ("r", "R"):
+            self._toggle_rect_selection()
         elif char == "b":
             self._move_word(-1)
         elif char == "f":
@@ -12532,6 +13497,12 @@ class Editor(EditorDrawMixin):
                 return True
             self._terminal_write("\x1b" + seq)
             return True
+        if seq == "[24;2~":
+            # Shift+F12: 参照検索
+            if self.active_pane == 'editor' \
+                    and not getattr(self, "search_mode", False):
+                self._command_references()
+            return True
         fkey = self._csi_fkey(seq)
         if fkey is not None:
             if self.active_pane == 'editor' \
@@ -12541,6 +13512,8 @@ class Editor(EditorDrawMixin):
                     return True
                 if fkey == 12:
                     self._command_definition()
+                elif fkey == 2:
+                    self._command_rename()
                 elif fkey == 6:
                     self.switch_split_pane()
             return True
@@ -13194,6 +14167,9 @@ class Editor(EditorDrawMixin):
             "col_offset": getattr(tab, "col_offset", 0),
             "desired_x": getattr(tab, "desired_x", 0),
             "mark_pos": getattr(tab, "mark_pos", None),
+            "multi_cursors": list(
+                getattr(tab, "multi_cursors", []) or []),
+            "rect_anchor": getattr(tab, "rect_anchor", None),
         }
 
     def _apply_pane_view(self, tab, view):
@@ -13210,6 +14186,8 @@ class Editor(EditorDrawMixin):
         tab.col_offset = max(0, view.get("col_offset", 0))
         tab.desired_x = max(0, view.get("desired_x", 0))
         tab.mark_pos = view.get("mark_pos")
+        tab.multi_cursors = list(view.get("multi_cursors") or [])
+        tab.rect_anchor = view.get("rect_anchor")
 
     def _split_sync(self):
         """分割状態を現在のタブ構成に合わせる。
@@ -14097,6 +15075,8 @@ class Editor(EditorDrawMixin):
                 continue
 
             if self.vim_mode and self.vim_state == 'insert' and key_code == KEY_ESC:
+                # Vim normal では副カーソルが陳腐化するので解除する
+                self._clear_multicursor()
                 self.vim_state = 'normal'
                 continue
 
@@ -14119,6 +15099,14 @@ class Editor(EditorDrawMixin):
 
             if key_code == curses.KEY_F12:
                 self._command_definition()
+            elif key_code == curses.KEY_F2:
+                self._command_rename()
+            elif key_code == curses.KEY_F1 + 23:
+                # Shift+F12 (ncurses は F24 として渡す)
+                self._command_references()
+            elif key_code == KEY_ESC and self._multi_active():
+                self._clear_multicursor()
+                self.set_status("Multi-cursor cleared.", timeout=2)
             elif key_code == CTRL_D:
                 self.show_diff()
             elif key_code == CTRL_C:
@@ -14161,31 +15149,47 @@ class Editor(EditorDrawMixin):
             elif key_code == CTRL_Z: self.undo()
             elif key_code == CTRL_R: self.redo()
             elif key_code == curses.KEY_UP:
-                if self.suggestion_active and self.suggestions:
+                if self._multi_active():
+                    self._multi_move("up")
+                elif self.suggestion_active and self.suggestions:
                     self.selected_suggestion_idx = (self.selected_suggestion_idx - 1 + len(self.suggestions)) % len(self.suggestions)
                 else:
                     self._invalidate_transient_state()
                     self.move_cursor(self.cursor_y - 1, self.desired_x,
                                      x_is_display_column=True)
             elif key_code == curses.KEY_DOWN:
-                if self.suggestion_active and self.suggestions:
+                if self._multi_active():
+                    self._multi_move("down")
+                elif self.suggestion_active and self.suggestions:
                     self.selected_suggestion_idx = (self.selected_suggestion_idx + 1) % len(self.suggestions)
                 else:
                     self._invalidate_transient_state()
                     self.move_cursor(self.cursor_y + 1, self.desired_x,
                                      x_is_display_column=True)
             elif key_code == curses.KEY_LEFT:
-                self._invalidate_transient_state()
-                self.move_cursor(self.cursor_y, self.cursor_x - 1, update_desired_x=True)
+                if self._multi_active():
+                    self._multi_move("left")
+                else:
+                    self._invalidate_transient_state()
+                    self.move_cursor(self.cursor_y, self.cursor_x - 1, update_desired_x=True)
             elif key_code == curses.KEY_RIGHT:
-                self._invalidate_transient_state()
-                self.move_cursor(self.cursor_y, self.cursor_x + 1, update_desired_x=True)
+                if self._multi_active():
+                    self._multi_move("right")
+                else:
+                    self._invalidate_transient_state()
+                    self.move_cursor(self.cursor_y, self.cursor_x + 1, update_desired_x=True)
             elif key_code == curses.KEY_HOME:
-                self._invalidate_transient_state()
-                self.move_cursor(self.cursor_y, 0, update_desired_x=True)
+                if self._multi_active():
+                    self._multi_move("home")
+                else:
+                    self._invalidate_transient_state()
+                    self.move_cursor(self.cursor_y, 0, update_desired_x=True)
             elif key_code == curses.KEY_END:
-                self._invalidate_transient_state()
-                self.move_cursor(self.cursor_y, len(self.buffer.lines[self.cursor_y]), update_desired_x=True)
+                if self._multi_active():
+                    self._multi_move("end")
+                else:
+                    self._invalidate_transient_state()
+                    self.move_cursor(self.cursor_y, len(self.buffer.lines[self.cursor_y]), update_desired_x=True)
             elif key_code == curses.KEY_PPAGE:
                 self._invalidate_transient_state()
                 self.move_cursor(self.cursor_y - self.get_edit_height(),
@@ -14195,6 +15199,9 @@ class Editor(EditorDrawMixin):
                 self.move_cursor(self.cursor_y + self.get_edit_height(),
                                  self.desired_x, x_is_display_column=True)
             elif key_code in (curses.KEY_BACKSPACE, KEY_BACKSPACE, KEY_BACKSPACE2):
+                if self._multi_active():
+                    self._multi_backspace()
+                    continue
                 if self._snippet_handle_backspace():
                     continue
                 _sel = self.get_selection_range()
@@ -14229,7 +15236,7 @@ class Editor(EditorDrawMixin):
                     self.modified = True
                 self._update_suggestions()
             elif key_code == KEY_ENTER or key_code == KEY_RETURN:
-                if self.suggestion_active:
+                if self.suggestion_active and not self._multi_active():
                     self._apply_suggestion()
                     continue
                 is_burst = False
