@@ -55,6 +55,7 @@ A few things worth knowing about:
 - **Build & run** — `Ctrl+B` saves the current file if it's modified, then runs it in the integrated terminal using a per-extension build command. There are built-in commands for 17 languages (22 extensions; C++ `.cpp`/`.cc`, TypeScript `.ts`/`.tsx`, shell `.sh`/`.bash`, Kotlin `.kt`/`.kts`, and Elixir `.ex`/`.exs` share one each). Plugins can add more.
 - **Macros and plugins** — CAFFEINE, a small macro language (below), and Python plugins from `~/.caffee_setting/plugins/`.
 - **AI commands** — `:gemini`, `:openai`, `:claude` ask an AI. Only the current selection is sent as context, and only if you have one; with no selection, just your prompt is sent — the buffer is not sent. Needs API keys, see Configuration.
+- **LSP (beta, Python only)** — if a Python language server is installed (`basedpyright-langserver`, `pyright-langserver`, or `pylsp`, in that order), CAFFEE uses it automatically: diagnostics in the usual inline style, `F12` (or `:definition`) jumps to the definition, `Alt+H` (or `:hover`) shows type/documentation in the status bar, and completion candidates come from the server (predictive text shows first and is replaced when the server answers). The status bar shows `LSP:<server>` while it is active. Nothing is downloaded or installed for you: with no server, or if the server dies or stops answering, CAFFEE quietly falls back to lint, predictive text, and grep-based definition candidates, and the status bar shows `LSP:off` with the reason once (`:lsp` shows the current state). While LSP diagnostics are active, `:lint`/auto-lint don't also run, so problems aren't shown twice. Turn it off with `"lsp_enabled": false`, or point at a specific server with `"lsp_command": "pyright-langserver --stdio"`.
 
 The breadcrumb bar shows the file path and the function/class you're in; the same name also appears in the status bar as `fn:<name>` (see `show_current_function` below), so turning the breadcrumb off doesn't lose it. If you use a Nerd Font you get proper icons; there's a helper that offers to install one.
 
@@ -158,6 +159,9 @@ The breadcrumb bar shows the file path and the function/class you're in; the sam
 | `jumpback` / `jumpforward` | | Go back/forward through jump history (grep, bookmarks, problems) |
 | `format` | | Format with the default tool for the language (ruff, prettier, gofmt, …; override in `formatters`) |
 | `lint` / `problems` | | Lint with the default tool for the language (override in `linters`), mark problem lines (`!` in the gutter, severity-colored underline on the problem word, message at end of line, cursor-line problem in the status bar; `show_diagnostics_inline` toggles this), no list is shown: `:lint` only flashes the count and first problem line in the red message bar for a few seconds, and `:problems` jumps to the next problem line (repeat to cycle, `:jumpback` to return) |
+| `definition` / `def` | | Jump to the definition of the word at the cursor (LSP for Python, grep candidates otherwise; `F12`) |
+| `hover` | | Show type/documentation for the word at the cursor (LSP, Python only; `Alt+H`) |
+| `lsp` | | Show LSP state (server name, or why it is off) |
 | `record start\|stop\|play\|save [name]` | | Record editing ops, replay them, or save as a `.caffeine` macro |
 | `gemini` / `openai` / `claude [prompt]` | | Ask an AI; the selection, if any, is sent as context (the buffer is not). No prompt = asked for one |
 
@@ -224,6 +228,7 @@ Options you'll most likely touch:
 - `format_on_save` / `formatters` / `linters` — external tools by extension or language. Supported languages have defaults, so no configuration is needed if the tool is installed: Python ruff, JavaScript/TypeScript/JSON/HTML/CSS/Markdown prettier + eslint/stylelint/htmlhint/markdownlint, C/C++ clang-format + clang-tidy, Go gofmt + go vet, Rust rustfmt + cargo clippy, Java google-java-format, Ruby rubocop, PHP php-cs-fixer + phpstan, shell shfmt + shellcheck, Lua stylua + luacheck, Perl perltidy + perlcritic, Kotlin ktlint, Swift swift-format + swiftlint, Dart dart format/analyze, Elixir mix format + credo, Makefile mbake. A missing tool is only reported, never blocks saving. Override per extension, e.g. `"formatters": {".py": "black -"}`, or disable a default with `""`. Without `{filename}` the buffer goes to stdin and stdout replaces it; with it, the tool rewrites the file. `:format` runs the formatter on demand, `:lint` + `:problems` for diagnostics
 - `auto_lint_interval` — automatic lint checking in seconds, e.g. `"auto_lint_interval": 5` (or `:set auto_lint_interval 5`). Default `0` (off). When set, the current file is checked in the background at most once per interval, shortly after editing stops; unsaved changes are checked via a temporary copy next to the file, input is never blocked, and the red message bar only flashes when the results change. Set it back to `0` to turn it off
 - `keybindings` — remap actions, e.g. `"keybindings": {"save": "^S", "quit_editor": "M-q", "search": "F5"}` (`^X`/`Ctrl+X`, `M-x`/`Alt+x`, `F1`–`F12`, single characters)
+- `lsp_enabled` / `lsp_command` — LSP for Python (default on, but only when a server is installed; see "What's in it"). `lsp_command` overrides server detection, e.g. `"lsp_command": "pylsp"`
 - Files are read with encoding auto-detection (UTF-8, BOM, Shift_JIS, EUC-JP, UTF-16/32) and saved back in the same encoding; non-UTF-8 shows in the status bar
 
 Numeric values are clamped to sane ranges, so a typo won't break startup.
@@ -315,6 +320,7 @@ Current layout (17 modules):
 | `caffee_external.py` | Formatter/linter integration |
 | `caffee_navigation.py` | Bookmarks and jump history |
 | `caffee_keybindings.py` | Key remapping from settings |
+| `caffee_lsp.py` | LSP client (Python diagnostics/definition/hover/completion, with fallback) |
 | `caffee_constants.py` | Version and shared constants (also where the packaging reads the version from) |
 
 Distribution is via pip; that's the main route. Copying by hand works too, but you need all the `caffee_*.py` files next to `caffee.py`, not just the one file.

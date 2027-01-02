@@ -151,6 +151,7 @@ from caffee_external import (
     diagnostic_inline_text, diagnostics_signature,
     normalize_auto_lint_interval, run_formatter, run_linter)
 from caffee_keybindings import key_event_matches, resolve_keybindings
+from caffee_lsp import LspClient, is_python_filename
 from caffee_navigation import Bookmarks, JumpHistory
 from caffee_project import Gitignore, editorconfig_settings
 from caffee_transform import cleanup_on_save, transform_lines
@@ -466,6 +467,8 @@ DEFAULT_CONFIG = {
     "linters": {}, # 拡張子/言語 -> コマンド (空なら対応言語のデフォルト、""で無効化)
     "show_diagnostics_inline": True, # 診断を編集画面に出すか (重大度色の下線・行末メッセージ・カーソル行はステータスバーにも)
     "auto_lint_interval": 0, # 自動lintの間隔(秒)。0=オフ (デフォルト)。1以上でその秒数ごとに背景でチェックし、結果が変わったときだけ通知
+    "lsp_enabled": True, # LSPを使うか (デフォルトON。Pythonのみ、サーバーが見つかれば自動で使い、無ければ従来方式)
+    "lsp_command": "", # LSPサーバーコマンドの上書き (空なら basedpyright/pyright/pylsp を自動検出)
     "keybindings": {}, # アクション名 -> キー表記 ("^S", "M-q", "F5" 等)
     "check_updates": True, # 起動時にPyPIで新しい正式版を確認するか (成功したら24時間、失敗したら1時間空けて起動し直すまで再確認しない)
     "keep_search_highlight": False, # 検索UIを閉じた後もマッチのハイライトを残すか
@@ -3288,7 +3291,8 @@ class EditorTab:
         self.encoding = "utf-8"  # 元の文字コード (保存時に同じ符号化で書く)
         self.bom = False
         self.editorconfig = {}  # このファイルに効く EditorConfig 解釈済み設定
-        self.diagnostics = []  # lint 結果 [{path,line,col,message}]
+        self.diagnostics = []  # 診断 [{path,line,col,severity,code,message}] (lint/LSP共用)
+        self._lsp_diagnostics_active = False  # diagnostics がLSP由来か
         self._auto_lint_done_snapshot = None  # 自動lint済みのバッファ状態
         self._auto_lint_error = None  # 自動lintで通知済みのエラー (繰り返し騒がない)
         self._external_notified_mtime = None
@@ -3413,6 +3417,10 @@ class Editor(EditorDrawMixin):
         self._auto_lint_last_check = 0.0 # 自動lintを最後に開始した時刻
         self._auto_lint_running = False # 自動lintスレッド実行中か
         self._pending_auto_lint_result = None # 自動lint完了通知待ち
+        self._lsp = None # LspClient (config読込後に作る。起動は遅延)
+        self._lsp_synced = {} # path -> 同期済みスナップショット
+        self._lsp_completion_key = None # 補完リクエスト済みの文脈
+        self._lsp_reason_shown = None # 通知済みのLSP不可理由
         self.tabs = []
         self.active_tab_idx = 0
         self.height, self.width = stdscr.getmaxyx()
@@ -3432,6 +3440,15 @@ class Editor(EditorDrawMixin):
 
         self._custom_keybindings = resolve_keybindings(
             self.config.get("keybindings", {}))
+
+        # LSPクライアント。サーバー探索・起動は Python ファイルを
+        # 開いたときまで遅延する (起動を待たせない)。
+        self._lsp = LspClient(
+            enabled=bool(self.config.get("lsp_enabled", True)),
+            command_override=self.config.get("lsp_command", "")
+            if isinstance(self.config.get("lsp_command", ""), str)
+            else "",
+            root_path=os.getcwd())
 
         # AI API設定もプラグインより前に読む
         self.ai_api_config, ai_api_error = load_ai_api_config()
@@ -3674,6 +3691,10 @@ class Editor(EditorDrawMixin):
             'format': self._command_format,
             'lint': self._command_lint,
             'problems': self._command_problems,
+            'definition': self._command_definition,
+            'def': self._command_definition,
+            'hover': self._command_hover,
+            'lsp': self._command_lsp,
             'record': self._command_record,
         }
         return self.commands
@@ -4551,6 +4572,8 @@ class Editor(EditorDrawMixin):
             elif k == "enable_predictive_text" and not value:
                 for tab in getattr(self, "tabs", []) or []:
                     self._clear_suggestions(tab)
+            elif k in ("lsp_enabled", "lsp_command"):
+                self._reset_lsp_client()
             elif k == "session_restore":
                 if session_restore_mode(value) == "off":
                     self._session_restore_pending = False
@@ -8955,6 +8978,19 @@ class Editor(EditorDrawMixin):
                 saved_msg += f" ({'; '.join(warnings)})"
             self.set_status(saved_msg, timeout=5 if warnings else 3)
 
+            if is_python_filename(filename) \
+                    and getattr(self, "_lsp", None) is not None:
+                _path = os.path.abspath(filename)
+                _snapshot = self._lint_snapshot_key(self.current_tab)
+                self._lsp.mark_saved(
+                    _path,
+                    join_content(
+                        self.buffer.lines, self.current_tab.newline,
+                        self.current_tab.final_newline,
+                        getattr(self.current_tab,
+                                "line_endings", None)),
+                    _snapshot)
+                self._lsp_synced[_path] = _snapshot
             if filename:
                 csv_tab_name = f"csv://{os.path.basename(filename)}"
                 for tab in self.tabs:
@@ -9920,6 +9956,13 @@ class Editor(EditorDrawMixin):
     def _command_lint(self, *args):
         if self._reject_extra_args(args, "lint"):
             return
+        if self._lsp_active_for(self.current_tab):
+            # LSP診断と二重表示しない。lintはLSPが落ちたときの代替。
+            count = len(getattr(self.current_tab, "diagnostics", []))
+            self.set_status(
+                f"LSP diagnostics active ({count} problem(s)). "
+                ":problems for next.", timeout=3)
+            return
         command = command_for(self.config.get("linters", {}),
                               self.filename, self._syntax_name(),
                               defaults=DEFAULT_LINTERS)
@@ -9974,6 +10017,7 @@ class Editor(EditorDrawMixin):
             getattr(tab, "diagnostics", [])) != \
             diagnostics_signature(diagnostics)
         tab.diagnostics = diagnostics
+        tab._lsp_diagnostics_active = False
         if not allow_notify or not is_current:
             return changed and is_current
         if not always_notify and (not changed or self._status_busy()):
@@ -10016,6 +10060,8 @@ class Editor(EditorDrawMixin):
         tab = self.current_tab
         if not tab.filename or getattr(tab, "read_only", False):
             return redraw
+        if self._lsp_active_for(tab):
+            return redraw  # 診断はLSP側。lintと二重に出さない
         snapshot = self._lint_snapshot_key(tab)
         if snapshot == getattr(tab, "_auto_lint_done_snapshot", None):
             return redraw
@@ -10126,6 +10172,8 @@ class Editor(EditorDrawMixin):
         tab = result["tab"]
         if tab not in getattr(self, "tabs", []):
             return False
+        if self._lsp_active_for(tab):
+            return False  # チェック中にLSPが有効化されたら捨てる
         if result["snapshot"] != self._lint_snapshot_key(tab):
             # チェック中に編集された。古い内容への診断は捨て、
             # 次の間隔で新しい内容をチェックする。
@@ -10176,6 +10224,295 @@ class Editor(EditorDrawMixin):
                 f"■ Problem {index}/{len(ordered)} — "
                 f"line {diag['line'] + 1}:{diag['col'] + 1} "
                 f"{diagnostic_inline_text(diag)}",
+                timeout=4)
+
+    # --- LSP (Pythonのみ。詳細は caffee_lsp.py) ---
+    def _reset_lsp_client(self):
+        """lsp_enabled / lsp_command の変更を反映する。"""
+        enabled = bool(self.config.get("lsp_enabled", True))
+        override = self.config.get("lsp_command", "")
+        if not isinstance(override, str):
+            override = ""
+        client = getattr(self, "_lsp", None)
+        if client is not None and client.enabled == enabled \
+                and client.command_override == override:
+            return
+        if client is not None:
+            try:
+                client.shutdown()
+            except Exception:
+                pass
+        for tab in getattr(self, "tabs", []) or []:
+            if getattr(tab, "_lsp_diagnostics_active", False):
+                tab.diagnostics = []
+                tab._lsp_diagnostics_active = False
+                tab._auto_lint_done_snapshot = None
+        self._lsp_synced = {}
+        self._lsp_completion_key = None
+        self._lsp_reason_shown = None
+        self._lsp = LspClient(enabled=enabled,
+                              command_override=override,
+                              root_path=os.getcwd())
+
+    def _lsp_active_for(self, tab):
+        client = getattr(self, "_lsp", None)
+        return bool(client and client.ready
+                    and is_python_filename(
+                        getattr(tab, "filename", None)))
+
+    def _maybe_lsp(self):
+        """メインループから毎回呼ぶ。サーバー起動・同期・結果反映。
+
+        UIをブロックしない。再描画が要れば True。
+        """
+        client = getattr(self, "_lsp", None)
+        if client is None or not client.enabled:
+            return False
+        tabs = getattr(self, "tabs", []) or []
+        python_tabs = [t for t in tabs
+                       if is_python_filename(t.filename)
+                       and not getattr(t, "read_only", False)]
+        if not python_tabs and client.state == "idle":
+            return False
+        redraw = False
+        if python_tabs:
+            client.ensure_started()
+        # 開いている Python タブと同期する (閉じたものは didClose)
+        desired_paths = set()
+        for tab in python_tabs:
+            path = os.path.abspath(tab.filename)
+            desired_paths.add(path)
+            snapshot = self._lint_snapshot_key(tab)
+            if self._lsp_synced.get(path) != snapshot:
+                text = join_content(
+                    tab.buffer.lines, tab.newline, tab.final_newline,
+                    getattr(tab, "line_endings", None))
+                client.set_document(path, text, snapshot)
+                self._lsp_synced[path] = snapshot
+        for path in list(self._lsp_synced):
+            if path not in desired_paths:
+                client.remove_document(path)
+                del self._lsp_synced[path]
+        for event in client.poll():
+            redraw = self._lsp_apply_event(event) or redraw
+        # 状態表示の変化と、使えない理由の一度だけの通知
+        status_key = (client.status_text, client.reason)
+        if status_key != getattr(self, "_lsp_status_cache", None):
+            self._lsp_status_cache = status_key
+            redraw = True
+        if client.state in ("unavailable", "failed") and client.reason \
+                and self._lsp_reason_shown != client.reason \
+                and tabs and is_python_filename(self.filename):
+            self._lsp_reason_shown = client.reason
+            if not self._status_busy():
+                self.set_status(
+                    f"LSP off: {client.reason} "
+                    "(lint / predictive text still work)",
+                    timeout=4)
+                redraw = True
+        return redraw
+
+    def _lsp_apply_event(self, event):
+        kind = event.get("type")
+        if kind == "diagnostics":
+            path = event.get("path")
+            for tab in getattr(self, "tabs", []) or []:
+                if tab.filename and canonical_path(tab.filename) == \
+                        canonical_path(path):
+                    tab.diagnostics = event.get("diagnostics") or []
+                    tab._lsp_diagnostics_active = True
+                    return tab is self.current_tab
+            return False
+        if kind == "status":
+            if event.get("reason"):
+                # サーバーが落ちた。古いLSP診断を残さず lint へ戻す
+                for tab in getattr(self, "tabs", []) or []:
+                    if getattr(tab, "_lsp_diagnostics_active", False):
+                        tab.diagnostics = []
+                        tab._lsp_diagnostics_active = False
+                        tab._auto_lint_done_snapshot = None
+            return True
+        context = event.get("context") or {}
+        if kind == "completion":
+            return self._lsp_apply_completion(event, context)
+        if kind == "hover":
+            text = event.get("result") or ""
+            if text:
+                self.set_status(text, timeout=6)
+            else:
+                self.set_status("No hover information.", timeout=2)
+            return True
+        if kind == "definition":
+            targets = event.get("result") or []
+            if targets:
+                path, line, col = targets[0]
+                self._record_jump(context.get("origin"))
+                if self._jump_to((path, line, col)):
+                    self._record_jump()
+                    extra = f" (+{len(targets) - 1} more)" \
+                        if len(targets) > 1 else ""
+                    self.set_status(
+                        f"{path}:{line + 1}:{col + 1}{extra}",
+                        timeout=3)
+                return True
+            # 定義が取れなければ従来の grep 候補へ。カーソルが
+            # 動いていたら勝手に画面を奪わない。
+            if context.get("tab_id") == id(self.current_tab) \
+                    and (self.cursor_y, self.cursor_x) == \
+                    (context.get("y"), context.get("x")) \
+                    and context.get("word"):
+                self._definition_grep_fallback(context["word"])
+            else:
+                self.set_status("No definition found.", timeout=2)
+            return True
+        return False
+
+    def _lsp_apply_completion(self, event, context):
+        candidates = event.get("result") or []
+        if not candidates:
+            return False  # 予測変換の候補をそのまま残す
+        if context.get("tab_id") != id(self.current_tab):
+            return False
+        y, start_x = context.get("y"), context.get("start_x")
+        if y != self.cursor_y \
+                or not (0 <= y < len(self.buffer.lines)):
+            return False
+        line = self.buffer.lines[y]
+        if not (0 <= start_x <= self.cursor_x <= len(line)):
+            return False
+        if line[start_x:self.cursor_x] != context.get("prefix"):
+            return False  # 入力が進んでいたら古い候補は捨てる
+        merged = list(candidates)
+        for suggestion in self.suggestions:
+            if suggestion not in merged:
+                merged.append(suggestion)
+        self.suggestions = merged[:8]
+        self.suggestion_active = True
+        self.selected_suggestion_idx = 0
+        self.suggestion_word_start = (y, start_x)
+        return True
+
+    def _lsp_maybe_request_completion(self, prefix, start_x):
+        client = getattr(self, "_lsp", None)
+        if not self._lsp_active_for(self.current_tab):
+            return
+        key = (id(self.current_tab), self.cursor_y, start_x, prefix,
+               self._lint_snapshot_key(self.current_tab))
+        if key == self._lsp_completion_key:
+            return
+        self._lsp_completion_key = key
+        line = self.buffer.lines[self.cursor_y]
+        client.request_completion(
+            os.path.abspath(self.filename), self.cursor_y,
+            self.cursor_x, line,
+            {"tab_id": id(self.current_tab), "y": self.cursor_y,
+             "start_x": start_x, "prefix": prefix})
+
+    def _word_at_cursor(self):
+        if not (0 <= self.cursor_y < len(self.buffer.lines)):
+            return ""
+        line = self.buffer.lines[self.cursor_y]
+        x = max(0, min(self.cursor_x, len(line)))
+        start = x
+        while start > 0 and (line[start - 1].isalnum()
+                             or line[start - 1] == "_"):
+            start -= 1
+        end = x
+        while end < len(line) and (line[end].isalnum()
+                                   or line[end] == "_"):
+            end += 1
+        return line[start:end]
+
+    def _command_definition(self, *args):
+        if self._reject_extra_args(args, "definition"):
+            return
+        word = self._word_at_cursor()
+        if not word:
+            self.set_status("No word at cursor.", timeout=2)
+            return
+        if self._lsp_active_for(self.current_tab):
+            line = self.buffer.lines[self.cursor_y]
+            sent = self._lsp.request_definition(
+                os.path.abspath(self.filename), self.cursor_y,
+                self.cursor_x, line,
+                {"tab_id": id(self.current_tab),
+                 "origin": self._current_pos(), "word": word,
+                 "y": self.cursor_y, "x": self.cursor_x})
+            if sent:
+                self.set_status(
+                    f"LSP: looking up '{word}'...", timeout=3)
+                return
+        self._definition_grep_fallback(word)
+
+    def _definition_grep_fallback(self, word):
+        """LSPが使えないときの定義候補 (grep)。定義行を先に出す。"""
+        results, truncated, error = grep_search(
+            ".", word, regex=False, case_sensitive=True,
+            whole_word=True,
+            respect_gitignore=self.config.get(
+                "respect_gitignore", True))
+        if not results:
+            self.set_status(
+                error or f"No definition candidates for '{word}'.",
+                timeout=3)
+            return
+        definition_re = re.compile(
+            r"^\s*(async\s+def|def|class)\s+" + re.escape(word)
+            + r"\b|^\s*" + re.escape(word) + r"\s*[:=]")
+        results = sorted(
+            results,
+            key=lambda r: (0 if definition_re.search(r[3]) else 1,
+                           r[0], r[1]))
+        items = [f"{path}:{lineno}:{col + 1}: {text.strip()}"
+                 for path, lineno, col, text in results]
+        title = f"--- Definition candidates: {word} " \
+                f"({len(results)} matches" \
+                + (", truncated)" if truncated else ")")
+        idx = self._select_from_list(title, items, return_index=True)
+        if idx is None:
+            return
+        path, lineno, col, _text = results[idx]
+        self._record_jump()
+        if self._command_open(path):
+            self.move_cursor_to(max(0, lineno - 1), col)
+            self._record_jump()
+            self.set_status(f"{path}:{lineno}:{col + 1}", timeout=3)
+
+    def _command_hover(self, *args):
+        if self._reject_extra_args(args, "hover"):
+            return
+        if not self._lsp_active_for(self.current_tab):
+            client = getattr(self, "_lsp", None)
+            reason = client.reason if client else "not available"
+            self.set_status(f"LSP off: {reason}", timeout=3)
+            return
+        line = self.buffer.lines[self.cursor_y]
+        sent = self._lsp.request_hover(
+            os.path.abspath(self.filename), self.cursor_y,
+            self.cursor_x, line,
+            {"tab_id": id(self.current_tab)})
+        if sent:
+            self.set_status("LSP: hover...", timeout=3)
+
+    def _command_lsp(self, *args):
+        if self._reject_extra_args(args, "lsp"):
+            return
+        client = getattr(self, "_lsp", None)
+        if client is None:
+            self.set_status("LSP: not initialized.", timeout=3)
+            return
+        if client.state == "ready":
+            self.set_status(
+                f"LSP: {client.server_name} (Python). "
+                "F12 definition, Alt+H hover.", timeout=4)
+        elif client.state == "starting":
+            self.set_status(
+                f"LSP: starting {client.server_name}...",
+                timeout=3)
+        else:
+            self.set_status(
+                f"LSP off: {client.reason or client.state} "
+                "(setting.json: lsp_enabled / lsp_command)",
                 timeout=4)
 
     # --- マクロ記録 ---
@@ -10288,6 +10625,8 @@ class Editor(EditorDrawMixin):
             "template": self._select_and_insert_template,
             "relative_linenum": self.toggle_relative_linenum,
             "split_pane": self.switch_split_pane,
+            "lsp_definition": self._command_definition,
+            "lsp_hover": self._command_hover,
         }
         if action == "mark":
             if self.mark_pos is not None:
@@ -10538,8 +10877,15 @@ class Editor(EditorDrawMixin):
 
     # --- Predictive Text Methods ---
     def _update_suggestions(self):
-        """カーソル位置に基づいて予測変換の候補を更新する (タブ単位)。"""
-        if not self.config.get("enable_predictive_text", False):
+        """カーソル位置に基づいて補完候補を更新する (タブ単位)。
+
+        予測変換を即座に出し、LSPが有効なら裏で候補を取りに行って
+        届いたら差し替える (入力をもたつかせない)。
+        """
+        predictive = bool(
+            self.config.get("enable_predictive_text", False))
+        if not predictive and not self._lsp_active_for(
+                self.current_tab):
             self._clear_suggestions()
             return
         if not (0 <= self.cursor_y < len(self.buffer.lines)):
@@ -10564,15 +10910,16 @@ class Editor(EditorDrawMixin):
             self._clear_suggestions()
             return
 
-        # Scan buffer for suggestions
+        # Scan buffer for suggestions (予測変換。LSP候補は後から差し替え)
         candidates = set()
-        # \b is word boundary, re.escape escapes special characters in the word
-        pattern = re.compile(r'\b' + re.escape(current_word) + r'\w*\b')
-        for buffer_line in self.buffer.lines:
-            for match in pattern.finditer(buffer_line):
-                # 自分自身は候補に含めない
-                if match.group(0) != current_word:
-                    candidates.add(match.group(0))
+        if predictive:
+            # \b is word boundary, re.escape escapes special characters in the word
+            pattern = re.compile(r'\b' + re.escape(current_word) + r'\w*\b')
+            for buffer_line in self.buffer.lines:
+                for match in pattern.finditer(buffer_line):
+                    # 自分自身は候補に含めない
+                    if match.group(0) != current_word:
+                        candidates.add(match.group(0))
 
         # Sort and limit suggestions
         sorted_candidates = sorted(list(candidates))
@@ -10584,6 +10931,7 @@ class Editor(EditorDrawMixin):
             self.suggestion_word_start = (self.cursor_y, start_x)
         else:
             self._clear_suggestions()
+        self._lsp_maybe_request_completion(current_word, start_x)
 
     def _apply_suggestion(self):
         """選択された予測候補を適用する。位置が合わなければ何もしない。"""
@@ -11692,7 +12040,9 @@ class Editor(EditorDrawMixin):
             return True
         if self._dispatch_custom_keybinding(alt_char=char):
             return True
-        if char == "b":
+        if char in ("h", "H"):
+            self._command_hover()
+        elif char == "b":
             self._move_word(-1)
         elif char == "f":
             self._move_word(1)
@@ -11702,6 +12052,19 @@ class Editor(EditorDrawMixin):
             self._delete_word(1)
         # その他の Alt+文字は消費して捨てる (本文汚染防止)
         return True
+
+    @staticmethod
+    def _csi_fkey(seq):
+        """F1〜F12 の CSI/SS3 シーケンスを番号にする (違えば None)。
+
+        keypad 変換されない端末では F12 等が ESC[24~ の形で来る。
+        """
+        return {
+            "OP": 1, "OQ": 2, "OR": 3, "OS": 4,
+            "[11~": 1, "[12~": 2, "[13~": 3, "[14~": 4,
+            "[15~": 5, "[17~": 6, "[18~": 7, "[19~": 8,
+            "[20~": 9, "[21~": 10, "[23~": 11, "[24~": 12,
+        }.get(seq)
 
     def _dispatch_csi_sequence(self, seq):
         """CSIシーケンスを現在のフォーカス先へ振り分ける。常に消費する。"""
@@ -11724,6 +12087,18 @@ class Editor(EditorDrawMixin):
                 self.terminal.restart()
                 return True
             self._terminal_write("\x1b" + seq)
+            return True
+        fkey = self._csi_fkey(seq)
+        if fkey is not None:
+            if self.active_pane == 'editor' \
+                    and not getattr(self, "search_mode", False):
+                if self._dispatch_custom_keybinding(
+                        key_code=curses.KEY_F1 + fkey - 1):
+                    return True
+                if fkey == 12:
+                    self._command_definition()
+                elif fkey == 6:
+                    self.switch_split_pane()
             return True
         if action is None:
             return True
@@ -12907,6 +13282,8 @@ class Editor(EditorDrawMixin):
                 if self.explorer.maybe_auto_refresh():
                     needs_redraw = True
             self._maybe_autosave()
+            if self._maybe_lsp():
+                needs_redraw = True
             if self._maybe_auto_lint():
                 needs_redraw = True
             if time.time() - self._last_session_save > 2:
@@ -13291,11 +13668,14 @@ class Editor(EditorDrawMixin):
                         curses.KEY_UP, curses.KEY_DOWN,
                         curses.KEY_LEFT, curses.KEY_RIGHT,
                         curses.KEY_HOME, curses.KEY_END,
-                        curses.KEY_PPAGE, curses.KEY_NPAGE):
+                        curses.KEY_PPAGE, curses.KEY_NPAGE,
+                        curses.KEY_F12):
                     self.set_status("This is a read-only buffer.", timeout=2)
                     continue
 
-            if key_code == CTRL_D:
+            if key_code == curses.KEY_F12:
+                self._command_definition()
+            elif key_code == CTRL_D:
                 self.show_diff()
             elif key_code == CTRL_C:
                 self.perform_copy()
@@ -13467,6 +13847,12 @@ def main(stdscr, start_time):
             try:
                 # 終了時点のタブ構成を保存 (復元待ち中は上書きしない)
                 editor._save_session_now()
+            except Exception:
+                pass
+            try:
+                # LSPサーバーを残さない
+                if getattr(editor, "_lsp", None) is not None:
+                    editor._lsp.shutdown()
             except Exception:
                 pass
         # ブラケットペーストモードを無効化

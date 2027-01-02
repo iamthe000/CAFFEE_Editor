@@ -1,0 +1,804 @@
+"""LSP (Language Server Protocol) クライアント。
+
+beta 第一弾は Python のみ。診断・定義ジャンプ・ホバー・補完の
+4機能だけを扱い、リネームやコードアクションは入れない。
+
+設計の要点 (壊れ方を「LSPだけ効かなくなる」に閉じ込める):
+- サーバーが見つからなければ何も起きない。自動ダウンロードや
+  自動インストールはしない。
+- 受信は専用スレッド、結果の反映はメインループの poll() だけ。
+  UI スレッドはサーバー応答を待たない (全リクエストに期限付き)。
+- サーバーが死ぬ・固まる・繰り返し失敗したら、そのセッションでは
+  諦めて従来方式 (lint / 予測変換 / grep) へフォールバックする。
+- ドキュメント同期は全文送信。didOpen/didChange/didSave/didClose
+  の対応をこのモジュール内で完結させる。
+- 位置は LSP の UTF-16 単位と Python 文字列の添字をここで変換する。
+  表示幅 (全角2セル) は描画側の仕事で、ここでは扱わない。
+"""
+import json
+import os
+import pathlib
+import queue
+import re
+import shlex
+import shutil
+import subprocess
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+PYTHON_EXTENSIONS = (".py", ".pyw", ".pyi")
+
+# 検出順。--stdio が要るサーバーと要らないサーバーが混ざる。
+DEFAULT_SERVERS = (
+    ("basedpyright-langserver", ("--stdio",)),
+    ("pyright-langserver", ("--stdio",)),
+    ("pylsp", ()),
+)
+
+INITIALIZE_TIMEOUT_SEC = 15.0
+REQUEST_TIMEOUT_SEC = 3.0
+COMPLETION_TIMEOUT_SEC = 2.0
+CHANGE_DEBOUNCE_SEC = 0.3
+MAX_FAILURES = 3  # これだけ失敗したらセッション中は諦める
+MAX_DIAGNOSTICS = 500
+MAX_COMPLETION_ITEMS = 50
+
+_SEVERITY_NAMES = {1: "ERROR", 2: "WARN", 3: "INFO", 4: "INFO"}
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class LspProtocolError(Exception):
+    """フレーミングや JSON が壊れているときに送出する。"""
+
+
+def is_python_filename(filename):
+    if not filename or "://" in filename:
+        return False
+    return os.path.splitext(filename)[1].lower() in PYTHON_EXTENSIONS
+
+
+# --- 位置変換 (UTF-16 単位 <-> Python 文字列の添字) ---
+
+def utf16_length(text):
+    """文字列の UTF-16 コードユニット数。"""
+    return len(text.encode("utf-16-le")) // 2
+
+
+def py_index_to_utf16(line, index):
+    """行内の Python 添字を UTF-16 単位の列へ変換する。"""
+    index = max(0, min(index, len(line)))
+    return utf16_length(line[:index])
+
+
+def utf16_to_py_index(line, column):
+    """UTF-16 単位の列を行内の Python 添字へ変換する。
+
+    サロゲートペアの途中を指していたら、その文字の直後へ寄せる
+    (文字の真ん中にカーソルは置けないため)。
+    """
+    if column <= 0:
+        return 0
+    units = 0
+    for i, ch in enumerate(line):
+        width = 2 if ord(ch) > 0xFFFF else 1
+        if units + width > column:
+            return i + 1 if width == 2 and units < column else i
+        units += width
+    return len(line)
+
+
+# --- URI 変換 ---
+
+def path_to_uri(path):
+    return pathlib.Path(os.path.abspath(path)).as_uri()
+
+
+def uri_to_path(uri):
+    if not isinstance(uri, str) or not uri.startswith("file:"):
+        return None
+    parsed = urllib.parse.urlparse(uri)
+    path = urllib.request.url2pathname(parsed.path)
+    if parsed.netloc and parsed.netloc not in ("", "localhost"):
+        path = "//" + parsed.netloc + path
+    return path or None
+
+
+# --- フレーミング ---
+
+def encode_message(message):
+    body = json.dumps(message, ensure_ascii=False).encode("utf-8")
+    return b"Content-Length: %d\r\n\r\n" % len(body) + body
+
+
+def read_message(stream):
+    """1メッセージ読む。EOF なら None、壊れていたら例外。"""
+    headers = {}
+    while True:
+        line = stream.readline()
+        if not line:
+            return None
+        line = line.strip()
+        if not line:
+            break
+        if b":" not in line:
+            raise LspProtocolError(f"bad header line: {line!r}")
+        name, value = line.split(b":", 1)
+        headers[name.strip().lower()] = value.strip()
+    try:
+        length = int(headers[b"content-length"])
+    except (KeyError, ValueError) as e:
+        raise LspProtocolError("missing Content-Length") from e
+    if length < 0 or length > 64 * 1024 * 1024:
+        raise LspProtocolError(f"implausible Content-Length: {length}")
+    body = b""
+    while len(body) < length:
+        chunk = stream.read(length - len(body))
+        if not chunk:
+            return None
+        body += chunk
+    try:
+        message = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise LspProtocolError(f"bad JSON body: {e}") from e
+    if not isinstance(message, dict):
+        raise LspProtocolError("message is not an object")
+    return message
+
+
+# --- サーバー検出 ---
+
+def find_server_command(override="", which=None):
+    """使うサーバーのコマンドを決める。
+
+    戻り値: (argv or None, 表示名, 使えない理由 or "")
+    override が指定されていればそれだけを試す (無ければフォールバック)。
+    自動インストールはしない。
+    """
+    which = which or shutil.which
+    if override and override.strip():
+        try:
+            argv = shlex.split(override)
+        except ValueError:
+            return None, "", "lsp_command is not a valid command"
+        if not argv:
+            return None, "", "lsp_command is empty"
+        found = which(argv[0])
+        if not found:
+            return None, argv[0], f"{argv[0]} not found"
+        return [found] + argv[1:], os.path.basename(argv[0]), ""
+    for name, args in DEFAULT_SERVERS:
+        found = which(name)
+        if found:
+            return [found] + list(args), name, ""
+    names = "/".join(name for name, _ in DEFAULT_SERVERS)
+    return None, "", f"no Python language server ({names})"
+
+
+# --- 結果の変換 (純粋関数。テストしやすいよう分離) ---
+
+def convert_diagnostics(path, raw_diagnostics, lines):
+    """publishDiagnostics を既存の診断形式へ変換する。
+
+    既存形式: {path, line, col, severity, code, message}
+    (line/col は 0 始まり、col は Python 文字列の添字)。
+    """
+    out = []
+    for diag in (raw_diagnostics or [])[:MAX_DIAGNOSTICS]:
+        if not isinstance(diag, dict):
+            continue
+        rng = diag.get("range") or {}
+        start = rng.get("start") or {}
+        line_no = start.get("line")
+        if not isinstance(line_no, int) or line_no < 0:
+            continue
+        line_text = lines[line_no] if line_no < len(lines) else ""
+        col = utf16_to_py_index(line_text, start.get("character") or 0)
+        code = diag.get("code")
+        source = diag.get("source")
+        out.append({
+            "path": path,
+            "line": line_no,
+            "col": col,
+            "severity": _SEVERITY_NAMES.get(diag.get("severity"), "INFO"),
+            "code": str(code) if code not in (None, "") else "",
+            "message": " ".join(
+                str(diag.get("message") or "").split()),
+            "source": str(source) if source else "lsp",
+        })
+    return out
+
+
+def _location_target(item, lines_for_path):
+    """Location / LocationLink 1件を (path, line, col) にする。"""
+    if not isinstance(item, dict):
+        return None
+    uri = item.get("uri") or item.get("targetUri")
+    rng = item.get("range") or item.get("targetSelectionRange") \
+        or item.get("targetRange") or {}
+    path = uri_to_path(uri)
+    if not path:
+        return None
+    start = rng.get("start") or {}
+    line_no = start.get("line")
+    if not isinstance(line_no, int) or line_no < 0:
+        return None
+    lines = lines_for_path(path) or []
+    line_text = lines[line_no] if line_no < len(lines) else ""
+    col = utf16_to_py_index(line_text, start.get("character") or 0)
+    return (path, line_no, col)
+
+
+def convert_definition(result, lines_for_path):
+    """定義ジャンプ結果を [(path, line, col), ...] にする。"""
+    if result is None:
+        return []
+    items = result if isinstance(result, list) else [result]
+    targets = []
+    for item in items:
+        target = _location_target(item, lines_for_path)
+        if target and target not in targets:
+            targets.append(target)
+    return targets
+
+
+def convert_hover(result):
+    """ホバー結果を1〜数行のプレーンテキストにする。無ければ ""。"""
+    if not isinstance(result, dict):
+        return ""
+    contents = result.get("contents")
+    texts = []
+
+    def collect(value):
+        if isinstance(value, str):
+            texts.append(value)
+        elif isinstance(value, dict):
+            if isinstance(value.get("value"), str):
+                texts.append(value["value"])
+        elif isinstance(value, list):
+            for entry in value:
+                collect(entry)
+
+    collect(contents)
+    cleaned = []
+    for text in texts:
+        for line in text.splitlines():
+            line = line.strip()
+            if line.startswith("```"):
+                continue
+            if line:
+                cleaned.append(line)
+    return " ".join(cleaned[:6])[:300]
+
+
+def convert_completion(result, prefix=""):
+    """補完結果を候補文字列リストにする。
+
+    既存の予測変換UIは単語単位の候補しか扱えないので、識別子として
+    そのまま挿入できるものだけ残す (スニペット展開はしない)。
+    """
+    if isinstance(result, dict):
+        items = result.get("items") or []
+    elif isinstance(result, list):
+        items = result
+    else:
+        items = []
+    ranked = []
+    seen = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        text = None
+        edit = item.get("textEdit")
+        if isinstance(edit, dict) and isinstance(
+                edit.get("newText"), str):
+            text = edit["newText"]
+        elif isinstance(item.get("insertText"), str):
+            text = item["insertText"]
+        elif isinstance(item.get("label"), str):
+            text = item["label"]
+        if not text or not _IDENT_RE.match(text):
+            continue
+        if prefix and not text.startswith(prefix):
+            continue
+        if text == prefix or text in seen:
+            continue
+        seen.add(text)
+        ranked.append((str(item.get("sortText") or text), text))
+    ranked.sort()
+    return [text for _sort, text in ranked[:MAX_COMPLETION_ITEMS]]
+
+
+# --- クライアント本体 ---
+
+class LspClient:
+    """Python 用 LSP クライアント。メインスレッドからだけ触る。
+
+    受信スレッドは生メッセージをキューへ入れるだけで、状態変更は
+    poll() の中 (メインループ) で行う。
+    """
+
+    def __init__(self, enabled=True, command_override="",
+                 root_path=None, which=None, popen=None,
+                 clock=None):
+        self.enabled = bool(enabled)
+        self.command_override = command_override or ""
+        self.root_path = root_path or os.getcwd()
+        self._which = which
+        self._popen = popen or subprocess.Popen
+        self._clock = clock or time.monotonic
+        # idle / starting / ready / unavailable / failed / disabled
+        self.state = "idle" if self.enabled else "disabled"
+        self.server_name = ""
+        self.reason = "" if self.enabled else "disabled in settings"
+        self.failure_count = 0
+        self._proc = None
+        self._reader = None
+        self._events = queue.Queue()
+        self._next_id = 1
+        self._pending = {}  # id -> {kind, context, deadline}
+        self._desired = {}  # uri -> {path, text, snapshot}
+        self._open = {}     # uri -> {version, snapshot, text}
+        self._change_due = {}  # uri -> 送信予定時刻
+        self._diagnostics = {}  # uri -> [診断...]
+        self._shutdown = False
+
+    # -- 状態表示 --
+
+    @property
+    def ready(self):
+        return self.state == "ready"
+
+    @property
+    def status_text(self):
+        if self.state == "ready":
+            return f"LSP:{self.server_name}"
+        if self.state == "starting":
+            return "LSP:..."
+        return "LSP:off"
+
+    def _set_unavailable(self, reason):
+        self.state = "unavailable"
+        self.reason = reason
+
+    def _note_failure(self, reason):
+        self.failure_count += 1
+        self.reason = reason
+        if self.failure_count >= MAX_FAILURES:
+            self.state = "failed"
+            self._kill_proc()
+
+    # -- 起動 --
+
+    def ensure_started(self):
+        """必要ならサーバー起動を始める。待たない。開始したら True。"""
+        if not self.enabled or self._shutdown:
+            return False
+        if self.state in ("starting", "ready", "unavailable",
+                          "failed", "disabled"):
+            return False
+        argv, name, error = find_server_command(
+            self.command_override, which=self._which)
+        if not argv:
+            self.server_name = name
+            self._set_unavailable(error)
+            return False
+        self.server_name = name
+        try:
+            self._proc = self._popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                cwd=self.root_path if os.path.isdir(self.root_path)
+                else None,
+            )
+        except OSError as e:
+            self._note_failure(f"cannot start {name}: {e}")
+            if self.state != "failed":
+                # 起動自体ができないなら再試行しても同じ。諦める。
+                self._set_unavailable(self.reason)
+            return False
+        self.state = "starting"
+        self._reader = threading.Thread(
+            target=self._read_loop, args=(self._proc,),
+            daemon=True, name="caffee-lsp-reader")
+        self._reader.start()
+        root_uri = path_to_uri(self.root_path)
+        self._send_request("initialize", {
+            "processId": os.getpid(),
+            "rootUri": root_uri,
+            "workspaceFolders": [
+                {"uri": root_uri, "name": os.path.basename(
+                    self.root_path) or "root"}],
+            "capabilities": {
+                "textDocument": {
+                    "synchronization": {
+                        "didSave": True,
+                        "dynamicRegistration": False,
+                    },
+                    "publishDiagnostics": {
+                        "relatedInformation": False,
+                    },
+                    "definition": {"linkSupport": True},
+                    "hover": {"contentFormat": ["plaintext",
+                                                "markdown"]},
+                    "completion": {
+                        "completionItem": {"snippetSupport": False},
+                    },
+                },
+                "workspace": {"configuration": True},
+            },
+            "general": {"positionEncodings": ["utf-16"]},
+        }, kind="initialize", context={},
+            timeout=INITIALIZE_TIMEOUT_SEC)
+        return True
+
+    def _read_loop(self, proc):
+        try:
+            while True:
+                message = read_message(proc.stdout)
+                if message is None:
+                    break
+                self._events.put(message)
+        except Exception as e:  # 壊れた出力でエディタを巻き込まない
+            self._events.put({"_lsp_error": str(e)})
+        finally:
+            self._events.put({"_lsp_closed": True})
+
+    # -- 送信 --
+
+    def _send(self, message):
+        proc = self._proc
+        if proc is None or proc.stdin is None:
+            return False
+        try:
+            proc.stdin.write(encode_message(message))
+            proc.stdin.flush()
+            return True
+        except (OSError, ValueError):
+            return False
+
+    def _send_request(self, method, params, kind, context,
+                      timeout=REQUEST_TIMEOUT_SEC):
+        request_id = self._next_id
+        self._next_id += 1
+        if not self._send({"jsonrpc": "2.0", "id": request_id,
+                           "method": method, "params": params}):
+            return None
+        self._pending[request_id] = {
+            "kind": kind, "context": context,
+            "deadline": self._clock() + timeout,
+        }
+        return request_id
+
+    def _send_notification(self, method, params):
+        return self._send({"jsonrpc": "2.0", "method": method,
+                           "params": params})
+
+    # -- ドキュメント同期 --
+
+    def set_document(self, path, text, snapshot):
+        """開いている Python ファイルの現在内容を伝える (毎回呼んでよい)。"""
+        if not self.enabled:
+            return
+        uri = path_to_uri(path)
+        current = self._desired.get(uri)
+        if current and current["snapshot"] == snapshot:
+            return
+        self._desired[uri] = {"path": path, "text": text,
+                              "snapshot": snapshot}
+        if self.ready:
+            self._change_due[uri] = self._clock() + CHANGE_DEBOUNCE_SEC
+
+    def remove_document(self, path):
+        uri = path_to_uri(path)
+        self._desired.pop(uri, None)
+        self._change_due.pop(uri, None)
+        self._diagnostics.pop(uri, None)
+        if uri in self._open:
+            del self._open[uri]
+            if self.ready:
+                self._send_notification(
+                    "textDocument/didClose",
+                    {"textDocument": {"uri": uri}})
+
+    def mark_saved(self, path, text, snapshot):
+        self.set_document(path, text, snapshot)
+        if not self.ready:
+            return
+        uri = path_to_uri(path)
+        self._flush_document(uri)
+        if uri in self._open:
+            self._send_notification(
+                "textDocument/didSave",
+                {"textDocument": {"uri": uri}, "text": text})
+
+    def _flush_document(self, uri):
+        desired = self._desired.get(uri)
+        if not desired or not self.ready:
+            return
+        opened = self._open.get(uri)
+        if opened is None:
+            self._open[uri] = {"version": 1,
+                               "snapshot": desired["snapshot"],
+                               "text": desired["text"]}
+            self._send_notification("textDocument/didOpen", {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "python",
+                    "version": 1,
+                    "text": desired["text"],
+                }})
+        elif opened["snapshot"] != desired["snapshot"]:
+            opened["version"] += 1
+            opened["snapshot"] = desired["snapshot"]
+            opened["text"] = desired["text"]
+            self._send_notification("textDocument/didChange", {
+                "textDocument": {"uri": uri,
+                                 "version": opened["version"]},
+                "contentChanges": [{"text": desired["text"]}],
+            })
+        self._change_due.pop(uri, None)
+
+    def _flush_due_documents(self):
+        now = self._clock()
+        for uri, due in list(self._change_due.items()):
+            if now >= due:
+                self._flush_document(uri)
+
+    def document_lines(self, path):
+        uri = path_to_uri(path)
+        desired = self._desired.get(uri)
+        if desired:
+            return desired["text"].split("\n")
+        return None
+
+    def diagnostics_for(self, path):
+        return list(self._diagnostics.get(path_to_uri(path), []))
+
+    # -- リクエスト (非同期。結果は poll() のイベントで返る) --
+
+    def _position_params(self, path, line, col, line_text):
+        return {
+            "textDocument": {"uri": path_to_uri(path)},
+            "position": {
+                "line": line,
+                "character": py_index_to_utf16(line_text, col),
+            },
+        }
+
+    def request_definition(self, path, line, col, line_text, context):
+        if not self.ready:
+            return False
+        self._flush_document(path_to_uri(path))
+        return self._send_request(
+            "textDocument/definition",
+            self._position_params(path, line, col, line_text),
+            kind="definition", context=context) is not None
+
+    def request_hover(self, path, line, col, line_text, context):
+        if not self.ready:
+            return False
+        self._flush_document(path_to_uri(path))
+        return self._send_request(
+            "textDocument/hover",
+            self._position_params(path, line, col, line_text),
+            kind="hover", context=context) is not None
+
+    def request_completion(self, path, line, col, line_text, context):
+        if not self.ready:
+            return False
+        self._flush_document(path_to_uri(path))
+        return self._send_request(
+            "textDocument/completion",
+            self._position_params(path, line, col, line_text),
+            kind="completion", context=context,
+            timeout=COMPLETION_TIMEOUT_SEC) is not None
+
+    # -- 受信処理 (メインループから) --
+
+    def poll(self):
+        """溜まったイベントを処理し、エディタ向けイベント列を返す。
+
+        イベント: {type: diagnostics|definition|hover|completion|
+                        status, ...}
+        definition/hover/completion は context をそのまま返す。
+        失敗・タイムアウト時は result が None / 空で返るので、
+        呼び出し側は従来方式へフォールバックする。
+        """
+        events = []
+        if not self.enabled:
+            return events
+        self._flush_due_documents()
+        while True:
+            try:
+                message = self._events.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                self._handle_message(message, events)
+            except Exception:
+                # 1件の壊れたメッセージで全体を止めない
+                continue
+        self._check_deadlines(events)
+        if self._proc is not None and self.state in (
+                "starting", "ready") and self._proc.poll() is not None:
+            self._handle_server_gone("language server exited", events)
+        return events
+
+    def _handle_message(self, message, events):
+        if message.get("_lsp_closed"):
+            if self.state in ("starting", "ready"):
+                self._handle_server_gone(
+                    "language server closed the connection", events)
+            return
+        if message.get("_lsp_error"):
+            if self.state in ("starting", "ready"):
+                self._handle_server_gone(
+                    f"language server protocol error: "
+                    f"{message['_lsp_error']}", events)
+            return
+        method = message.get("method")
+        if method and "id" in message:
+            # サーバーからのリクエスト。最低限の応答だけ返す。
+            self._answer_server_request(message)
+            return
+        if method == "textDocument/publishDiagnostics":
+            params = message.get("params") or {}
+            uri = params.get("uri")
+            desired = self._desired.get(uri)
+            if uri and desired:
+                lines = desired["text"].split("\n")
+                diagnostics = convert_diagnostics(
+                    desired["path"], params.get("diagnostics"), lines)
+                self._diagnostics[uri] = diagnostics
+                events.append({"type": "diagnostics",
+                               "path": desired["path"],
+                               "diagnostics": diagnostics})
+            return
+        if method:
+            return  # その他の通知は無視
+        request_id = message.get("id")
+        pending = self._pending.pop(request_id, None)
+        if pending is None:
+            return
+        kind = pending["kind"]
+        context = pending["context"]
+        if "error" in message:
+            error = message.get("error") or {}
+            detail = error.get("message") or "request failed"
+            if kind == "initialize":
+                self._handle_server_gone(
+                    f"initialize failed: {detail}", events)
+            else:
+                events.append({"type": kind, "context": context,
+                               "result": None, "error": str(detail)})
+            return
+        result = message.get("result")
+        if kind == "initialize":
+            self.state = "ready"
+            self.failure_count = 0
+            self.reason = ""
+            self._send_notification("initialized", {})
+            for uri in list(self._desired):
+                self._flush_document(uri)
+            events.append({"type": "status",
+                           "status": self.status_text})
+        elif kind == "definition":
+            events.append({
+                "type": "definition", "context": context,
+                "result": convert_definition(
+                    result, self._lines_for_path)})
+        elif kind == "hover":
+            events.append({"type": "hover", "context": context,
+                           "result": convert_hover(result)})
+        elif kind == "completion":
+            events.append({
+                "type": "completion", "context": context,
+                "result": convert_completion(
+                    result, context.get("prefix", ""))})
+
+    def _lines_for_path(self, path):
+        lines = self.document_lines(path)
+        if lines is not None:
+            return lines
+        try:
+            with open(path, "r", encoding="utf-8",
+                      errors="replace") as f:
+                return f.read(2 * 1024 * 1024).split("\n")
+        except OSError:
+            return []
+
+    def _answer_server_request(self, message):
+        method = message.get("method")
+        params = message.get("params") or {}
+        if method == "workspace/configuration":
+            items = params.get("items") or []
+            result = [None] * len(items)
+        else:
+            result = None
+        self._send({"jsonrpc": "2.0", "id": message.get("id"),
+                    "result": result})
+
+    def _check_deadlines(self, events):
+        now = self._clock()
+        for request_id, pending in list(self._pending.items()):
+            if now < pending["deadline"]:
+                continue
+            del self._pending[request_id]
+            kind = pending["kind"]
+            if kind == "initialize":
+                self._handle_server_gone(
+                    "language server did not respond", events)
+            else:
+                self._note_failure(f"{kind} timed out")
+                events.append({"type": kind,
+                               "context": pending["context"],
+                               "result": None, "error": "timed out"})
+
+    def _handle_server_gone(self, reason, events):
+        was_active = self.state in ("starting", "ready")
+        self._kill_proc()
+        self._open.clear()
+        self._diagnostics.clear()
+        pending = list(self._pending.values())
+        self._pending.clear()
+        if not was_active:
+            return
+        self._note_failure(reason)
+        if self.state != "failed":
+            # 一度死んだら自動再起動はしない (再起動ループ防止)。
+            # 次回起動時にまた試す。
+            self.state = "unavailable"
+        for item in pending:
+            if item["kind"] != "initialize":
+                events.append({"type": item["kind"],
+                               "context": item["context"],
+                               "result": None, "error": reason})
+        events.append({"type": "status", "status": self.status_text,
+                       "reason": self.reason})
+
+    def _kill_proc(self):
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except OSError:
+            pass
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                if stream is not None:
+                    stream.close()
+            except (OSError, ValueError):
+                pass
+
+    def shutdown(self):
+        """終了時に子プロセスを残さない。長く待たない。"""
+        self._shutdown = True
+        proc = self._proc
+        if proc is None:
+            return
+        if self.state == "ready":
+            self._send({"jsonrpc": "2.0", "id": self._next_id,
+                        "method": "shutdown", "params": None})
+            self._send_notification("exit", None)
+        self._proc = None
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        except OSError:
+            pass
+        for stream in (proc.stdin, proc.stdout):
+            try:
+                if stream is not None:
+                    stream.close()
+            except (OSError, ValueError):
+                pass

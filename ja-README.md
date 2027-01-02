@@ -55,6 +55,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 - **ビルド&実行** — `Ctrl+B` で、未保存なら保存してから、現在のファイルを統合ターミナルで実行します。拡張子ごとの実行コマンドが17言語・22拡張子分あります（C++の `.cpp`/`.cc`、TypeScriptの `.ts`/`.tsx`、シェルの `.sh`/`.bash`、Kotlinの `.kt`/`.kts`、Elixirの `.ex`/`.exs` はそれぞれ同じコマンドです）。プラグインで追加もできます。
 - **マクロとプラグイン** — 小さなマクロ言語CAFFEINE（後述）と、`~/.caffee_setting/plugins/` のPythonプラグイン。
 - **AIコマンド** — `:gemini`、`:openai`、`:claude` でAIに質問できます。コンテキストとして送られるのは選択範囲がある時だけで、選択がなければプロンプトだけが送られます。バッファ全体は送られません。APIキーが要ります。設定の項を参照。
+- **LSP（beta、Pythonのみ）** — Pythonの言語サーバー（`basedpyright-langserver`、`pyright-langserver`、`pylsp` の順で検出）が入っていれば自動で使います。診断はいつものインライン表示、`F12`（`:definition`）で定義ジャンプ、`Alt+H`（`:hover`）で型・ドキュメントをステータスバーに表示、補完候補もサーバーから来ます（予測変換が先に出て、サーバーの応答で差し替わります）。有効な間はステータスバーに `LSP:<サーバー名>` と出ます。自動ダウンロード・自動インストールはしません。サーバーが無い、死んだ、応答しない場合は静かに従来方式（lint・予測変換・grepの定義候補）へ戻り、`LSP:off` と理由が一度だけ出ます（`:lsp` で現在の状態を確認できます）。LSP診断が有効な間は `:lint` / 自動lint は二重表示防止のため動きません。無効化は `"lsp_enabled": false`、サーバー指定は `"lsp_command": "pyright-langserver --stdio"` のように書きます。
 
 ブレッドクラムバーにはファイルパスと、今いる関数/クラスが出ます。同じ名前はステータスバーにも `fn:<名前>` と出るので（下の `show_current_function` 参照）、ブレッドクラムを切っても消えません。Nerd Fontがあればアイコンもまともに出ます。入っていない場合はインストールを手伝う表示が出ます。
 
@@ -158,6 +159,9 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 | `jumpback` / `jumpforward` | | ジャンプ履歴を戻る／進む（grep・ブックマーク・問題一覧からのジャンプ） |
 | `format` | | 言語ごとのデフォルトのフォーマッタで整形（ruff、prettier、gofmt等。`formatters` で上書き可） |
 | `lint` / `problems` | | 言語ごとのデフォルトの lint を実行（`linters` で上書き可）、問題行に印（行番号欄に `!`、問題箇所に重大度色の下線、行末にメッセージ、カーソル行の診断はステータスバーにも表示。`show_diagnostics_inline` で切替）、一覧は出さず、`:lint` は件数と最初の問題行を赤いメッセージバーに数秒出すだけ、`:problems` で次の問題行へジャンプ（繰り返しで巡回、`:jumpback` で戻る） |
+| `definition` / `def` | | カーソル位置の単語の定義へジャンプ（PythonはLSP、それ以外・失敗時はgrep候補。`F12`） |
+| `hover` | | カーソル位置の単語の型・ドキュメント表示（LSP、Pythonのみ。`Alt+H`） |
+| `lsp` | | LSPの状態表示（サーバー名、または使えない理由） |
 | `record start\|stop\|play\|save [name]` | | 編集操作を記録して再生、または `.caffeine` マクロとして保存 |
 | `gemini` / `openai` / `claude [prompt]` | | AIへ質問。選択範囲があればそれをコンテキストに送る（バッファ全体は送らない）。プロンプト省略時は入力を求められる |
 
@@ -224,6 +228,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 - `format_on_save` / `formatters` / `linters` — 拡張子・言語ごとの外部ツール。対応言語にはデフォルトがあるので、ツールが入っていれば設定なしで使えます: Python は ruff、JavaScript/TypeScript/JSON/HTML/CSS/Markdown は prettier + eslint/stylelint/htmlhint/markdownlint、C/C++ は clang-format + clang-tidy、Go は gofmt + go vet、Rust は rustfmt + cargo clippy、Java は google-java-format、Ruby は rubocop、PHP は php-cs-fixer + phpstan、シェルは shfmt + shellcheck、Lua は stylua + luacheck、Perl は perltidy + perlcritic、Kotlin は ktlint、Swift は swift-format + swiftlint、Dart は dart format/analyze、Elixir は mix format + credo、Makefile は mbake。ツールが入っていなければ通知するだけで、保存は止まりません。拡張子ごとに上書き（例: `"formatters": {".py": "black -"}`）や、`""` でデフォルトの無効化もできます。`{filename}` がなければ標準入力→標準出力、あればツールがファイルを書き換える形。`:format` で手動実行、`:lint` で診断、`:problems` で次の問題行へ
 - `auto_lint_interval` — 自動lintの間隔（秒）。例: `"auto_lint_interval": 5`（または `:set auto_lint_interval 5`）。デフォルトは `0`（オフ）。設定すると、編集が止まって少し経ってから、その間隔に1回まで背景で現在のファイルをチェックします。未保存の変更も同じフォルダの一時コピーでチェックするので保存は不要で、入力が止まることもありません。赤いメッセージバーは結果が変わったときだけ出ます。`0` に戻すとオフになります
 - `keybindings` — アクションのキー割り当て変更。例: `"keybindings": {"save": "^S", "quit_editor": "M-q", "search": "F5"}`（`^X`/`Ctrl+X`、`M-x`/`Alt+x`、`F1`〜`F12`、単一文字）
+- `lsp_enabled` / `lsp_command` — Python用LSP（デフォルトON。ただしサーバーが入っている場合のみ有効）。`lsp_command` でサーバーを明示指定できます。例: `"lsp_command": "pylsp"`
 - ファイルは文字コード自動判定（UTF-8、BOM、Shift_JIS、EUC-JP、UTF-16/32）で読み、保存も同じ符号化で書き戻す。UTF-8以外はステータスバーに表示される
 
 数値項目は安全な範囲に丸められるので、打ち間違えても起動できなくなることはありません。
@@ -315,6 +320,7 @@ ENDIF
 | `caffee_external.py` | フォーマッタ／lint 連携 |
 | `caffee_navigation.py` | ブックマークとジャンプ履歴 |
 | `caffee_keybindings.py` | 設定でのキー割り当て変更 |
+| `caffee_lsp.py` | LSPクライアント（Pythonの診断・定義・ホバー・補完、フォールバック付き） |
 | `caffee_constants.py` | バージョンと共有定数（パッケージングのバージョン取得先でもあります） |
 
 配布はpipが主です。手動でコピーする場合は `caffee.py` だけでなく `caffee_*.py` 全部を同じ場所に置いてください。
