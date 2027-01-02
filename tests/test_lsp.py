@@ -18,10 +18,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import caffee
 import caffee_lsp
 from caffee_lsp import (
-    LspClient, convert_completion, convert_definition,
+    LANGUAGE_REGISTRY, LspClient, LspManager, convert_completion,
+    convert_completion_items, convert_definition,
     convert_diagnostics, convert_hover, encode_message,
-    find_server_command, path_to_uri, py_index_to_utf16,
-    read_message, uri_to_path, utf16_length, utf16_to_py_index,
+    find_project_root, find_server_command, is_lsp_filename,
+    language_for_filename, normalize_lsp_command, path_to_uri,
+    py_index_to_utf16, read_message, uri_to_path, utf16_length,
+    utf16_to_py_index,
 )
 
 FAKE_SERVER = r'''
@@ -79,6 +82,8 @@ while True:
             break
     elif method == "textDocument/didOpen":
         doc = params["textDocument"]
+        log.write("languageId:" + doc.get("languageId", "") + "\n")
+        log.flush()
         documents[doc["uri"]] = doc["text"]
         send({"jsonrpc": "2.0",
               "method": "textDocument/publishDiagnostics",
@@ -400,7 +405,9 @@ class TestEditorIntegration(unittest.TestCase):
         ed._lsp = None
         ed._lsp_synced = {}
         ed._lsp_completion_key = None
-        ed._lsp_reason_shown = None
+        ed._lsp_reason_shown = {}
+        ed._lsp_completion_edits = {}
+        ed._lsp_completion_edits_context = None
         return ed
 
     def test_word_at_cursor(self):
@@ -441,10 +448,10 @@ class TestEditorIntegration(unittest.TestCase):
         ed.current_tab.diagnostics = [{
             "path": "/tmp/sample.py", "line": 0, "col": 4,
             "severity": "ERROR", "code": "", "message": "undefined"}]
-        ready_client = mock.Mock()
-        ready_client.ready = True
-        ready_client.enabled = True
-        ed._lsp = ready_client
+        manager = mock.Mock()
+        manager.enabled = True
+        manager.active_for_file.return_value = True
+        ed._lsp = manager
         with mock.patch.object(caffee, "run_linter") as run_linter:
             ed._command_lint()
         run_linter.assert_not_called()
@@ -473,6 +480,277 @@ class TestEditorIntegration(unittest.TestCase):
                 return_value=(results, False, None)):
             ed._definition_grep_fallback("foo")
         self.assertTrue(captured["items"][0].startswith("a.py:"))
+
+
+class TestLanguageRegistry(unittest.TestCase):
+    def test_language_for_filename(self):
+        self.assertEqual(language_for_filename("a.py").id, "python")
+        self.assertEqual(language_for_filename("a.go").id, "go")
+        self.assertIsNone(language_for_filename("go.mod"))
+        self.assertIsNone(language_for_filename("go.work"))
+        self.assertIsNone(language_for_filename("a.rs"))
+        self.assertTrue(is_lsp_filename("dir/main.go"))
+        self.assertFalse(is_lsp_filename("https://example.com/a.go"))
+
+    def test_registry_shape(self):
+        for spec in LANGUAGE_REGISTRY.values():
+            self.assertTrue(spec.extensions)
+            self.assertTrue(spec.servers)
+            self.assertEqual(spec.language_id_for(
+                "x" + spec.extensions[0]), spec.id)
+
+    def test_go_root_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "a", "b"))
+            with open(os.path.join(tmp, "go.mod"), "w") as f:
+                f.write("module example.com/x\n")
+            spec = LANGUAGE_REGISTRY["go"]
+            self.assertEqual(
+                find_project_root(
+                    spec, os.path.join(tmp, "a", "b", "main.go")),
+                tmp)
+            # go.work がより近い祖先にあればそちら
+            with open(os.path.join(tmp, "a", "go.work"), "w") as f:
+                f.write("go 1.27\n")
+            self.assertEqual(
+                find_project_root(
+                    spec, os.path.join(tmp, "a", "b", "main.go")),
+                os.path.join(tmp, "a"))
+
+    def test_go_root_fallback_is_file_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            spec = LANGUAGE_REGISTRY["go"]
+            self.assertEqual(
+                find_project_root(
+                    spec, os.path.join(tmp, "main.go"),
+                    fallback_root="/somewhere/else"),
+                tmp)
+
+    def test_python_root_marker_and_cwd_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "pkg"))
+            with open(os.path.join(tmp, "pyproject.toml"), "w") as f:
+                f.write("[project]\n")
+            spec = LANGUAGE_REGISTRY["python"]
+            self.assertEqual(
+                find_project_root(
+                    spec, os.path.join(tmp, "pkg", "a.py"),
+                    fallback_root="/cwd"),
+                tmp)
+            with tempfile.TemporaryDirectory() as other:
+                self.assertEqual(
+                    find_project_root(
+                        spec, os.path.join(other, "a.py"),
+                        fallback_root="/cwd"),
+                    "/cwd")
+
+    def test_normalize_lsp_command(self):
+        self.assertEqual(normalize_lsp_command("pylsp"),
+                         {"python": "pylsp"})
+        self.assertEqual(normalize_lsp_command(""), {})
+        self.assertEqual(
+            normalize_lsp_command(
+                {"go": "gopls", "python": "", "rust": "x",
+                 "go2": 3}),
+            {"go": "gopls", "python": ""})
+        self.assertEqual(normalize_lsp_command(123), {})
+        self.assertEqual(normalize_lsp_command(None), {})
+
+    def test_sanitize_config_keeps_dict_lsp_command(self):
+        import caffee_state
+        config = caffee_state.sanitize_config(
+            {"lsp_command": {"go": "gopls", "python": ""}},
+            caffee.DEFAULT_CONFIG)
+        self.assertEqual(config["lsp_command"],
+                         {"go": "gopls", "python": ""})
+        config = caffee_state.sanitize_config(
+            {"lsp_command": "pylsp"}, caffee.DEFAULT_CONFIG)
+        self.assertEqual(config["lsp_command"], "pylsp")
+
+    def test_go_server_discovery(self):
+        argv, name, error = find_server_command(
+            which=lambda n: "/usr/bin/gopls" if n == "gopls" else None,
+            language="go")
+        self.assertEqual((argv, name, error),
+                         (["/usr/bin/gopls"], "gopls", ""))
+        argv, _name, error = find_server_command(
+            which=lambda n: None, language="go")
+        self.assertIsNone(argv)
+        self.assertIn("no Go language server (gopls)", error)
+
+
+class TestCompletionItems(unittest.TestCase):
+    def test_additional_edits_kept(self):
+        items = convert_completion_items({"items": [
+            {"label": "Println", "additionalTextEdits": [
+                {"range": {"start": {"line": 1, "character": 0},
+                           "end": {"line": 1, "character": 0}},
+                 "newText": "\nimport \"fmt\"\n"}]}]}, prefix="Pr")
+        self.assertEqual(items[0]["text"], "Println")
+        self.assertEqual(
+            items[0]["additional_edits"][0]["new_text"],
+            "\nimport \"fmt\"\n")
+
+    def test_snippet_format_and_bad_edits_dropped(self):
+        items = convert_completion_items({"items": [
+            {"label": "Println", "insertText": "Println($1)",
+             "insertTextFormat": 2},
+            {"label": "Printf", "additionalTextEdits": [
+                {"range": {"start": {"line": -1, "character": 0},
+                           "end": {"line": 0, "character": 0}},
+                 "newText": "x"}]},
+            {"label": "Print"},
+        ]}, prefix="Pr")
+        self.assertEqual([i["text"] for i in items], ["Print"])
+
+
+class TestManagerMultiLanguage(FakeServerTestCase):
+    def make_manager(self, overrides):
+        manager = LspManager(command_override=overrides,
+                             root_path=self.tmp.name)
+        self.addCleanup(manager.shutdown)
+        return manager
+
+    def fake_command(self, mode="normal"):
+        return f"{sys.executable} {self.server_path} " \
+               f"{self.log_path} {mode}"
+
+    def test_python_and_go_run_side_by_side(self):
+        go_path = os.path.join(self.tmp.name, "main.go")
+        go_text = "package main\n\nfunc main() {}\n"
+        with open(go_path, "w", encoding="utf-8") as f:
+            f.write(go_text)
+        manager = self.make_manager({
+            "python": self.fake_command(),
+            "go": self.fake_command(),
+        })
+        manager.ensure_started_for_file(self.file_path)
+        manager.ensure_started_for_file(go_path)
+        manager.set_document(self.file_path, self.text, ("s", 1))
+        manager.set_document(go_path, go_text, ("s", 1))
+        py_client = manager.client_for_file(
+            self.file_path, create=False)
+        go_client = manager.client_for_file(go_path, create=False)
+        self.assertIsNot(py_client, go_client)
+        self.assertEqual(py_client.language, "python")
+        self.assertEqual(go_client.language, "go")
+        events = []
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            events.extend(manager.poll())
+            if py_client.ready and go_client.ready and {
+                    e.get("language") for e in events
+                    if e["type"] == "diagnostics"} == {"python", "go"}:
+                break
+            time.sleep(0.02)
+        self.assertTrue(py_client.ready)
+        self.assertTrue(go_client.ready)
+        self.assertIn("languageId:python", self.read_log())
+        self.assertIn("languageId:go", self.read_log())
+        diag_languages = {e["language"] for e in events
+                          if e["type"] == "diagnostics"}
+        self.assertEqual(diag_languages, {"python", "go"})
+
+    def test_go_failure_does_not_affect_python(self):
+        go_path = os.path.join(self.tmp.name, "main.go")
+        manager = self.make_manager({
+            "python": self.fake_command(),
+            "go": "no-such-gopls-xyz",
+        })
+        manager.ensure_started_for_file(go_path)
+        manager.ensure_started_for_file(self.file_path)
+        manager.set_document(self.file_path, self.text, ("s", 1))
+        go_client = manager.client_for_file(go_path, create=False)
+        py_client = manager.client_for_file(
+            self.file_path, create=False)
+        self.assertEqual(go_client.state, "unavailable")
+        self.assertIn("not found", go_client.reason)
+        deadline = time.time() + 5
+        while time.time() < deadline and not py_client.ready:
+            manager.poll()
+            time.sleep(0.02)
+        self.assertTrue(py_client.ready)
+        self.assertEqual(manager.status_text_for(go_path), "LSP:off")
+        self.assertTrue(
+            manager.status_text_for(self.file_path).startswith("LSP:"))
+
+    def test_string_override_is_python_only(self):
+        manager = self.make_manager(self.fake_command())
+        self.assertEqual(
+            manager.command_overrides,
+            {"python": self.fake_command()})
+        go_client = manager.client_for_file(
+            os.path.join(self.tmp.name, "main.go"))
+        self.assertEqual(go_client.command_override, "")
+
+    def test_empty_dict_value_disables_language(self):
+        manager = self.make_manager({"go": ""})
+        go_client = manager.client_for_file(
+            os.path.join(self.tmp.name, "main.go"))
+        self.assertFalse(go_client.enabled)
+        self.assertFalse(manager.ensure_started_for_file(
+            os.path.join(self.tmp.name, "main.go")))
+
+
+class TestEditorGoIntegration(unittest.TestCase):
+    make_editor = TestEditorIntegration.make_editor
+
+    def test_auto_import_completion_applies_edits(self):
+        ed = self.make_editor(
+            ["package main", "", "func main() {", "\tfmt.Pr", "}"],
+            filename="/tmp/main.go")
+        ed.cursor_y = 3
+        ed.cursor_x = 7
+        ed.suggestions = ["Println"]
+        ed.suggestion_active = True
+        ed.selected_suggestion_idx = 0
+        ed.suggestion_word_start = (3, 5)
+        ed._lsp_completion_edits = {"Println": [{
+            "start": (1, 0), "end": (1, 0),
+            "new_text": "\nimport \"fmt\"\n"}]}
+        ed._lsp_completion_edits_context = (
+            id(ed.current_tab), 3, 5, "Pr")
+        ed.save_history = lambda: None
+        ed.move_cursor = lambda y, x, update_desired_x=False: (
+            setattr(ed, "cursor_y", y), setattr(ed, "cursor_x", x))
+        self.assertTrue(ed._apply_suggestion())
+        self.assertEqual(ed.buffer.lines, [
+            "package main", "", "import \"fmt\"", "",
+            "func main() {", "\tfmt.Println", "}"])
+        self.assertEqual((ed.cursor_y, ed.cursor_x), (5, 12))
+
+    def test_unsafe_additional_edits_candidate_dropped(self):
+        ed = self.make_editor(
+            ["package main", "", "func main() {", "\tfmt.Pr", "}"],
+            filename="/tmp/main.go")
+        ed.cursor_y = 3
+        ed.cursor_x = 7
+        ed.suggestions = []
+        applied = ed._lsp_apply_completion(
+            {"result": ["Println"], "items": [{
+                "text": "Println",
+                "additional_edits": [{
+                    "start": (3, 8), "end": (3, 8),
+                    "new_text": "()"}]}]},
+            {"tab_id": id(ed.current_tab), "y": 3, "start_x": 5,
+             "prefix": "Pr"})
+        self.assertFalse(applied)
+
+    def test_go_definition_fallback_sorts_func_first(self):
+        ed = self.make_editor(["greet()"], filename="/tmp/main.go")
+        results = [
+            ("b.go", 3, 0, "greet()"),
+            ("a.go", 1, 5, "func greet() string {"),
+        ]
+        captured = {}
+        ed._select_from_list = lambda title, items, \
+            return_index=False: captured.update(items=items)
+        with mock.patch.object(
+                caffee, "grep_search",
+                return_value=(results, False, None)):
+            ed._definition_grep_fallback("greet")
+        self.assertTrue(captured["items"][0].startswith("a.go:"))
+
 
 
 if __name__ == "__main__":

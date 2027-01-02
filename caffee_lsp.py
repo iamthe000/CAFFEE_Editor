@@ -1,20 +1,27 @@
 """LSP (Language Server Protocol) クライアント。
 
-beta 第一弾は Python のみ。診断・定義ジャンプ・ホバー・補完の
+beta は Python と Go。診断・定義ジャンプ・ホバー・補完の
 4機能だけを扱い、リネームやコードアクションは入れない。
+
+言語ごとの差 (拡張子、languageId、サーバー候補と起動引数、
+ルートマーカー、初期化オプション) は LANGUAGE_REGISTRY に集め、
+クライアントは (言語, ルート) ごとに LspManager が管理する。
+Python と Go のタブを同時に開けば両サーバーが並行して動く。
 
 設計の要点 (壊れ方を「LSPだけ効かなくなる」に閉じ込める):
 - サーバーが見つからなければ何も起きない。自動ダウンロードや
   自動インストールはしない。
 - 受信は専用スレッド、結果の反映はメインループの poll() だけ。
   UI スレッドはサーバー応答を待たない (全リクエストに期限付き)。
-- サーバーが死ぬ・固まる・繰り返し失敗したら、そのセッションでは
+- サーバーが死ぬ・固まる・繰り返し失敗したら、その言語・ルートでは
   諦めて従来方式 (lint / 予測変換 / grep) へフォールバックする。
+  他言語のサーバーには影響しない。
 - ドキュメント同期は全文送信。didOpen/didChange/didSave/didClose
   の対応をこのモジュール内で完結させる。
 - 位置は LSP の UTF-16 単位と Python 文字列の添字をここで変換する。
   表示幅 (全角2セル) は描画側の仕事で、ここでは扱わない。
 """
+import dataclasses
 import json
 import os
 import pathlib
@@ -29,13 +36,72 @@ import urllib.parse
 import urllib.request
 
 PYTHON_EXTENSIONS = (".py", ".pyw", ".pyi")
+GO_EXTENSIONS = (".go",)
 
-# 検出順。--stdio が要るサーバーと要らないサーバーが混ざる。
-DEFAULT_SERVERS = (
-    ("basedpyright-langserver", ("--stdio",)),
-    ("pyright-langserver", ("--stdio",)),
-    ("pylsp", ()),
-)
+
+@dataclasses.dataclass(frozen=True)
+class LanguageSpec:
+    """1言語分の LSP 設定。言語を足すときはここへ1件追加する。
+
+    extensions: 対象拡張子 (小文字、ドット付き)
+    language_ids: 拡張子 -> didOpen の languageId
+                  (無ければ id をそのまま使う)
+    servers: (コマンド名, 起動引数) の検出順
+    root_markers: プロジェクトルート判定に使うファイル名。
+                  ファイルのディレクトリから遡って探す
+    root_fallback: マーカーが無いときのルート。
+                   "cwd" = 起動ディレクトリ (従来の Python 挙動)、
+                   "file_dir" = ファイルのあるディレクトリ
+    initialization_options: initialize の initializationOptions
+    configuration: workspace/configuration への応答
+                   (セクション名 -> 値)。無いセクションは None
+    """
+
+    id: str
+    display_name: str
+    extensions: tuple
+    servers: tuple
+    root_markers: tuple = ()
+    root_fallback: str = "file_dir"
+    language_ids: tuple = ()
+    initialization_options: dict = None
+    configuration: dict = None
+
+    def language_id_for(self, filename):
+        ext = os.path.splitext(filename or "")[1].lower()
+        return dict(self.language_ids).get(ext, self.id)
+
+
+LANGUAGE_REGISTRY = {
+    "python": LanguageSpec(
+        id="python",
+        display_name="Python",
+        extensions=PYTHON_EXTENSIONS,
+        # 検出順。--stdio が要るサーバーと要らないサーバーが混ざる。
+        servers=(
+            ("basedpyright-langserver", ("--stdio",)),
+            ("pyright-langserver", ("--stdio",)),
+            ("pylsp", ()),
+        ),
+        root_markers=("pyproject.toml", "setup.py", "setup.cfg"),
+        root_fallback="cwd",
+    ),
+    "go": LanguageSpec(
+        id="go",
+        display_name="Go",
+        extensions=GO_EXTENSIONS,
+        servers=(("gopls", ()),),
+        root_markers=("go.work", "go.mod"),
+        root_fallback="file_dir",
+        # プレースホルダ付きスニペット補完を出させない
+        # (補完UIは識別子しか挿入できないため)。
+        initialization_options={"usePlaceholders": False},
+        configuration={"gopls": {"usePlaceholders": False}},
+    ),
+}
+
+# 後方互換: 旧名は Python のサーバー候補を指す。
+DEFAULT_SERVERS = LANGUAGE_REGISTRY["python"].servers
 
 INITIALIZE_TIMEOUT_SEC = 15.0
 REQUEST_TIMEOUT_SEC = 3.0
@@ -53,10 +119,64 @@ class LspProtocolError(Exception):
     """フレーミングや JSON が壊れているときに送出する。"""
 
 
-def is_python_filename(filename):
+def language_for_filename(filename):
+    """ファイル名から LanguageSpec を返す。対象外なら None。"""
     if not filename or "://" in filename:
-        return False
-    return os.path.splitext(filename)[1].lower() in PYTHON_EXTENSIONS
+        return None
+    ext = os.path.splitext(filename)[1].lower()
+    for spec in LANGUAGE_REGISTRY.values():
+        if ext in spec.extensions:
+            return spec
+    return None
+
+
+def is_lsp_filename(filename):
+    return language_for_filename(filename) is not None
+
+
+def is_python_filename(filename):
+    spec = language_for_filename(filename)
+    return spec is not None and spec.id == "python"
+
+
+def find_project_root(spec, filename, fallback_root=None):
+    """spec のルートマーカーを遡って探し、無ければフォールバック。
+
+    マーカーのある最も近い祖先ディレクトリがルート。
+    """
+    file_dir = os.path.dirname(os.path.abspath(filename))
+    if spec.root_markers:
+        current = file_dir
+        while True:
+            for marker in spec.root_markers:
+                if os.path.isfile(os.path.join(current, marker)):
+                    return current
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+    if spec.root_fallback == "cwd" and fallback_root:
+        return os.path.abspath(fallback_root)
+    return file_dir
+
+
+def normalize_lsp_command(value):
+    """lsp_command 設定を {言語id: コマンド文字列} へ正規化する。
+
+    - 文字列: 従来通り Python 用の上書き (空文字は自動検出)
+    - 辞書: 言語id -> コマンド。空文字はその言語の LSP を無効化
+    - それ以外・未知の言語・文字列でない値は無視する
+    """
+    if isinstance(value, str):
+        return {"python": value} if value.strip() else {}
+    if isinstance(value, dict):
+        result = {}
+        for language_id, command in value.items():
+            if language_id in LANGUAGE_REGISTRY \
+                    and isinstance(command, str):
+                result[language_id] = command
+        return result
+    return {}
 
 
 # --- 位置変換 (UTF-16 単位 <-> Python 文字列の添字) ---
@@ -149,13 +269,17 @@ def read_message(stream):
 
 # --- サーバー検出 ---
 
-def find_server_command(override="", which=None):
+def find_server_command(override="", which=None, language="python"):
     """使うサーバーのコマンドを決める。
 
     戻り値: (argv or None, 表示名, 使えない理由 or "")
     override が指定されていればそれだけを試す (無ければフォールバック)。
     自動インストールはしない。
     """
+    spec = LANGUAGE_REGISTRY.get(language) \
+        if isinstance(language, str) else language
+    if spec is None:
+        return None, "", f"unsupported LSP language: {language}"
     which = which or shutil.which
     if override and override.strip():
         try:
@@ -168,12 +292,12 @@ def find_server_command(override="", which=None):
         if not found:
             return None, argv[0], f"{argv[0]} not found"
         return [found] + argv[1:], os.path.basename(argv[0]), ""
-    for name, args in DEFAULT_SERVERS:
+    for name, args in spec.servers:
         found = which(name)
         if found:
             return [found] + list(args), name, ""
-    names = "/".join(name for name, _ in DEFAULT_SERVERS)
-    return None, "", f"no Python language server ({names})"
+    names = "/".join(name for name, _ in spec.servers)
+    return None, "", f"no {spec.display_name} language server ({names})"
 
 
 # --- 結果の変換 (純粋関数。テストしやすいよう分離) ---
@@ -272,11 +396,48 @@ def convert_hover(result):
     return " ".join(cleaned[:6])[:300]
 
 
-def convert_completion(result, prefix=""):
-    """補完結果を候補文字列リストにする。
+def _convert_additional_edits(raw_edits):
+    """additionalTextEdits を検証済みリストにする。不正なら None。
+
+    Go の自動 import はここで来る。1件でも形が壊れていたら候補ごと
+    捨てる (import なしで候補だけ入る壊れ方を避ける)。
+    戻り値: [{"start": (line, utf16col), "end": (...), "new_text": str}]
+    """
+    if raw_edits is None:
+        return []
+    if not isinstance(raw_edits, list) or len(raw_edits) > 8:
+        return None
+    edits = []
+    for raw in raw_edits:
+        if not isinstance(raw, dict) \
+                or not isinstance(raw.get("newText"), str):
+            return None
+        rng = raw.get("range") or {}
+        points = []
+        for key in ("start", "end"):
+            point = rng.get(key) or {}
+            line = point.get("line")
+            character = point.get("character")
+            if not isinstance(line, int) or line < 0 \
+                    or not isinstance(character, int) \
+                    or character < 0:
+                return None
+            points.append((line, character))
+        if points[1] < points[0]:
+            return None
+        edits.append({"start": points[0], "end": points[1],
+                      "new_text": raw["newText"]})
+    return edits
+
+
+def convert_completion_items(result, prefix=""):
+    """補完結果を候補リストにする。
 
     既存の予測変換UIは単語単位の候補しか扱えないので、識別子として
     そのまま挿入できるものだけ残す (スニペット展開はしない)。
+    additionalTextEdits (Go の自動 import 等) は検証して候補に
+    添える。適用はエディタ側が位置の安全を確認してから行う。
+    戻り値: [{"text": str, "additional_edits": [...]}, ...]
     """
     if isinstance(result, dict):
         items = result.get("items") or []
@@ -288,6 +449,10 @@ def convert_completion(result, prefix=""):
     seen = set()
     for item in items:
         if not isinstance(item, dict):
+            continue
+        # スニペット形式 (insertTextFormat=2) は展開できないので除外。
+        # snippetSupport=False を申告しているが、守らないサーバー対策。
+        if item.get("insertTextFormat") == 2:
             continue
         text = None
         edit = item.get("textEdit")
@@ -304,16 +469,28 @@ def convert_completion(result, prefix=""):
             continue
         if text == prefix or text in seen:
             continue
+        additional = _convert_additional_edits(
+            item.get("additionalTextEdits"))
+        if additional is None:
+            continue
         seen.add(text)
-        ranked.append((str(item.get("sortText") or text), text))
-    ranked.sort()
-    return [text for _sort, text in ranked[:MAX_COMPLETION_ITEMS]]
+        ranked.append((str(item.get("sortText") or text),
+                       {"text": text,
+                        "additional_edits": additional}))
+    ranked.sort(key=lambda entry: entry[0])
+    return [item for _sort, item in ranked[:MAX_COMPLETION_ITEMS]]
+
+
+def convert_completion(result, prefix=""):
+    """補完結果を候補文字列リストにする (後方互換)。"""
+    return [item["text"]
+            for item in convert_completion_items(result, prefix)]
 
 
 # --- クライアント本体 ---
 
 class LspClient:
-    """Python 用 LSP クライアント。メインスレッドからだけ触る。
+    """1言語・1ルート分の LSP クライアント。メインスレッドからだけ触る。
 
     受信スレッドは生メッセージをキューへ入れるだけで、状態変更は
     poll() の中 (メインループ) で行う。
@@ -321,7 +498,13 @@ class LspClient:
 
     def __init__(self, enabled=True, command_override="",
                  root_path=None, which=None, popen=None,
-                 clock=None):
+                 clock=None, language="python"):
+        spec = LANGUAGE_REGISTRY.get(language) \
+            if isinstance(language, str) else language
+        if spec is None:
+            raise ValueError(f"unsupported LSP language: {language}")
+        self.spec = spec
+        self.language = spec.id
         self.enabled = bool(enabled)
         self.command_override = command_override or ""
         self.root_path = root_path or os.getcwd()
@@ -379,7 +562,8 @@ class LspClient:
                           "failed", "disabled"):
             return False
         argv, name, error = find_server_command(
-            self.command_override, which=self._which)
+            self.command_override, which=self._which,
+            language=self.spec)
         if not argv:
             self.server_name = name
             self._set_unavailable(error)
@@ -406,7 +590,7 @@ class LspClient:
             daemon=True, name="caffee-lsp-reader")
         self._reader.start()
         root_uri = path_to_uri(self.root_path)
-        self._send_request("initialize", {
+        initialize_params = {
             "processId": os.getpid(),
             "rootUri": root_uri,
             "workspaceFolders": [
@@ -431,8 +615,13 @@ class LspClient:
                 "workspace": {"configuration": True},
             },
             "general": {"positionEncodings": ["utf-16"]},
-        }, kind="initialize", context={},
-            timeout=INITIALIZE_TIMEOUT_SEC)
+        }
+        if self.spec.initialization_options:
+            initialize_params["initializationOptions"] = \
+                self.spec.initialization_options
+        self._send_request("initialize", initialize_params,
+                           kind="initialize", context={},
+                           timeout=INITIALIZE_TIMEOUT_SEC)
         return True
 
     def _read_loop(self, proc):
@@ -480,7 +669,7 @@ class LspClient:
     # -- ドキュメント同期 --
 
     def set_document(self, path, text, snapshot):
-        """開いている Python ファイルの現在内容を伝える (毎回呼んでよい)。"""
+        """開いている対象ファイルの現在内容を伝える (毎回呼んでよい)。"""
         if not self.enabled:
             return
         uri = path_to_uri(path)
@@ -527,7 +716,8 @@ class LspClient:
             self._send_notification("textDocument/didOpen", {
                 "textDocument": {
                     "uri": uri,
-                    "languageId": "python",
+                    "languageId": self.spec.language_id_for(
+                        desired["path"]),
                     "version": 1,
                     "text": desired["text"],
                 }})
@@ -695,10 +885,12 @@ class LspClient:
             events.append({"type": "hover", "context": context,
                            "result": convert_hover(result)})
         elif kind == "completion":
+            items = convert_completion_items(
+                result, context.get("prefix", ""))
             events.append({
                 "type": "completion", "context": context,
-                "result": convert_completion(
-                    result, context.get("prefix", ""))})
+                "result": [item["text"] for item in items],
+                "items": items})
 
     def _lines_for_path(self, path):
         lines = self.document_lines(path)
@@ -716,7 +908,11 @@ class LspClient:
         params = message.get("params") or {}
         if method == "workspace/configuration":
             items = params.get("items") or []
-            result = [None] * len(items)
+            configuration = self.spec.configuration or {}
+            result = [
+                configuration.get(item.get("section"))
+                if isinstance(item, dict) else None
+                for item in items]
         else:
             result = None
         self._send({"jsonrpc": "2.0", "id": message.get("id"),
@@ -802,3 +998,136 @@ class LspClient:
                     stream.close()
             except (OSError, ValueError):
                 pass
+
+
+class LspManager:
+    """(言語, ルート) ごとのクライアントを束ねる。
+
+    Python と Go のタブを同時に開けば両サーバーが並行して動き、
+    片方が死んでももう片方と他言語のフォールバックには影響しない。
+    サーバー起動はファイルが開かれるまで遅延する。
+    """
+
+    def __init__(self, enabled=True, command_override="",
+                 root_path=None, which=None, popen=None, clock=None):
+        self.enabled = bool(enabled)
+        # lsp_command 設定の正規化結果 {言語id: コマンド}
+        self.command_overrides = normalize_lsp_command(
+            command_override)
+        self.root_path = root_path or os.getcwd()
+        self._which = which
+        self._popen = popen
+        self._clock = clock
+        self._clients = {}  # (language_id, root) -> LspClient
+        self._document_clients = {}  # path -> (language_id, root)
+
+    # -- クライアント取得 --
+
+    def root_for_file(self, filename):
+        spec = language_for_filename(filename)
+        if spec is None:
+            return None
+        return find_project_root(spec, filename, self.root_path)
+
+    def client_for_file(self, filename, create=True):
+        """ファイルに対応するクライアント。対象外言語なら None。"""
+        spec = language_for_filename(filename)
+        if spec is None:
+            return None
+        root = find_project_root(spec, filename, self.root_path)
+        key = (spec.id, root)
+        client = self._clients.get(key)
+        if client is None and create:
+            override = self.command_overrides.get(spec.id)
+            # 辞書形式で空文字が指定された言語は個別に無効化する。
+            language_enabled = self.enabled and override != ""
+            client = LspClient(
+                enabled=language_enabled,
+                command_override=override or "",
+                root_path=root, which=self._which,
+                popen=self._popen, clock=self._clock,
+                language=spec)
+            self._clients[key] = client
+        return client
+
+    @property
+    def clients(self):
+        return list(self._clients.values())
+
+    def active_for_file(self, filename):
+        client = self.client_for_file(filename, create=False)
+        return bool(client and client.ready)
+
+    def status_text_for(self, filename):
+        client = self.client_for_file(filename, create=False)
+        if client is None:
+            return "LSP:off" if is_lsp_filename(filename) else ""
+        return client.status_text
+
+    # -- ドキュメント同期・リクエストの振り分け --
+
+    def ensure_started_for_file(self, filename):
+        client = self.client_for_file(filename)
+        return client.ensure_started() if client else False
+
+    def set_document(self, path, text, snapshot):
+        client = self.client_for_file(path)
+        if client is None:
+            return
+        self._document_clients[os.path.abspath(path)] = (
+            client.language, client.root_path)
+        client.set_document(path, text, snapshot)
+
+    def remove_document(self, path):
+        key = self._document_clients.pop(os.path.abspath(path), None)
+        client = self._clients.get(key) if key else \
+            self.client_for_file(path, create=False)
+        if client is not None:
+            client.remove_document(path)
+
+    def mark_saved(self, path, text, snapshot):
+        client = self.client_for_file(path)
+        if client is not None:
+            self._document_clients[os.path.abspath(path)] = (
+                client.language, client.root_path)
+            client.mark_saved(path, text, snapshot)
+
+    def request_definition(self, path, line, col, line_text, context):
+        client = self.client_for_file(path, create=False)
+        return bool(client and client.request_definition(
+            path, line, col, line_text, context))
+
+    def request_hover(self, path, line, col, line_text, context):
+        client = self.client_for_file(path, create=False)
+        return bool(client and client.request_hover(
+            path, line, col, line_text, context))
+
+    def request_completion(self, path, line, col, line_text, context):
+        client = self.client_for_file(path, create=False)
+        return bool(client and client.request_completion(
+            path, line, col, line_text, context))
+
+    # -- イベント集約 --
+
+    def poll(self):
+        """全クライアントのイベントを集める。
+
+        各イベントに language / root を付けるので、呼び出し側は
+        言語単位で診断の差し替えやフォールバックを分離できる。
+        """
+        events = []
+        for client in list(self._clients.values()):
+            for event in client.poll():
+                event.setdefault("language", client.language)
+                event.setdefault("root", client.root_path)
+                events.append(event)
+        return events
+
+    def shutdown(self):
+        for client in list(self._clients.values()):
+            try:
+                client.shutdown()
+            except Exception:
+                pass
+        self._clients.clear()
+        self._document_clients.clear()

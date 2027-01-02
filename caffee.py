@@ -151,7 +151,9 @@ from caffee_external import (
     diagnostic_inline_text, diagnostics_signature,
     normalize_auto_lint_interval, run_formatter, run_linter)
 from caffee_keybindings import key_event_matches, resolve_keybindings
-from caffee_lsp import LspClient, is_python_filename
+from caffee_lsp import (
+    LspManager, is_lsp_filename, language_for_filename,
+    normalize_lsp_command, utf16_to_py_index)
 from caffee_navigation import Bookmarks, JumpHistory
 from caffee_project import Gitignore, editorconfig_settings
 from caffee_transform import cleanup_on_save, transform_lines
@@ -467,8 +469,8 @@ DEFAULT_CONFIG = {
     "linters": {}, # 拡張子/言語 -> コマンド (空なら対応言語のデフォルト、""で無効化)
     "show_diagnostics_inline": True, # 診断を編集画面に出すか (重大度色の下線・行末メッセージ・カーソル行はステータスバーにも)
     "auto_lint_interval": 0, # 自動lintの間隔(秒)。0=オフ (デフォルト)。1以上でその秒数ごとに背景でチェックし、結果が変わったときだけ通知
-    "lsp_enabled": True, # LSPを使うか (デフォルトON。Pythonのみ、サーバーが見つかれば自動で使い、無ければ従来方式)
-    "lsp_command": "", # LSPサーバーコマンドの上書き (空なら basedpyright/pyright/pylsp を自動検出)
+    "lsp_enabled": True, # LSPを使うか (デフォルトON。Python/Go、サーバーが見つかれば自動で使い、無ければ従来方式)
+    "lsp_command": "", # LSPサーバーコマンドの上書き。文字列ならPython用、{"go": "gopls"} の辞書なら言語別 (空文字の言語は無効化)。空なら自動検出
     "keybindings": {}, # アクション名 -> キー表記 ("^S", "M-q", "F5" 等)
     "check_updates": True, # 起動時にPyPIで新しい正式版を確認するか (成功したら24時間、失敗したら1時間空けて起動し直すまで再確認しない)
     "keep_search_highlight": False, # 検索UIを閉じた後もマッチのハイライトを残すか
@@ -3417,10 +3419,12 @@ class Editor(EditorDrawMixin):
         self._auto_lint_last_check = 0.0 # 自動lintを最後に開始した時刻
         self._auto_lint_running = False # 自動lintスレッド実行中か
         self._pending_auto_lint_result = None # 自動lint完了通知待ち
-        self._lsp = None # LspClient (config読込後に作る。起動は遅延)
+        self._lsp = None # LspManager (config読込後に作る。起動は遅延)
         self._lsp_synced = {} # path -> 同期済みスナップショット
         self._lsp_completion_key = None # 補完リクエスト済みの文脈
-        self._lsp_reason_shown = None # 通知済みのLSP不可理由
+        self._lsp_reason_shown = {} # (言語,ルート) -> 通知済みのLSP不可理由
+        self._lsp_completion_edits = {} # 候補 -> additionalTextEdits (自動import等)
+        self._lsp_completion_edits_context = None # その候補の文脈
         self.tabs = []
         self.active_tab_idx = 0
         self.height, self.width = stdscr.getmaxyx()
@@ -3441,13 +3445,11 @@ class Editor(EditorDrawMixin):
         self._custom_keybindings = resolve_keybindings(
             self.config.get("keybindings", {}))
 
-        # LSPクライアント。サーバー探索・起動は Python ファイルを
+        # LSPマネージャ。サーバー探索・起動は対象ファイルを
         # 開いたときまで遅延する (起動を待たせない)。
-        self._lsp = LspClient(
+        self._lsp = LspManager(
             enabled=bool(self.config.get("lsp_enabled", True)),
-            command_override=self.config.get("lsp_command", "")
-            if isinstance(self.config.get("lsp_command", ""), str)
-            else "",
+            command_override=self.config.get("lsp_command", ""),
             root_path=os.getcwd())
 
         # AI API設定もプラグインより前に読む
@@ -8978,7 +8980,7 @@ class Editor(EditorDrawMixin):
                 saved_msg += f" ({'; '.join(warnings)})"
             self.set_status(saved_msg, timeout=5 if warnings else 3)
 
-            if is_python_filename(filename) \
+            if is_lsp_filename(filename) \
                     and getattr(self, "_lsp", None) is not None:
                 _path = os.path.abspath(filename)
                 _snapshot = self._lint_snapshot_key(self.current_tab)
@@ -10226,20 +10228,19 @@ class Editor(EditorDrawMixin):
                 f"{diagnostic_inline_text(diag)}",
                 timeout=4)
 
-    # --- LSP (Pythonのみ。詳細は caffee_lsp.py) ---
+    # --- LSP (Python / Go。詳細は caffee_lsp.py) ---
     def _reset_lsp_client(self):
         """lsp_enabled / lsp_command の変更を反映する。"""
         enabled = bool(self.config.get("lsp_enabled", True))
         override = self.config.get("lsp_command", "")
-        if not isinstance(override, str):
-            override = ""
-        client = getattr(self, "_lsp", None)
-        if client is not None and client.enabled == enabled \
-                and client.command_override == override:
+        manager = getattr(self, "_lsp", None)
+        if manager is not None and manager.enabled == enabled \
+                and manager.command_overrides == \
+                normalize_lsp_command(override):
             return
-        if client is not None:
+        if manager is not None:
             try:
-                client.shutdown()
+                manager.shutdown()
             except Exception:
                 pass
         for tab in getattr(self, "tabs", []) or []:
@@ -10249,67 +10250,84 @@ class Editor(EditorDrawMixin):
                 tab._auto_lint_done_snapshot = None
         self._lsp_synced = {}
         self._lsp_completion_key = None
-        self._lsp_reason_shown = None
-        self._lsp = LspClient(enabled=enabled,
-                              command_override=override,
-                              root_path=os.getcwd())
+        self._lsp_reason_shown = {}
+        self._lsp_completion_edits = {}
+        self._lsp_completion_edits_context = None
+        self._lsp = LspManager(enabled=enabled,
+                               command_override=override,
+                               root_path=os.getcwd())
+
+    def _lsp_client_for(self, tab):
+        manager = getattr(self, "_lsp", None)
+        if manager is None:
+            return None
+        return manager.client_for_file(
+            getattr(tab, "filename", None), create=False)
 
     def _lsp_active_for(self, tab):
-        client = getattr(self, "_lsp", None)
-        return bool(client and client.ready
-                    and is_python_filename(
-                        getattr(tab, "filename", None)))
+        manager = getattr(self, "_lsp", None)
+        return bool(manager and manager.active_for_file(
+            getattr(tab, "filename", None)))
 
     def _maybe_lsp(self):
         """メインループから毎回呼ぶ。サーバー起動・同期・結果反映。
 
         UIをブロックしない。再描画が要れば True。
         """
-        client = getattr(self, "_lsp", None)
-        if client is None or not client.enabled:
+        manager = getattr(self, "_lsp", None)
+        if manager is None or not manager.enabled:
             return False
         tabs = getattr(self, "tabs", []) or []
-        python_tabs = [t for t in tabs
-                       if is_python_filename(t.filename)
-                       and not getattr(t, "read_only", False)]
-        if not python_tabs and client.state == "idle":
+        lsp_tabs = [t for t in tabs
+                    if is_lsp_filename(t.filename)
+                    and not getattr(t, "read_only", False)]
+        if not lsp_tabs and not manager.clients:
             return False
         redraw = False
-        if python_tabs:
-            client.ensure_started()
-        # 開いている Python タブと同期する (閉じたものは didClose)
+        # 開いている対象タブと同期する (閉じたものは didClose)。
+        # 言語・ルートごとの振り分けはマネージャ側。
         desired_paths = set()
-        for tab in python_tabs:
+        for tab in lsp_tabs:
             path = os.path.abspath(tab.filename)
             desired_paths.add(path)
+            manager.ensure_started_for_file(path)
             snapshot = self._lint_snapshot_key(tab)
             if self._lsp_synced.get(path) != snapshot:
                 text = join_content(
                     tab.buffer.lines, tab.newline, tab.final_newline,
                     getattr(tab, "line_endings", None))
-                client.set_document(path, text, snapshot)
+                manager.set_document(path, text, snapshot)
                 self._lsp_synced[path] = snapshot
         for path in list(self._lsp_synced):
             if path not in desired_paths:
-                client.remove_document(path)
+                manager.remove_document(path)
                 del self._lsp_synced[path]
-        for event in client.poll():
+        for event in manager.poll():
             redraw = self._lsp_apply_event(event) or redraw
-        # 状態表示の変化と、使えない理由の一度だけの通知
-        status_key = (client.status_text, client.reason)
+        # 状態表示の変化と、使えない理由の言語単位・一度だけの通知
+        status_key = tuple(
+            (c.language, c.root_path, c.status_text, c.reason)
+            for c in manager.clients)
         if status_key != getattr(self, "_lsp_status_cache", None):
             self._lsp_status_cache = status_key
             redraw = True
-        if client.state in ("unavailable", "failed") and client.reason \
-                and self._lsp_reason_shown != client.reason \
-                and tabs and is_python_filename(self.filename):
-            self._lsp_reason_shown = client.reason
-            if not self._status_busy():
-                self.set_status(
-                    f"LSP off: {client.reason} "
-                    "(lint / predictive text still work)",
-                    timeout=4)
-                redraw = True
+        current_client = self._lsp_client_for(self.current_tab) \
+            if tabs else None
+        if current_client is not None \
+                and current_client.state in ("unavailable", "failed") \
+                and current_client.reason:
+            shown_key = (current_client.language,
+                         current_client.root_path)
+            if self._lsp_reason_shown.get(shown_key) != \
+                    current_client.reason:
+                self._lsp_reason_shown[shown_key] = \
+                    current_client.reason
+                if not self._status_busy():
+                    self.set_status(
+                        f"LSP off: {current_client.reason} "
+                        "(lint / predictive text still work)",
+                        timeout=4)
+                    redraw = True
         return redraw
 
     def _lsp_apply_event(self, event):
@@ -10325,12 +10343,23 @@ class Editor(EditorDrawMixin):
             return False
         if kind == "status":
             if event.get("reason"):
-                # サーバーが落ちた。古いLSP診断を残さず lint へ戻す
+                # サーバーが落ちた。その言語・ルートの古いLSP診断だけ
+                # 残さず lint へ戻す (他言語には触らない)。
+                manager = getattr(self, "_lsp", None)
                 for tab in getattr(self, "tabs", []) or []:
-                    if getattr(tab, "_lsp_diagnostics_active", False):
-                        tab.diagnostics = []
-                        tab._lsp_diagnostics_active = False
-                        tab._auto_lint_done_snapshot = None
+                    if not getattr(tab, "_lsp_diagnostics_active",
+                                   False):
+                        continue
+                    spec = language_for_filename(tab.filename)
+                    if spec is None or spec.id != event.get("language"):
+                        continue
+                    if manager is not None and event.get("root") \
+                            and manager.root_for_file(tab.filename) \
+                            != event.get("root"):
+                        continue
+                    tab.diagnostics = []
+                    tab._lsp_diagnostics_active = False
+                    tab._auto_lint_done_snapshot = None
             return True
         context = event.get("context") or {}
         if kind == "completion":
@@ -10367,9 +10396,36 @@ class Editor(EditorDrawMixin):
             return True
         return False
 
+    def _lsp_additional_edits_safe(self, edits, y, start_x):
+        """additionalTextEdits を今のバッファへ当てて安全か。
+
+        編集対象行が範囲外、補完中の単語と重なる、同じ行の単語より
+        後ろを触る (挿入で列がずれる) 場合は安全でない。
+        Go の自動 import は通常これらに当たらない。
+        """
+        lines = self.buffer.lines
+        for edit in edits:
+            (start_line, start_col), (end_line, end_col) = \
+                edit["start"], edit["end"]
+            if not (0 <= start_line < len(lines)
+                    and 0 <= end_line < len(lines)):
+                return False
+            start_py = utf16_to_py_index(lines[start_line], start_col)
+            end_py = utf16_to_py_index(lines[end_line], end_col)
+            if start_line == y and start_py >= start_x:
+                return False
+            if start_line < y < end_line:
+                return False
+            if end_line == y and end_py > start_x:
+                return False
+        return True
+
     def _lsp_apply_completion(self, event, context):
-        candidates = event.get("result") or []
-        if not candidates:
+        items = event.get("items")
+        if items is None:
+            items = [{"text": text, "additional_edits": []}
+                     for text in (event.get("result") or [])]
+        if not items:
             return False  # 予測変換の候補をそのまま残す
         if context.get("tab_id") != id(self.current_tab):
             return False
@@ -10382,6 +10438,15 @@ class Editor(EditorDrawMixin):
             return False
         if line[start_x:self.cursor_x] != context.get("prefix"):
             return False  # 入力が進んでいたら古い候補は捨てる
+        # 安全に当てられない追加編集を持つ候補は、import なしで
+        # 入って壊れるより候補ごと捨てる。
+        safe_items = [
+            item for item in items
+            if self._lsp_additional_edits_safe(
+                item.get("additional_edits") or [], y, start_x)]
+        if not safe_items:
+            return False
+        candidates = [item["text"] for item in safe_items]
         merged = list(candidates)
         for suggestion in self.suggestions:
             if suggestion not in merged:
@@ -10390,7 +10455,44 @@ class Editor(EditorDrawMixin):
         self.suggestion_active = True
         self.selected_suggestion_idx = 0
         self.suggestion_word_start = (y, start_x)
+        self._lsp_completion_edits = {
+            item["text"]: item.get("additional_edits") or []
+            for item in safe_items
+            if item.get("additional_edits")}
+        self._lsp_completion_edits_context = (
+            id(self.current_tab), y, start_x, context.get("prefix"))
         return True
+
+    def _lsp_apply_additional_edits(self, edits, cursor_y):
+        """補完確定時に additionalTextEdits を当てる。
+
+        戻り値はカーソル行のずれ (import 行が増えた分など)。
+        位置は後ろから当てるので、前の編集で後の座標がずれない。
+        """
+        line_shift = 0
+        ordered = sorted(
+            edits, key=lambda e: (e["start"], e["end"]), reverse=True)
+        for edit in ordered:
+            (start_line, start_col), (end_line, end_col) = \
+                edit["start"], edit["end"]
+            lines = self.buffer.lines
+            if not (0 <= start_line < len(lines)
+                    and 0 <= end_line < len(lines)):
+                continue
+            start_py = utf16_to_py_index(lines[start_line], start_col)
+            end_py = utf16_to_py_index(lines[end_line], end_col)
+            new_lines = edit["new_text"].split("\n")
+            merged = ([lines[start_line][:start_py] + new_lines[0]]
+                      + new_lines[1:-1]
+                      + [new_lines[-1] + lines[end_line][end_py:]]
+                      if len(new_lines) > 1 else
+                      [lines[start_line][:start_py]
+                       + new_lines[0]
+                       + lines[end_line][end_py:]])
+            self.buffer.lines[start_line:end_line + 1] = merged
+            if end_line < cursor_y:
+                line_shift += len(merged) - (end_line - start_line + 1)
+        return line_shift
 
     def _lsp_maybe_request_completion(self, prefix, start_x):
         client = getattr(self, "_lsp", None)
@@ -10456,9 +10558,17 @@ class Editor(EditorDrawMixin):
                 error or f"No definition candidates for '{word}'.",
                 timeout=3)
             return
-        definition_re = re.compile(
-            r"^\s*(async\s+def|def|class)\s+" + re.escape(word)
-            + r"\b|^\s*" + re.escape(word) + r"\s*[:=]")
+        spec = language_for_filename(self.filename)
+        if spec is not None and spec.id == "go":
+            definition_re = re.compile(
+                r"^func\s+(\([^)]*\)\s*)?" + re.escape(word)
+                + r"\b|^type\s+" + re.escape(word)
+                + r"\b|^(var|const)\s+" + re.escape(word) + r"\b"
+                + r"|^\s*" + re.escape(word) + r"\s*[:=]")
+        else:
+            definition_re = re.compile(
+                r"^\s*(async\s+def|def|class)\s+" + re.escape(word)
+                + r"\b|^\s*" + re.escape(word) + r"\s*[:=]")
         results = sorted(
             results,
             key=lambda r: (0 if definition_re.search(r[3]) else 1,
@@ -10482,8 +10592,13 @@ class Editor(EditorDrawMixin):
         if self._reject_extra_args(args, "hover"):
             return
         if not self._lsp_active_for(self.current_tab):
-            client = getattr(self, "_lsp", None)
-            reason = client.reason if client else "not available"
+            client = self._lsp_client_for(self.current_tab)
+            if client is not None:
+                reason = client.reason or client.state
+            elif language_for_filename(self.filename) is None:
+                reason = "not supported for this file type"
+            else:
+                reason = "not available"
             self.set_status(f"LSP off: {reason}", timeout=3)
             return
         line = self.buffer.lines[self.cursor_y]
@@ -10497,23 +10612,49 @@ class Editor(EditorDrawMixin):
     def _command_lsp(self, *args):
         if self._reject_extra_args(args, "lsp"):
             return
-        client = getattr(self, "_lsp", None)
-        if client is None:
+        manager = getattr(self, "_lsp", None)
+        if manager is None:
             self.set_status("LSP: not initialized.", timeout=3)
             return
+        if not manager.enabled:
+            self.set_status(
+                "LSP off: disabled in settings "
+                "(setting.json: lsp_enabled)", timeout=4)
+            return
+        client = self._lsp_client_for(self.current_tab)
+        if client is None:
+            spec = language_for_filename(self.filename)
+            if spec is None:
+                self.set_status(
+                    "LSP: Python / Go files only. "
+                    "F12 definition, Alt+H hover.", timeout=4)
+            else:
+                self.set_status(
+                    f"LSP: {spec.display_name} server not started yet.",
+                    timeout=3)
+            return
+        others = [c for c in manager.clients if c is not client]
+        suffix = ""
+        if others:
+            suffix = " | " + ", ".join(
+                f"{c.spec.display_name}: "
+                f"{c.server_name or c.state}" for c in others)
         if client.state == "ready":
             self.set_status(
-                f"LSP: {client.server_name} (Python). "
-                "F12 definition, Alt+H hover.", timeout=4)
+                f"LSP: {client.server_name} "
+                f"({client.spec.display_name}, {client.root_path}). "
+                "F12 definition, Alt+H hover." + suffix, timeout=5)
         elif client.state == "starting":
             self.set_status(
-                f"LSP: starting {client.server_name}...",
-                timeout=3)
+                f"LSP: starting {client.server_name} "
+                f"({client.spec.display_name})..." + suffix,
+                timeout=4)
         else:
             self.set_status(
-                f"LSP off: {client.reason or client.state} "
-                "(setting.json: lsp_enabled / lsp_command)",
-                timeout=4)
+                f"LSP off ({client.spec.display_name}): "
+                f"{client.reason or client.state} "
+                "(setting.json: lsp_enabled / lsp_command)" + suffix,
+                timeout=5)
 
     # --- マクロ記録 ---
     def _record_op(self, op):
@@ -10970,10 +11111,23 @@ class Editor(EditorDrawMixin):
             self._clear_suggestions()
             return False
 
+        # LSP候補の追加編集 (Goの自動import等)。文脈が一致するときだけ。
+        additional_edits = []
+        if getattr(self, "_lsp_completion_edits_context", None) == \
+                (id(self.current_tab), y, start_x, current_word):
+            additional_edits = getattr(
+                self, "_lsp_completion_edits", {}).get(
+                    selected_suggestion) or []
+            if additional_edits and not \
+                    self._lsp_additional_edits_safe(
+                        additional_edits, y, start_x):
+                additional_edits = []
+
         self.save_history()
 
         group = self._snippet_current
-        if group and len(group.get("positions", [])) > 1 \
+        if not additional_edits and group \
+                and len(group.get("positions", [])) > 1 \
                 and self._snippet_group_valid(group):
             # ミラー付きタブストップ編集中ならミラーにも反映する
             py, px, plen = group["positions"][0]
@@ -10992,9 +11146,19 @@ class Editor(EditorDrawMixin):
         prefix = line[:self.cursor_x]
         suffix = line[self.cursor_x:]
         self.buffer.lines[y] = prefix + text_to_insert + suffix
+        new_cursor_x = self.cursor_x + len(text_to_insert)
+
+        # 追加編集 (自動import等) を当て、行ずれ分カーソルを追随させる
+        line_shift = 0
+        if additional_edits:
+            line_shift = self._lsp_apply_additional_edits(
+                additional_edits, y)
+        self._lsp_completion_edits = {}
+        self._lsp_completion_edits_context = None
 
         # カーソルを単語の末尾に移動
-        self.move_cursor(y, self.cursor_x + len(text_to_insert), update_desired_x=True)
+        self.move_cursor(y + line_shift, new_cursor_x,
+                         update_desired_x=True)
         self.modified = True
 
         # 候補表示をリセット
