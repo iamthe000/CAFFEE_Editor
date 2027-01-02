@@ -5337,24 +5337,55 @@ class Editor(EditorDrawMixin):
         部分挿入しないよう、無入力が長く続いた場合は全体を
         破棄する (既定10秒)。
         """
-        text = ""
+        # 1文字ごとの文字列連結・len・endswith・monotonic を避ける。
+        # チャンクはリストへ、長さはカウンタで、終端判定は "~" の
+        # ときだけ、無入力時間は読み取り失敗時 (100ms timeout) に
+        # だけ測る。長いペーストでも線形時間で読み切る。
+        chunks = []
+        total = 0
+        tail = ""
+        idle_since = None
         timeout_sec = getattr(self, "_paste_timeout_sec", 10.0)
-        last_input = time.monotonic()
         try:
             self.stdscr.timeout(100)
             while True:
                 try:
                     ch = self.stdscr.get_wch()
                 except (curses.error, KeyboardInterrupt):
-                    if time.monotonic() - last_input >= timeout_sec:
+                    now = time.monotonic()
+                    if idle_since is None:
+                        # 直前の成功から最大で timeout(100ms) 経って
+                        # いるので、その分を差し引いて無入力開始とする
+                        idle_since = now - 0.1
+                    if now - idle_since >= timeout_sec:
                         return ""
                     continue
-                last_input = time.monotonic()
+                idle_since = None
                 if isinstance(ch, str):
-                    if len(text) < 10_000_000:
-                        text += ch
-                    if text.endswith("\x1b[201~"):
-                        return text[:-6]
+                    if total < 10_000_000:
+                        chunks.append(ch)
+                        total += len(ch)
+                    if ch == "~" and tail == "\x1b[201":
+                        text = "".join(chunks)
+                        # 上限で切り捨てられていなければ終端6文字が
+                        # 末尾にあるので取り除く
+                        if text.endswith("\x1b[201~"):
+                            return text[:-6]
+                        return text
+                    if ch in "\x1b[201~":
+                        tail = (tail + ch)[-5:]
+                    elif len(ch) > 1:
+                        # get_wch は通常1文字だが、複数文字が来ても
+                        # 終端を見逃さない
+                        joined = tail + ch
+                        if joined.endswith("\x1b[201~"):
+                            text = "".join(chunks)
+                            if text.endswith("\x1b[201~"):
+                                return text[:-6]
+                            return text
+                        tail = joined[-5:]
+                    else:
+                        tail = ""
         finally:
             try:
                 self.stdscr.timeout(-1)
@@ -7415,6 +7446,73 @@ class Editor(EditorDrawMixin):
 
     # ==========================================
 
+    def _splice_lines_at_cursor(self, lines_to_insert):
+        """カーソル位置へ行リストを1回のスライス代入で挿入する。
+
+        履歴記録と選択範囲の削除は呼び出し側が事前に行うこと。
+        行ごとの list.insert ループは後ろの行を毎回ずらすため
+        二乗的になる。スライス代入なら1回で済み、_TrackedLines
+        経由で改行コード (line_endings) も同期される。カーソルは
+        挿入末尾へ移動する。
+        """
+        y, x = self.cursor_y, self.cursor_x
+        current_line = self.buffer.lines[y]
+        prefix = current_line[:x]
+        suffix = current_line[x:]
+        if len(lines_to_insert) == 1:
+            self.buffer.lines[y] = prefix + lines_to_insert[0] + suffix
+            self.move_cursor(y, x + len(lines_to_insert[0]),
+                             update_desired_x=True)
+            return
+        new_lines = [prefix + lines_to_insert[0]]
+        new_lines.extend(lines_to_insert[1:-1])
+        new_lines.append(lines_to_insert[-1] + suffix)
+        # 改行コードは従来の行ごと insert ループと同じ結果にする。
+        # スライス代入の _endings_replace_slice は「置き換えた行の
+        # 改行を新しい最終行が継ぐ」規則で、混在改行ファイルでは
+        # 従来 (先頭行が元の改行を保ち、追加行はその改行に揃う)
+        # とずれるため、代入後に該当区間だけ従来規則で上書きする。
+        endings = getattr(self.buffer, "line_endings", None)
+        desired_endings = None
+        if endings is not None and len(endings) == len(
+                self.buffer.lines) and y < len(endings):
+            original = endings[y]
+            if y == len(endings) - 1:
+                if original in _VALID_ENDINGS:
+                    desired_endings = [original] * len(new_lines)
+                else:
+                    # 末尾改行なしの最終行への挿入: 内部の区切りに
+                    # 改行が付き、最終行の "" は保たれる
+                    style = next(
+                        (e for e in endings
+                         if e in _VALID_ENDINGS),
+                        getattr(self.buffer, "newline", "\n"))
+                    desired_endings = [style] * (
+                        len(new_lines) - 1) + [original]
+            else:
+                if original in _VALID_ENDINGS:
+                    style = original
+                else:
+                    style = next(
+                        (endings[i] for i in (y + 1, y + 2)
+                         if i < len(endings)
+                         and endings[i] in _VALID_ENDINGS),
+                        None)
+                    if style is None:
+                        style = next(
+                            (e for e in endings
+                             if e in _VALID_ENDINGS),
+                            getattr(self.buffer, "newline", "\n"))
+                desired_endings = [original] + [style] * (
+                    len(new_lines) - 1)
+        self.buffer.lines[y:y + 1] = new_lines
+        if desired_endings is not None \
+                and len(endings) == len(self.buffer.lines):
+            endings[y:y + len(new_lines)] = desired_endings
+        self.move_cursor(y + len(lines_to_insert) - 1,
+                         len(lines_to_insert[-1]),
+                         update_desired_x=True)
+
     def insert_text(self, text):
         if self.current_tab.read_only:
             self.set_status("This is a read-only buffer.", timeout=2)
@@ -7426,21 +7524,7 @@ class Editor(EditorDrawMixin):
         self._invalidate_transient_state(keep_mark=True)
         self.save_history()
         self._delete_selection_for_input()
-        lines_to_insert = text.split('\n')
-        current_line = self.buffer.lines[self.cursor_y]
-        prefix = current_line[:self.cursor_x]
-        suffix = current_line[self.cursor_x:]
-        if len(lines_to_insert) == 1:
-            self.buffer.lines[self.cursor_y] = prefix + lines_to_insert[0] + suffix
-            self.move_cursor(self.cursor_y, self.cursor_x + len(lines_to_insert[0]))
-        else:
-            self.buffer.lines[self.cursor_y] = prefix + lines_to_insert[0]
-            for i in range(1, len(lines_to_insert) - 1):
-                self.buffer.lines.insert(self.cursor_y + i, lines_to_insert[i])
-            self.buffer.lines.insert(self.cursor_y + len(lines_to_insert) - 1, lines_to_insert[-1] + suffix)
-            new_y = self.cursor_y + len(lines_to_insert) - 1
-            new_x = len(lines_to_insert[-1])
-            self.move_cursor(new_y, new_x)
+        self._splice_lines_at_cursor(text.split('\n'))
         self.modified = True
 
     def _tab_content_state(self, tab):
@@ -8229,6 +8313,189 @@ class Editor(EditorDrawMixin):
         self.move_cursor(start[0], start[1], update_desired_x=True)
         return True
 
+    # --- キューに溜まった本文入力の burst coalescing ---
+    # ブラケットペーストが効かない環境では、ペーストが通常キー
+    # 入力として1文字ずつ届く。そのまま処理すると1文字ごとに
+    # 全再描画・save_history (全行コピー+比較)・補完の全行
+    # スキャン・LSP全文同期が走り、長いペーストが極端に遅い。
+    # 本文への通常文字/Enter/Tab がキューに溜まっているときは
+    # まとめて1回挿入し (undo も1回)、再描画・補完・LSP同期は
+    # メインループ側で完了後に1回だけ行う。
+    # まとめた入力はペーストとして扱う: 自動インデント・括弧の
+    # 自動クローズ・ソフトタブ展開はしない (ブラケットペーストと
+    # 同じ)。キューが空の通常タイピングは従来経路のまま。
+    _BURST_MAX_KEYS = 1_000_000
+
+    def _burst_coalesce_allowed(self, first_text):
+        """burst coalescing してよい状態か (ガード判定)。"""
+        if getattr(self, "active_pane", "editor") != "editor":
+            return False
+        if getattr(self, "search_mode", False):
+            return False
+        if self.current_tab.read_only:
+            return False
+        if getattr(self, "vim_mode", False) \
+                and getattr(self, "vim_state", "insert") != "insert":
+            return False
+        # スニペット編集中はタブストップ/ミラー同期が要る
+        if getattr(self, "_snippet_current", None) is not None \
+                or getattr(self, "_snippet_selection", False) \
+                or getattr(self, "_snippet_tabstops", None):
+            return False
+        # 候補表示中の Enter/Tab は候補確定が優先
+        if first_text in ("\n", "\t") \
+                and getattr(self, "suggestion_active", False):
+            return False
+        # 選択中の Tab は選択行インデント (単一カーソル時)
+        if first_text == "\t" and not self._multi_active():
+            sel = self.get_selection_range()
+            if sel and sel[0] != sel[1]:
+                return False
+        # 先頭キー自体がキーバインド対象なら従来経路へ
+        # (メインループでは振り分け済みだが、直接呼ばれても守る)
+        if first_text == "\n":
+            bound = self._burst_key_bound(KEY_ENTER, None, {}) \
+                or self._burst_key_bound(KEY_RETURN, None, {})
+        elif first_text == "\t":
+            bound = self._burst_key_bound(KEY_TAB, None, {})
+        else:
+            bound = self._burst_key_bound(-1, first_text, {})
+        return not bound
+
+    def _burst_key_bound(self, key_code, char_input, cache):
+        """プラグイン/カスタムキーバインド対象のキーか。
+
+        対象キーは burst に含めず、従来経路で1つずつ処理する。
+        同じ文字が繰り返し現れるので判定結果をキャッシュする。
+        """
+        cache_key = (key_code, char_input)
+        bound = cache.get(cache_key)
+        if bound is not None:
+            return bound
+        code = key_code
+        if (code is None or code == -1) and char_input:
+            code = ord(char_input)
+        bound = code in (getattr(self, "plugin_key_bindings", None)
+                         or {})
+        bindings = getattr(self, "_custom_keybindings", None) or {}
+        if not bound and bindings:
+            bound = any(
+                key_event_matches(parsed, key_code=key_code,
+                                  char_input=char_input)
+                for parsed in bindings.values())
+        if not bound and bindings:
+            bound = default_key_suppressed(
+                bindings, key_code=key_code,
+                char_input=char_input)
+        cache[cache_key] = bound
+        return bound
+
+    @staticmethod
+    def _burst_key_text(key):
+        """キーを本文テキストへ。(テキスト, key_code, char) か None。"""
+        if isinstance(key, str) and len(key) == 1:
+            code = ord(key)
+            if code in (KEY_ENTER, KEY_RETURN):
+                return "\n", code, None
+            if code == KEY_TAB:
+                return "\t", code, None
+            if code >= 32 and code != 127:
+                return key, -1, key
+            return None
+        if isinstance(key, int):
+            if key in (KEY_ENTER, KEY_RETURN):
+                return "\n", key, None
+            if key == KEY_TAB:
+                return "\t", key, None
+        return None
+
+    def _insert_burst_text(self, text):
+        """まとめた本文入力を1回で挿入する (undo 1回)。
+
+        マルチカーソル/矩形では既存の _multi_paste_text の分配
+        規則 (行数とカーソル数が合えば1行ずつ、合わなければ
+        全文を各カーソルへ) をそのまま使う。マクロ記録は
+        再生・保存できるよう全文を1つの text 操作として残す。
+        """
+        if not text:
+            return
+        self._record_op(("text", text))
+        if self._multi_active():
+            self._multi_paste_text(text)
+            return
+        self._invalidate_transient_state(keep_mark=True)
+        self.save_history()
+        self._delete_selection_for_input()
+        self._splice_lines_at_cursor(text.split("\n"))
+        self.modified = True
+        self._update_suggestions()
+
+    def _try_coalesce_burst(self, first_text):
+        """first_text の後ろに溜まった本文入力をまとめて挿入する。
+
+        戻り値: (挿入したか, キューに何かあったか)。
+        キューが空、または本文以外のキーだけだった場合は挿入
+        せず False を返し、呼び出し側が first_text を従来経路で
+        処理する (通常タイピングの挙動は変えない)。本文以外の
+        キーやキーバインド対象キーで止まった場合は、そのキーを
+        保留キーの先頭へ戻して次回ループで従来処理させる。
+        """
+        if not self._burst_coalesce_allowed(first_text):
+            return False, False
+        suggestion_active = bool(
+            getattr(self, "suggestion_active", False))
+        parts = [first_text]
+        bound_cache = {}
+        had_queued = False
+        stop_key = None
+        has_stop_key = False
+        try:
+            self.stdscr.nodelay(True)
+            while len(parts) < self._BURST_MAX_KEYS:
+                try:
+                    key = self._get_wch()
+                except curses.error:
+                    break
+                except KeyboardInterrupt:
+                    # Ctrl+C として次回ループへ回し、集めた分は入れる
+                    stop_key = CTRL_C
+                    has_stop_key = True
+                    had_queued = True
+                    break
+                had_queued = True
+                classified = self._burst_key_text(key)
+                if classified is None:
+                    stop_key = key
+                    has_stop_key = True
+                    break
+                text, key_code, char_input = classified
+                # 候補表示中は Enter/Tab を候補確定に譲る
+                if suggestion_active and text in ("\n", "\t"):
+                    stop_key = key
+                    has_stop_key = True
+                    break
+                if self._burst_key_bound(key_code, char_input,
+                                          bound_cache):
+                    stop_key = key
+                    has_stop_key = True
+                    break
+                parts.append(text)
+        finally:
+            try:
+                self.stdscr.nodelay(False)
+                self.stdscr.timeout(-1)
+            except (curses.error, AttributeError):
+                pass
+        if has_stop_key:
+            pending = getattr(self, "_pending_keys", None)
+            if pending is None:
+                pending = self._pending_keys = []
+            pending.insert(0, stop_key)
+        if len(parts) < 2:
+            return False, had_queued
+        self._insert_burst_text("".join(parts))
+        return True, True
+
     def insert_char_input(self, char_input):
         """通常文字入力。選択範囲があれば置換する。"""
         self._record_op(("text", char_input))
@@ -8543,23 +8810,7 @@ class Editor(EditorDrawMixin):
         self._invalidate_transient_state(keep_mark=True)
         self.save_history()
         self._delete_selection_for_input()
-        current_line = self.buffer.lines[self.cursor_y]
-        prefix = current_line[:self.cursor_x]
-        suffix = current_line[self.cursor_x:]
-
-        if len(self.clipboard) == 1:
-            new_line = prefix + self.clipboard[0] + suffix
-            self.buffer.lines[self.cursor_y] = new_line
-            self.move_cursor(self.cursor_y, self.cursor_x + len(self.clipboard[0]), update_desired_x=True)
-        else:
-            self.buffer.lines[self.cursor_y] = prefix + self.clipboard[0]
-            for i in range(1, len(self.clipboard) - 1):
-                self.buffer.lines.insert(self.cursor_y + i, self.clipboard[i])
-            self.buffer.lines.insert(self.cursor_y + len(self.clipboard) - 1, self.clipboard[-1] + suffix)
-            new_y = self.cursor_y + len(self.clipboard) - 1
-            new_x = len(self.clipboard[-1])
-            self.move_cursor(new_y, new_x, update_desired_x=True)
-            
+        self._splice_lines_at_cursor(list(self.clipboard) or [""])
         self.modified = True
         self.set_status("Pasted from system clipboard.", timeout=2)
 
@@ -8580,21 +8831,7 @@ class Editor(EditorDrawMixin):
         self.save_history()
         self._delete_selection_for_input()
         lines = text.split('\n')
-
-        current_line = self.buffer.lines[self.cursor_y]
-        prefix = current_line[:self.cursor_x]
-        suffix = current_line[self.cursor_x:]
-        
-        if len(lines) == 1:
-            self.buffer.lines[self.cursor_y] = prefix + lines[0] + suffix
-            self.move_cursor(self.cursor_y, self.cursor_x + len(lines[0]), update_desired_x=True)
-        else:
-            self.buffer.lines[self.cursor_y] = prefix + lines[0]
-            for i in range(1, len(lines) - 1):
-                self.buffer.lines.insert(self.cursor_y + i, lines[i])
-            self.buffer.lines.insert(self.cursor_y + len(lines) - 1, lines[-1] + suffix)
-            self.move_cursor(self.cursor_y + len(lines) - 1, len(lines[-1]), update_desired_x=True)
-            
+        self._splice_lines_at_cursor(lines)
         self.modified = True
         self.set_status(f"Pasted {len(lines)} lines from terminal.", timeout=2)
 
@@ -11911,8 +12148,14 @@ class Editor(EditorDrawMixin):
                     if op[0] == "command":
                         lines.append(f'COMMAND "{op[1]}"')
                     elif op[0] == "text":
+                        # burst 入力は改行・タブを含む全文が1操作に
+                        # なるので、保存時もエスケープして1行に保つ
+                        # (読み込み側 _decode_macro_escapes が戻す)
                         escaped = op[1].replace("\\", "\\\\") \
-                            .replace('"', '\\"')
+                            .replace('"', '\\"') \
+                            .replace("\n", "\\n") \
+                            .replace("\t", "\\t") \
+                            .replace("\r", "\\r")
                         lines.append(f'INSERT "{escaped}"')
                     elif op[0] == "enter":
                         lines.append('INSERT "\\n"')
@@ -15285,18 +15528,14 @@ class Editor(EditorDrawMixin):
                 if self.suggestion_active and not self._multi_active():
                     self._apply_suggestion()
                     continue
-                is_burst = False
-                if self.config.get("auto_indent", True):
-                    self.stdscr.nodelay(True)
-                    try:
-                        peek = self.stdscr.get_wch()
-                        try: curses.unget_wch(peek)
-                        except curses.error: pass
-                        is_burst = True
-                    except curses.error:
-                        is_burst = False
-                    self.stdscr.nodelay(False)
-                self.handle_enter_input(is_burst=is_burst)
+                # キューに本文入力が溜まっていればまとめて1回挿入。
+                # 溜まっていなければ通常の Enter (自動インデント)。
+                # 本文以外のキーが溜まっている場合も従来通り
+                # burst として自動インデントを抑える。
+                coalesced, had_queued = \
+                    self._try_coalesce_burst("\n")
+                if not coalesced:
+                    self.handle_enter_input(is_burst=had_queued)
             elif key_code == KEY_TAB:
                 if self._jump_next_tabstop():
                     continue
@@ -15305,12 +15544,18 @@ class Editor(EditorDrawMixin):
                 if self.suggestion_active:
                     self._apply_suggestion()
                     continue
-                self.handle_tab_input()
+                coalesced, _had_queued = \
+                    self._try_coalesce_burst("\t")
+                if not coalesced:
+                    self.handle_tab_input()
 
             elif char_input:
                 if self._snippet_handle_char(char_input):
                     continue
-                self.insert_char_input(char_input)
+                coalesced, _had_queued = \
+                    self._try_coalesce_burst(char_input)
+                if not coalesced:
+                    self.insert_char_input(char_input)
 
 
 def main(stdscr, start_time):
