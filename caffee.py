@@ -10854,6 +10854,18 @@ class Editor(EditorDrawMixin):
     def _word_at_cursor(self):
         if not (0 <= self.cursor_y < len(self.buffer.lines)):
             return ""
+        # 単一行の選択が識別子そのものならそれを単語とする
+        # (カーソルが選択末尾の記号上にあっても拾える)
+        try:
+            sel = self.get_selection_range()
+        except Exception:
+            sel = None
+        if sel and sel[0][0] == sel[1][0] == self.cursor_y \
+                and sel[0] != sel[1]:
+            line0 = self.buffer.lines[self.cursor_y]
+            text = line0[sel[0][1]:sel[1][1]]
+            if text and all(c.isalnum() or c == "_" for c in text):
+                return text
         line = self.buffer.lines[self.cursor_y]
         x = max(0, min(self.cursor_x, len(line)))
         start = x
@@ -10870,10 +10882,9 @@ class Editor(EditorDrawMixin):
         if self._reject_extra_args(args, "definition"):
             return
         word = self._word_at_cursor()
-        if not word:
-            self.set_status("No word at cursor.", timeout=2)
-            return
         if self._lsp_active_for(self.current_tab):
+            # 単語が取れない位置 (記号・空白上) でも、判定は
+            # サーバーに任せて位置だけ渡す
             line = self.buffer.lines[self.cursor_y]
             sent = self._lsp.request_definition(
                 os.path.abspath(self.filename), self.cursor_y,
@@ -10883,8 +10894,13 @@ class Editor(EditorDrawMixin):
                  "y": self.cursor_y, "x": self.cursor_x})
             if sent:
                 self.set_status(
-                    f"LSP: looking up '{word}'...", timeout=3)
+                    f"LSP: looking up '{word}'..." if word
+                    else "LSP: looking up definition...",
+                    timeout=3)
                 return
+        if not word:
+            self.set_status("No word at cursor.", timeout=2)
+            return
         self._definition_grep_fallback(word)
 
     def _definition_grep_fallback(self, word):
@@ -10986,9 +11002,6 @@ class Editor(EditorDrawMixin):
             self.set_status("This is a read-only buffer.", timeout=2)
             return
         word = self._word_at_cursor()
-        if not word:
-            self.set_status("No word at cursor.", timeout=2)
-            return
         if not self._lsp_active_for(self.current_tab):
             self._lsp_unavailable_status("rename")
             return
@@ -11005,9 +11018,15 @@ class Editor(EditorDrawMixin):
                 context["line_text"], context)
             if sent:
                 self.set_status(
-                    f"LSP: checking rename of '{word}'...",
+                    f"LSP: checking rename of '{word}'..."
+                    if word else "LSP: checking rename...",
                     timeout=3)
                 return
+        if not word:
+            # prepareRename が無いサーバーでは、単語が取れない
+            # 位置では初期値を出せないのでここで止める
+            self.set_status("No word at cursor.", timeout=2)
+            return
         self._rename_prompt(context, word)
 
     def _rename_prompt(self, context, placeholder):
@@ -11044,9 +11063,6 @@ class Editor(EditorDrawMixin):
         if self._reject_extra_args(args, "references"):
             return
         word = self._word_at_cursor()
-        if not word:
-            self.set_status("No word at cursor.", timeout=2)
-            return
         if not self._lsp_active_for(self.current_tab):
             self._lsp_unavailable_status("references")
             return
@@ -11058,13 +11074,19 @@ class Editor(EditorDrawMixin):
             return
         context = self._lsp_feature_context(word)
         context["origin"] = self._current_pos()
+        # 単語が取れない位置でも即エラーにせず、位置を渡して
+        # サーバーに判定させる (記号・空白上でも参照が返る
+        # サーバーがある)
         sent = self._lsp.request_references(
             context["path"], self.cursor_y, self.cursor_x,
             context["line_text"], context)
         if sent:
             self.set_status(
-                f"LSP: finding references to '{word}'...",
+                f"LSP: finding references to '{word}'..."
+                if word else "LSP: finding references...",
                 timeout=5)
+        else:
+            self._lsp_unavailable_status("references")
 
     def _command_code_action(self, *args):
         if self._reject_extra_args(args, "codeaction"):
@@ -11347,7 +11369,8 @@ class Editor(EditorDrawMixin):
             word = context.get("word") or ""
             if not targets:
                 self.set_status(
-                    f"No references to '{word}'.", timeout=3)
+                    f"No references to '{word}'." if word
+                    else "No references here.", timeout=3)
                 return True
             items = []
             for path, line, col in targets:
@@ -11369,7 +11392,8 @@ class Editor(EditorDrawMixin):
                 items.append(
                     f"{path}:{line + 1}:{col + 1}: {preview}")
             title = (f"--- References: {word} "
-                     f"({len(targets)} locations)")
+                     f"({len(targets)} locations)" if word else
+                     f"--- References ({len(targets)} locations)")
             idx = self._select_from_list(
                 title, items, return_index=True)
             if idx is None:
@@ -11516,7 +11540,7 @@ class Editor(EditorDrawMixin):
                 self.set_status(
                     "LSP: Python / Go files only. "
                     "F12 definition, Alt+H hover, F2 rename, "
-                "Shift+F12 references, Alt+Enter code action.", timeout=4)
+                "Shift+F12 references, Alt+A code action.", timeout=4)
             else:
                 self.set_status(
                     f"LSP: {spec.display_name} server not started yet.",
@@ -11533,7 +11557,7 @@ class Editor(EditorDrawMixin):
                 f"LSP: {client.server_name} "
                 f"({client.spec.display_name}, {client.root_path}). "
                 "F12 definition, Alt+H hover, F2 rename, "
-                "Shift+F12 references, Alt+Enter code action." + suffix, timeout=5)
+                "Shift+F12 references, Alt+A code action." + suffix, timeout=5)
         elif client.state == "starting":
             self.set_status(
                 f"LSP: starting {client.server_name} "
@@ -13443,7 +13467,9 @@ class Editor(EditorDrawMixin):
             return True
         if self._dispatch_custom_keybinding(alt_char=char):
             return True
-        if char in ("\r", "\n"):
+        if char in ("a", "A", "\r", "\n"):
+            # Alt+A が主キー。Alt+Enter は端末に全画面切替等で
+            # 取られることがあるため別名として残すだけ
             self._command_code_action()
         elif char in ("h", "H"):
             self._command_hover()

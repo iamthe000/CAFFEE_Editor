@@ -55,7 +55,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 - **ビルド&実行** — `Ctrl+B` で、未保存なら保存してから、現在のファイルを統合ターミナルで実行します。拡張子ごとの実行コマンドが17言語・22拡張子分あります（C++の `.cpp`/`.cc`、TypeScriptの `.ts`/`.tsx`、シェルの `.sh`/`.bash`、Kotlinの `.kt`/`.kts`、Elixirの `.ex`/`.exs` はそれぞれ同じコマンドです）。プラグインで追加もできます。
 - **マクロとプラグイン** — 小さなマクロ言語CAFFEINE（後述）と、`~/.caffee_setting/plugins/` のPythonプラグイン。
 - **AIコマンド** — `:gemini`、`:openai`、`:claude` でAIに質問できます。コンテキストとして送られるのは選択範囲がある時だけで、選択がなければプロンプトだけが送られます。バッファ全体は送られません。APIキーが要ります。設定の項を参照。
-- **LSP（PythonとGo）** — 言語サーバー（Python: `basedpyright-langserver`、`pyright-langserver`、`pylsp` の順で検出。Go: `gopls`）が入っていれば、言語ごと・プロジェクトルートごとに自動で使います（PythonとGoのタブを同時に開けば両サーバーが並行して動きます。Goのルートは一番近い `go.work` / `go.mod`、無ければファイルのあるディレクトリ）。Goの補完は候補確定時に自動importの編集も当てます。診断はいつものインライン表示、`F12`（`:definition`）で定義ジャンプ、`Alt+H`（`:hover`）で型・ドキュメントをステータスバーに表示、`F2`（`:rename`）でカーソル位置のシンボルをファイル横断リネーム、`Shift+F12`（`:references`）で参照一覧からジャンプ、`Alt+Enter`（`:codeaction`）でカーソル位置・選択範囲のコードアクション（クイックフィックス、リファクタ、import整理）一覧、補完候補もサーバーから来ます（予測変換が先に出て、サーバーの応答で差し替わります）。リネームとコードアクションの編集は、適用前に全体を検証し、重なりや範囲外があれば何も適用せず中止します。リネームはファイル数・箇所数を確認してから適用し、開いているバッファはその場で編集（undo可、未保存変更は保持）、開いていないファイルはディスクへ書き込みます。ファイルの作成・リネーム・削除を含む編集は未対応で、メッセージを出して中止します。有効な間はステータスバーに `LSP:<サーバー名>` と出ます。サーバーが見つからない言語では、初回だけ「インストールしますか？」と確認します（PythonはPyPIの `python-lsp-server` を専用venvへ、Goは `go install` で `gopls` を。Goの方はGo toolchainが別途必要です）。保存先は `~/.caffee_setting/lsp/<言語>/` で、PATHは汚しません。承諾したときだけダウンロードし、バックグラウンドで入れて、再起動なしで有効になります。断った言語は `lsp_install_declined` に記録され二度と聞かれませんが、`:lsp install [python|go]` で後から入れられます。`:lsp uninstall [python|go]` は管理フォルダのサーバーだけ消します（PATH上の既存サーバーは触りません）。検出順は `lsp_command` 上書き → 管理サーバー → PATH です。サーバーが無い、死んだ、応答しない場合は静かに従来方式（lint・予測変換・grepの定義候補）へ戻り、`LSP:off` と理由が一度だけ出ます（`:lsp` で現在の状態を確認できます）。LSP診断が有効な間は `:lint` / 自動lint は二重表示防止のため動きません。無効化は `"lsp_enabled": false`。サーバー指定の `lsp_command` は、文字列なら従来通りPython用（`"lsp_command": "pyright-langserver --stdio"`）、辞書なら言語別（`"lsp_command": {"python": "pylsp", "go": "gopls"}`。空文字の言語は無効化）です。
+- **LSP（PythonとGo）** — 言語サーバー（Python: `basedpyright-langserver`、`pyright-langserver`、`pylsp` の順で検出。Go: `gopls`）が入っていれば、言語ごと・プロジェクトルートごとに自動で使います（PythonとGoのタブを同時に開けば両サーバーが並行して動きます。Goのルートは一番近い `go.work` / `go.mod`、無ければファイルのあるディレクトリ）。Goの補完は候補確定時に自動importの編集も当てます。診断はいつものインライン表示、`F12`（`:definition`）で定義ジャンプ、`Alt+H`（`:hover`）で型・ドキュメントをステータスバーに表示、`F2`（`:rename`）でカーソル位置のシンボルをファイル横断リネーム、`Shift+F12`（`:references`）で参照一覧からジャンプ、`Alt+A`（`:codeaction`。`Alt+Enter`も別名として使えますが、ターミナルに全画面切替で取られる場合があります）でカーソル位置・選択範囲のコードアクション（クイックフィックス、リファクタ、import整理）一覧、補完候補もサーバーから来ます（予測変換が先に出て、サーバーの応答で差し替わります）。リネームとコードアクションの編集は、適用前に全体を検証し、重なりや範囲外があれば何も適用せず中止します。リネームはファイル数・箇所数を確認してから適用し、開いているバッファはその場で編集（undo可、未保存変更は保持）、開いていないファイルはディスクへ書き込みます。ファイルの作成・リネーム・削除を含む編集は未対応で、メッセージを出して中止します。有効な間はステータスバーに `LSP:<サーバー名>` と出ます。サーバーが見つからない言語では、初回だけ「インストールしますか？」と確認します（PythonはPyPIの `python-lsp-server` を専用venvへ、Goは `go install` で `gopls` を。Goの方はGo toolchainが別途必要です）。保存先は `~/.caffee_setting/lsp/<言語>/` で、PATHは汚しません。承諾したときだけダウンロードし、バックグラウンドで入れて、再起動なしで有効になります。断った言語は `lsp_install_declined` に記録され二度と聞かれませんが、`:lsp install [python|go]` で後から入れられます。`:lsp uninstall [python|go]` は管理フォルダのサーバーだけ消します（PATH上の既存サーバーは触りません）。検出順は `lsp_command` 上書き → 管理サーバー → PATH です。サーバーが無い、死んだ、応答しない場合は静かに従来方式（lint・予測変換・grepの定義候補）へ戻り、`LSP:off` と理由が一度だけ出ます（`:lsp` で現在の状態を確認できます）。LSP診断が有効な間は `:lint` / 自動lint は二重表示防止のため動きません。無効化は `"lsp_enabled": false`。サーバー指定の `lsp_command` は、文字列なら従来通りPython用（`"lsp_command": "pyright-langserver --stdio"`）、辞書なら言語別（`"lsp_command": {"python": "pylsp", "go": "gopls"}`。空文字の言語は無効化）です。
 
 ブレッドクラムバーにはファイルパスと、今いる関数/クラスが出ます。同じ名前はステータスバーにも `fn:<名前>` と出るので（下の `show_current_function` 参照）、ブレッドクラムを切っても消えません。Nerd Fontがあればアイコンもまともに出ます。入っていない場合はインストールを手伝う表示が出ます。
 
@@ -111,7 +111,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 | `F12` / `Alt+H` | LSP定義ジャンプ / ホバー（Python/Go） |
 | `F2` | LSPリネーム（Python/Go。`:rename`） |
 | `Shift+F12` | LSP参照検索（Python/Go。`:references`） |
-| `Alt+Enter` | LSPコードアクション（Python/Go。`:codeaction`） |
+| `Alt+A` | LSPコードアクション（Python/Go。`:codeaction`。`Alt+Enter`は別名だがターミナルに全画面切替で取られる場合あり） |
 | `Ctrl+Alt+↑/↓` | 上下にカーソル追加（マルチカーソル） |
 | `Alt+N` | 単語選択→次の同一単語を追加（マルチカーソル） |
 | `Alt+R` | 矩形選択の開始/終了（矢印で拡張） |
@@ -171,7 +171,7 @@ Python製なので起動は少し遅いです。気になる人はNuitkaでコ�
 | `hover` | | カーソル位置の単語の型・ドキュメント表示（LSP、Python/Go。`Alt+H`） |
 | `rename` | | カーソル位置のシンボルをファイル横断リネーム（LSP、Python/Go。`F2`） |
 | `references` | `refs` | カーソル位置のシンボルの参照一覧とジャンプ（LSP、Python/Go。`Shift+F12`） |
-| `codeaction` | | カーソル位置・選択範囲のコードアクション一覧（LSP、Python/Go。`Alt+Enter`） |
+| `codeaction` | | カーソル位置・選択範囲のコードアクション一覧（LSP、Python/Go。`Alt+A`） |
 | `multicursor [above\|below\|next\|rect\|clear]` | `mc` | マルチカーソル: 上下に追加、次の同一単語を追加、矩形選択、解除（`Ctrl+Alt+↑/↓`、`Alt+N`、`Alt+R`、`Esc` と同じ） |
 | `lsp` | | LSPの状態表示（サーバー名、または使えない理由） |
 | `lsp install [python|go]` / `lsp uninstall [python|go]` | | `~/.caffee_setting/lsp/` 配下の管理サーバーの導入/削除（言語省略時は現在のファイルの言語） |

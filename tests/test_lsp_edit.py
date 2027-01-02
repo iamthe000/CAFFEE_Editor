@@ -549,5 +549,111 @@ class TestEditorWorkspaceEdit(EditorTestCase):
         self.assertIn("LSP off", ed.status_message)
 
 
+class WordAtCursorAndKeyTest(EditorTestCase):
+    """実機報告対応: Alt+A 主キーと、単語が取れない位置でも
+    参照検索/リネームをサーバーに問い合わせること。"""
+
+    def test_word_boundaries(self):
+        ed = make_editor(["value = foo_bar + 1"])
+        for x, expected in [(8, "foo_bar"), (10, "foo_bar"),
+                            (14, "foo_bar"), (15, "foo_bar"),
+                            (7, ""), (0, "value")]:  # 7は単語直前の空白
+            ed.cursor_y, ed.cursor_x = 0, x
+            ed.mark_pos = None
+            self.assertEqual(ed._word_at_cursor(), expected, x)
+
+    def test_word_on_symbols_and_fullwidth(self):
+        ed = make_editor(["foo(bar)", "x = 1", "名前 = 値"])
+        ed.mark_pos = None
+        ed.cursor_y, ed.cursor_x = 0, 3   # '(' の上
+        self.assertEqual(ed._word_at_cursor(), "foo")
+        ed.cursor_y, ed.cursor_x = 0, 8   # 行末
+        self.assertEqual(ed._word_at_cursor(), "")
+        ed.cursor_y, ed.cursor_x = 1, 2   # '=' の上 (両側空白)
+        self.assertEqual(ed._word_at_cursor(), "")
+        ed.cursor_y, ed.cursor_x = 2, 1   # 全角識別子の中
+        self.assertEqual(ed._word_at_cursor(), "名前")
+
+    def test_word_from_selection(self):
+        ed = make_editor(["foo_bar + 1"])
+        ed.mark_pos = (0, 0)
+        ed.cursor_y, ed.cursor_x = 0, 7
+        self.assertEqual(ed._word_at_cursor(), "foo_bar")
+        # 選択が記号を含む場合は通常判定に戻る
+        ed.mark_pos = (0, 0)
+        ed.cursor_x = 9
+        self.assertEqual(ed._word_at_cursor(), "")
+
+    def _stub_lsp(self, ed, prepare=True):
+        calls = []
+
+        class Client:
+            supports_rename = True
+            supports_references = True
+            supports_code_action = True
+            supports_prepare_rename = prepare
+            server_name = "fake"
+
+        class Manager:
+            def request_references(self, *a):
+                calls.append(("references", a))
+                return True
+
+            def request_prepare_rename(self, *a):
+                calls.append(("prepare_rename", a))
+                return True
+
+            def request_definition(self, *a):
+                calls.append(("definition", a))
+                return True
+
+        ed._lsp = Manager()
+        ed._lsp_active_for = lambda tab: True
+        ed._lsp_client_for = lambda tab: Client()
+        return calls
+
+    def test_references_without_word_asks_server(self):
+        ed = make_editor(["x = 1"], filename="/tmp/x.py")
+        calls = self._stub_lsp(ed)
+        ed.mark_pos = None
+        ed.cursor_y, ed.cursor_x = 0, 2  # '=' の上、単語なし
+        ed._command_references()
+        self.assertEqual([c[0] for c in calls], ["references"])
+        self.assertNotIn("No word", ed.status_message)
+
+    def test_rename_without_word_asks_prepare(self):
+        ed = make_editor(["x = 1"], filename="/tmp/x.py")
+        calls = self._stub_lsp(ed, prepare=True)
+        ed.mark_pos = None
+        ed.cursor_y, ed.cursor_x = 0, 2
+        ed._command_rename()
+        self.assertEqual([c[0] for c in calls], ["prepare_rename"])
+        self.assertNotIn("No word", ed.status_message)
+
+    def test_rename_without_word_or_prepare_stops(self):
+        ed = make_editor(["x = 1"], filename="/tmp/x.py")
+        calls = self._stub_lsp(ed, prepare=False)
+        ed.mark_pos = None
+        ed.cursor_y, ed.cursor_x = 0, 2
+        ed._command_rename()
+        self.assertEqual(calls, [])
+        self.assertIn("No word", ed.status_message)
+
+    def test_alt_a_is_code_action_key(self):
+        from caffee_constants import DEFAULT_KEYBINDINGS, VERSION
+        self.assertEqual(
+            DEFAULT_KEYBINDINGS["lsp_code_action"]["key"], "M-a")
+        self.assertEqual(VERSION, "2.17.0b2")
+        ed = make_editor(["x = 1"], filename="/tmp/x.py")
+        seen = []
+        ed._command_code_action = lambda: seen.append(True)
+        ed.active_pane = "editor"
+        ed.search_mode = False
+        ed._custom_keybindings = {}
+        self.assertTrue(ed._dispatch_alt_key("a"))
+        self.assertTrue(ed._dispatch_alt_key("\r"))  # 別名
+        self.assertEqual(len(seen), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

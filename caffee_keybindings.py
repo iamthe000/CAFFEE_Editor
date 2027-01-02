@@ -38,7 +38,7 @@ DEFAULT_ACTION_KEYS = {
     "lsp_hover": None,       # M-h (Alt)
     "lsp_rename": None,      # F2
     "lsp_references": None,  # Shift+F12
-    "lsp_code_action": None, # Alt+Enter
+    "lsp_code_action": None, # M-a (Alt; Alt+Enter alias)
     "multicursor_next": None,  # M-n (Alt)
     "multicursor_rect": None,  # M-r (Alt)
 }
