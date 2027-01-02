@@ -1,7 +1,7 @@
 # caffee.py と caffee_draw.py で共有する定数
 
 EDITOR_NAME = "CAFFEE"
-VERSION = "2.15.0"
+VERSION = "2.16.0"
 
 # --- デフォルトのキーバインディング定義 ---
 DEFAULT_KEYBINDINGS = {
@@ -31,4 +31,6 @@ DEFAULT_KEYBINDINGS = {
     "template": {"key": "^T", "label": "Template"},
     "relative_linenum": {"key": "^U", "label": "RelNum"},
     "split_pane": {"key": "^\\", "label": "Pane"},
+    "lsp_definition": {"key": "F12", "label": "Def"},
+    "lsp_hover": {"key": "M-h", "label": "Hover"},
 }

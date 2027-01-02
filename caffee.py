@@ -34,6 +34,7 @@ import stat
 import tempfile
 import shlex
 import threading
+import queue as queue_module
 
 from caffee_text import (
     char_display_width,
@@ -151,6 +152,13 @@ from caffee_external import (
     diagnostic_inline_text, diagnostics_signature,
     normalize_auto_lint_interval, run_formatter, run_linter)
 from caffee_keybindings import key_event_matches, resolve_keybindings
+from caffee_lsp import (
+    LANGUAGE_REGISTRY, MANAGED_INSTALLERS, LspManager,
+    ManagedInstallError, find_managed_server,
+    install_managed_server, is_lsp_filename,
+    language_for_filename, managed_language_dir,
+    normalize_lsp_command, server_available,
+    uninstall_managed_server, utf16_to_py_index)
 from caffee_navigation import Bookmarks, JumpHistory
 from caffee_project import Gitignore, editorconfig_settings
 from caffee_transform import cleanup_on_save, transform_lines
@@ -466,6 +474,9 @@ DEFAULT_CONFIG = {
     "linters": {}, # 拡張子/言語 -> コマンド (空なら対応言語のデフォルト、""で無効化)
     "show_diagnostics_inline": True, # 診断を編集画面に出すか (重大度色の下線・行末メッセージ・カーソル行はステータスバーにも)
     "auto_lint_interval": 0, # 自動lintの間隔(秒)。0=オフ (デフォルト)。1以上でその秒数ごとに背景でチェックし、結果が変わったときだけ通知
+    "lsp_enabled": True, # LSPを使うか (デフォルトON。Python/Go、サーバーが見つかれば自動で使い、無ければ従来方式)
+    "lsp_command": "", # LSPサーバーコマンドの上書き。文字列ならPython用、{"go": "gopls"} の辞書なら言語別 (空文字の言語は無効化)。空なら自動検出
+    "lsp_install_declined": [], # サーバー自動インストールの確認を断った言語idのリスト (断った言語は二度と聞かない。:lsp install で手動導入は可能)
     "keybindings": {}, # アクション名 -> キー表記 ("^S", "M-q", "F5" 等)
     "check_updates": True, # 起動時にPyPIで新しい正式版を確認するか (成功したら24時間、失敗したら1時間空けて起動し直すまで再確認しない)
     "keep_search_highlight": False, # 検索UIを閉じた後もマッチのハイライトを残すか
@@ -2025,7 +2036,8 @@ class SettingsManager:
         for key, value in self.config.items():
             # dict/list 項目は設定画面では編集できない (setting.jsonで編集)
             if key in ["colors", "displayed_keybindings",
-                       "snippets", "templates"]: continue
+                       "snippets", "templates",
+                       "lsp_install_declined"]: continue
             self.items.append({"key": key, "value": value, "type": "setting"})
 
         # カスタム項目
@@ -2047,7 +2059,8 @@ class SettingsManager:
         keys = {item["key"] for item in self.items}
         if any(k not in keys for k in self.config
                if k not in ("colors", "displayed_keybindings",
-                            "snippets", "templates")):
+                            "snippets", "templates",
+                            "lsp_install_declined")):
             self.refresh_list()
             return
         for item in self.items:
@@ -3288,7 +3301,8 @@ class EditorTab:
         self.encoding = "utf-8"  # 元の文字コード (保存時に同じ符号化で書く)
         self.bom = False
         self.editorconfig = {}  # このファイルに効く EditorConfig 解釈済み設定
-        self.diagnostics = []  # lint 結果 [{path,line,col,message}]
+        self.diagnostics = []  # 診断 [{path,line,col,severity,code,message}] (lint/LSP共用)
+        self._lsp_diagnostics_active = False  # diagnostics がLSP由来か
         self._auto_lint_done_snapshot = None  # 自動lint済みのバッファ状態
         self._auto_lint_error = None  # 自動lintで通知済みのエラー (繰り返し騒がない)
         self._external_notified_mtime = None
@@ -3413,6 +3427,16 @@ class Editor(EditorDrawMixin):
         self._auto_lint_last_check = 0.0 # 自動lintを最後に開始した時刻
         self._auto_lint_running = False # 自動lintスレッド実行中か
         self._pending_auto_lint_result = None # 自動lint完了通知待ち
+        self._lsp = None # LspManager (config読込後に作る。起動は遅延)
+        self._lsp_synced = {} # path -> 同期済みスナップショット
+        self._lsp_completion_key = None # 補完リクエスト済みの文脈
+        self._lsp_reason_shown = {} # (言語,ルート) -> 通知済みのLSP不可理由
+        self._lsp_completion_edits = {} # 候補 -> additionalTextEdits (自動import等)
+        self._lsp_completion_edits_context = None # その候補の文脈
+        self._lsp_install_prompted = set() # このセッションで確認済み/抑制中の言語
+        self._lsp_install_candidate = None # (言語, 検知時刻, スナップショット)
+        self._lsp_installing = set() # インストール実行中の言語
+        self._lsp_install_events = queue_module.Queue() # 進捗/完了通知
         self.tabs = []
         self.active_tab_idx = 0
         self.height, self.width = stdscr.getmaxyx()
@@ -3432,6 +3456,14 @@ class Editor(EditorDrawMixin):
 
         self._custom_keybindings = resolve_keybindings(
             self.config.get("keybindings", {}))
+
+        # LSPマネージャ。サーバー探索・起動は対象ファイルを
+        # 開いたときまで遅延する (起動を待たせない)。
+        self._lsp = LspManager(
+            enabled=bool(self.config.get("lsp_enabled", True)),
+            command_override=self.config.get("lsp_command", ""),
+            root_path=os.getcwd(),
+            managed_dir=self._lsp_managed_dir())
 
         # AI API設定もプラグインより前に読む
         self.ai_api_config, ai_api_error = load_ai_api_config()
@@ -3674,6 +3706,10 @@ class Editor(EditorDrawMixin):
             'format': self._command_format,
             'lint': self._command_lint,
             'problems': self._command_problems,
+            'definition': self._command_definition,
+            'def': self._command_definition,
+            'hover': self._command_hover,
+            'lsp': self._command_lsp,
             'record': self._command_record,
         }
         return self.commands
@@ -4551,6 +4587,8 @@ class Editor(EditorDrawMixin):
             elif k == "enable_predictive_text" and not value:
                 for tab in getattr(self, "tabs", []) or []:
                     self._clear_suggestions(tab)
+            elif k in ("lsp_enabled", "lsp_command"):
+                self._reset_lsp_client()
             elif k == "session_restore":
                 if session_restore_mode(value) == "off":
                     self._session_restore_pending = False
@@ -8955,6 +8993,19 @@ class Editor(EditorDrawMixin):
                 saved_msg += f" ({'; '.join(warnings)})"
             self.set_status(saved_msg, timeout=5 if warnings else 3)
 
+            if is_lsp_filename(filename) \
+                    and getattr(self, "_lsp", None) is not None:
+                _path = os.path.abspath(filename)
+                _snapshot = self._lint_snapshot_key(self.current_tab)
+                self._lsp.mark_saved(
+                    _path,
+                    join_content(
+                        self.buffer.lines, self.current_tab.newline,
+                        self.current_tab.final_newline,
+                        getattr(self.current_tab,
+                                "line_endings", None)),
+                    _snapshot)
+                self._lsp_synced[_path] = _snapshot
             if filename:
                 csv_tab_name = f"csv://{os.path.basename(filename)}"
                 for tab in self.tabs:
@@ -9920,6 +9971,13 @@ class Editor(EditorDrawMixin):
     def _command_lint(self, *args):
         if self._reject_extra_args(args, "lint"):
             return
+        if self._lsp_active_for(self.current_tab):
+            # LSP診断と二重表示しない。lintはLSPが落ちたときの代替。
+            count = len(getattr(self.current_tab, "diagnostics", []))
+            self.set_status(
+                f"LSP diagnostics active ({count} problem(s)). "
+                ":problems for next.", timeout=3)
+            return
         command = command_for(self.config.get("linters", {}),
                               self.filename, self._syntax_name(),
                               defaults=DEFAULT_LINTERS)
@@ -9974,6 +10032,7 @@ class Editor(EditorDrawMixin):
             getattr(tab, "diagnostics", [])) != \
             diagnostics_signature(diagnostics)
         tab.diagnostics = diagnostics
+        tab._lsp_diagnostics_active = False
         if not allow_notify or not is_current:
             return changed and is_current
         if not always_notify and (not changed or self._status_busy()):
@@ -10016,6 +10075,8 @@ class Editor(EditorDrawMixin):
         tab = self.current_tab
         if not tab.filename or getattr(tab, "read_only", False):
             return redraw
+        if self._lsp_active_for(tab):
+            return redraw  # 診断はLSP側。lintと二重に出さない
         snapshot = self._lint_snapshot_key(tab)
         if snapshot == getattr(tab, "_auto_lint_done_snapshot", None):
             return redraw
@@ -10126,6 +10187,8 @@ class Editor(EditorDrawMixin):
         tab = result["tab"]
         if tab not in getattr(self, "tabs", []):
             return False
+        if self._lsp_active_for(tab):
+            return False  # チェック中にLSPが有効化されたら捨てる
         if result["snapshot"] != self._lint_snapshot_key(tab):
             # チェック中に編集された。古い内容への診断は捨て、
             # 次の間隔で新しい内容をチェックする。
@@ -10177,6 +10240,701 @@ class Editor(EditorDrawMixin):
                 f"line {diag['line'] + 1}:{diag['col'] + 1} "
                 f"{diagnostic_inline_text(diag)}",
                 timeout=4)
+
+    # --- LSP (Python / Go。詳細は caffee_lsp.py) ---
+    def _reset_lsp_client(self):
+        """lsp_enabled / lsp_command の変更を反映する。"""
+        enabled = bool(self.config.get("lsp_enabled", True))
+        override = self.config.get("lsp_command", "")
+        manager = getattr(self, "_lsp", None)
+        if manager is not None and manager.enabled == enabled \
+                and manager.command_overrides == \
+                normalize_lsp_command(override):
+            return
+        if manager is not None:
+            try:
+                manager.shutdown()
+            except Exception:
+                pass
+        for tab in getattr(self, "tabs", []) or []:
+            if getattr(tab, "_lsp_diagnostics_active", False):
+                tab.diagnostics = []
+                tab._lsp_diagnostics_active = False
+                tab._auto_lint_done_snapshot = None
+        self._lsp_synced = {}
+        self._lsp_completion_key = None
+        self._lsp_reason_shown = {}
+        self._lsp_completion_edits = {}
+        self._lsp_completion_edits_context = None
+        self._lsp = LspManager(enabled=enabled,
+                               command_override=override,
+                               root_path=os.getcwd(),
+                               managed_dir=self._lsp_managed_dir())
+
+    def _lsp_managed_dir(self):
+        """CAFFEE管理サーバーの保存先 (~/.caffee_setting/lsp)。"""
+        return os.path.join(get_config_dir(), "lsp")
+
+    def _lsp_install_declined(self):
+        declined = self.config.get("lsp_install_declined") or []
+        return {lang for lang in declined if isinstance(lang, str)}
+
+    def _lsp_install_prompt_language(self, tab):
+        """初回インストール確認を出してよい言語id。駄目なら None。
+
+        サーバーが既にある / lsp_command で上書き・無効化されて
+        いる / 断ったことがある / このセッションで確認済み /
+        インストール中、のいずれかなら出さない。
+        """
+        manager = getattr(self, "_lsp", None)
+        if manager is None or not manager.enabled:
+            return None
+        spec = language_for_filename(getattr(tab, "filename", None))
+        if spec is None or spec.id not in MANAGED_INSTALLERS:
+            return None
+        if manager.language_override(spec.id) is not None:
+            return None
+        if spec.id in self._lsp_install_declined():
+            return None
+        if spec.id in getattr(self, "_lsp_install_prompted", set()):
+            return None
+        if spec.id in getattr(self, "_lsp_installing", set()):
+            return None
+        if server_available(spec.id,
+                            managed_dir=self._lsp_managed_dir()):
+            return None
+        return spec.id
+
+    def _maybe_lsp_install_prompt(self):
+        """対象ファイルを開いた初回だけ、導入確認を出す。
+
+        入力中に出してキー入力を奪わないよう、同じタブ・同じ内容・
+        同じカーソル位置で少し落ち着いてから出す。検索UIや他ペイン、
+        補完候補表示中、ステータス表示中は出さない。
+        プロンプトを出したら True。
+        """
+        if getattr(self, "search_mode", False):
+            return False
+        if getattr(self, "active_pane", "editor") != "editor":
+            return False
+        if getattr(self, "suggestion_active", False):
+            return False
+        if self._status_busy():
+            return False
+        tab = self.current_tab
+        if getattr(tab, "read_only", False):
+            return False
+        language_id = self._lsp_install_prompt_language(tab)
+        if language_id is None:
+            self._lsp_install_candidate = None
+            return False
+        if language_id == "go" and not shutil.which("go"):
+            # gopls は公式バイナリ配布が無く go install でしか
+            # 入れられない。toolchain が無い間は確認を出さず、
+            # 一度だけ理由を伝える (断った扱いにはしないので、
+            # Go を入れた後のセッションでは確認が出る)。
+            self._lsp_install_prompted.add(language_id)
+            self._lsp_install_candidate = None
+            self.set_status(
+                "LSP off: gopls is not installed and the Go "
+                "toolchain ('go') was not found. Install Go, "
+                "then run :lsp install go.", timeout=6)
+            return True
+        snapshot = (tab.filename, self.cursor_y, self.cursor_x,
+                    self._lint_snapshot_key(tab))
+        candidate = getattr(self, "_lsp_install_candidate", None)
+        now = time.monotonic()
+        if candidate is None or candidate[0] != language_id \
+                or candidate[2] != snapshot:
+            self._lsp_install_candidate = (language_id, now, snapshot)
+            return False
+        if now - candidate[1] < 0.8:
+            return False
+        self._lsp_install_candidate = None
+        self._lsp_install_prompted.add(language_id)
+        install_spec = MANAGED_INSTALLERS[language_id]
+        dest = managed_language_dir(
+            language_id, self._lsp_managed_dir())
+        answer = self._prompt_for_confirmation(
+            f"Install {install_spec.server_name} "
+            f"({install_spec.source_label}) into {dest}? "
+            f"Runs {install_spec.method_label}. (y/n)")
+        if answer is True:
+            self._start_lsp_install(language_id)
+        elif answer is False:
+            # 断ったら二度と聞かない (永続記録)。
+            declined = sorted(
+                self._lsp_install_declined() | {language_id})
+            self.config["lsp_install_declined"] = declined
+            self._update_and_save_user_config(
+                {"lsp_install_declined": declined})
+            self.set_status(
+                f"LSP: will not ask again for "
+                f"{LANGUAGE_REGISTRY[language_id].display_name}. "
+                f"Run :lsp install {language_id} to install later.",
+                timeout=5)
+        # Esc (None) は今回だけ見送り。次回セッションでまた聞く。
+        return True
+
+    def _start_lsp_install(self, language_id):
+        """管理サーバーをバックグラウンドで入れる。開始したら True。"""
+        installing = getattr(self, "_lsp_installing", None)
+        if installing is None:
+            installing = self._lsp_installing = set()
+        if language_id in installing:
+            self.set_status(
+                f"LSP: {MANAGED_INSTALLERS[language_id].server_name} "
+                "install already running.", timeout=3)
+            return False
+        installing.add(language_id)
+        events = getattr(self, "_lsp_install_events", None)
+        if events is None:
+            events = self._lsp_install_events = queue_module.Queue()
+        managed_dir = self._lsp_managed_dir()
+        server_name = MANAGED_INSTALLERS[language_id].server_name
+
+        def work():
+            try:
+                path = install_managed_server(
+                    language_id, base_dir=managed_dir,
+                    progress=lambda stage: events.put(
+                        ("progress", language_id, stage)))
+                events.put(("done", language_id, path))
+            except ManagedInstallError as e:
+                events.put(("error", language_id, str(e)))
+            except Exception as e:  # 導入失敗でエディタを落とさない
+                events.put(("error", language_id, str(e)))
+
+        threading.Thread(target=work, daemon=True,
+                         name="caffee-lsp-install").start()
+        self.set_status(
+            f"LSP: installing {server_name} in the background...",
+            timeout=5)
+        return True
+
+    def _poll_lsp_install_events(self):
+        """インストール進捗/完了をステータスへ反映。再描画が要れば True。"""
+        events = getattr(self, "_lsp_install_events", None)
+        if events is None:
+            return False
+        redraw = False
+        while True:
+            try:
+                kind, language_id, detail = events.get_nowait()
+            except queue_module.Empty:
+                break
+            redraw = True
+            server_name = MANAGED_INSTALLERS[language_id].server_name
+            if kind == "progress":
+                if not self._status_busy():
+                    self.set_status(
+                        f"LSP: installing {server_name} "
+                        f"({detail})...", timeout=5)
+            elif kind == "done":
+                self._lsp_installing.discard(language_id)
+                # 開いている該当言語ドキュメントで即有効化する。
+                manager = getattr(self, "_lsp", None)
+                if manager is not None:
+                    manager.reset_language(language_id)
+                for tab in getattr(self, "tabs", []) or []:
+                    spec = language_for_filename(tab.filename)
+                    if spec is not None and spec.id == language_id:
+                        self._lsp_synced.pop(
+                            os.path.abspath(tab.filename), None)
+                        if getattr(tab, "_lsp_diagnostics_active",
+                                   False):
+                            tab.diagnostics = []
+                            tab._lsp_diagnostics_active = False
+                            tab._auto_lint_done_snapshot = None
+                for key in list(
+                        getattr(self, "_lsp_reason_shown", {})):
+                    if key[0] == language_id:
+                        del self._lsp_reason_shown[key]
+                self.set_status(
+                    f"LSP: {server_name} installed. "
+                    "It is active now.", timeout=5)
+            else:  # error
+                self._lsp_installing.discard(language_id)
+                self.set_status(
+                    f"LSP: {server_name} install failed: {detail} "
+                    f"(retry with :lsp install {language_id})",
+                    timeout=8)
+        return redraw
+
+    def _lsp_client_for(self, tab):
+        manager = getattr(self, "_lsp", None)
+        if manager is None:
+            return None
+        return manager.client_for_file(
+            getattr(tab, "filename", None), create=False)
+
+    def _lsp_active_for(self, tab):
+        manager = getattr(self, "_lsp", None)
+        return bool(manager and manager.active_for_file(
+            getattr(tab, "filename", None)))
+
+    def _maybe_lsp(self):
+        """メインループから毎回呼ぶ。サーバー起動・同期・結果反映。
+
+        UIをブロックしない。再描画が要れば True。
+        """
+        redraw = self._poll_lsp_install_events()
+        manager = getattr(self, "_lsp", None)
+        if manager is None or not manager.enabled:
+            return redraw
+        tabs = getattr(self, "tabs", []) or []
+        lsp_tabs = [t for t in tabs
+                    if is_lsp_filename(t.filename)
+                    and not getattr(t, "read_only", False)]
+        if not lsp_tabs and not manager.clients:
+            return redraw
+        # 開いている対象タブと同期する (閉じたものは didClose)。
+        # 言語・ルートごとの振り分けはマネージャ側。
+        desired_paths = set()
+        for tab in lsp_tabs:
+            path = os.path.abspath(tab.filename)
+            desired_paths.add(path)
+            manager.ensure_started_for_file(path)
+            snapshot = self._lint_snapshot_key(tab)
+            if self._lsp_synced.get(path) != snapshot:
+                text = join_content(
+                    tab.buffer.lines, tab.newline, tab.final_newline,
+                    getattr(tab, "line_endings", None))
+                manager.set_document(path, text, snapshot)
+                self._lsp_synced[path] = snapshot
+        for path in list(self._lsp_synced):
+            if path not in desired_paths:
+                manager.remove_document(path)
+                del self._lsp_synced[path]
+        for event in manager.poll():
+            redraw = self._lsp_apply_event(event) or redraw
+        # サーバーが無い言語は初回だけ導入確認を出す
+        if self._maybe_lsp_install_prompt():
+            redraw = True
+        # 状態表示の変化と、使えない理由の言語単位・一度だけの通知
+        status_key = tuple(
+            (c.language, c.root_path, c.status_text, c.reason)
+            for c in manager.clients)
+        if status_key != getattr(self, "_lsp_status_cache", None):
+            self._lsp_status_cache = status_key
+            redraw = True
+        current_client = self._lsp_client_for(self.current_tab) \
+            if tabs else None
+        if current_client is not None \
+                and current_client.state in ("unavailable", "failed") \
+                and current_client.reason \
+                and self._lsp_install_prompt_language(
+                    self.current_tab) is None:
+            shown_key = (current_client.language,
+                         current_client.root_path)
+            if self._lsp_reason_shown.get(shown_key) != \
+                    current_client.reason:
+                self._lsp_reason_shown[shown_key] = \
+                    current_client.reason
+                if not self._status_busy():
+                    self.set_status(
+                        f"LSP off: {current_client.reason} "
+                        "(lint / predictive text still work)",
+                        timeout=4)
+                    redraw = True
+        return redraw
+
+    def _lsp_apply_event(self, event):
+        kind = event.get("type")
+        if kind == "diagnostics":
+            path = event.get("path")
+            for tab in getattr(self, "tabs", []) or []:
+                if tab.filename and canonical_path(tab.filename) == \
+                        canonical_path(path):
+                    tab.diagnostics = event.get("diagnostics") or []
+                    tab._lsp_diagnostics_active = True
+                    return tab is self.current_tab
+            return False
+        if kind == "status":
+            if event.get("reason"):
+                # サーバーが落ちた。その言語・ルートの古いLSP診断だけ
+                # 残さず lint へ戻す (他言語には触らない)。
+                manager = getattr(self, "_lsp", None)
+                for tab in getattr(self, "tabs", []) or []:
+                    if not getattr(tab, "_lsp_diagnostics_active",
+                                   False):
+                        continue
+                    spec = language_for_filename(tab.filename)
+                    if spec is None or spec.id != event.get("language"):
+                        continue
+                    if manager is not None and event.get("root") \
+                            and manager.root_for_file(tab.filename) \
+                            != event.get("root"):
+                        continue
+                    tab.diagnostics = []
+                    tab._lsp_diagnostics_active = False
+                    tab._auto_lint_done_snapshot = None
+            return True
+        context = event.get("context") or {}
+        if kind == "completion":
+            return self._lsp_apply_completion(event, context)
+        if kind == "hover":
+            text = event.get("result") or ""
+            if text:
+                self.set_status(text, timeout=6)
+            else:
+                self.set_status("No hover information.", timeout=2)
+            return True
+        if kind == "definition":
+            targets = event.get("result") or []
+            if targets:
+                path, line, col = targets[0]
+                self._record_jump(context.get("origin"))
+                if self._jump_to((path, line, col)):
+                    self._record_jump()
+                    extra = f" (+{len(targets) - 1} more)" \
+                        if len(targets) > 1 else ""
+                    self.set_status(
+                        f"{path}:{line + 1}:{col + 1}{extra}",
+                        timeout=3)
+                return True
+            # 定義が取れなければ従来の grep 候補へ。カーソルが
+            # 動いていたら勝手に画面を奪わない。
+            if context.get("tab_id") == id(self.current_tab) \
+                    and (self.cursor_y, self.cursor_x) == \
+                    (context.get("y"), context.get("x")) \
+                    and context.get("word"):
+                self._definition_grep_fallback(context["word"])
+            else:
+                self.set_status("No definition found.", timeout=2)
+            return True
+        return False
+
+    def _lsp_additional_edits_safe(self, edits, y, start_x):
+        """additionalTextEdits を今のバッファへ当てて安全か。
+
+        編集対象行が範囲外、補完中の単語と重なる、同じ行の単語より
+        後ろを触る (挿入で列がずれる) 場合は安全でない。
+        Go の自動 import は通常これらに当たらない。
+        """
+        lines = self.buffer.lines
+        for edit in edits:
+            (start_line, start_col), (end_line, end_col) = \
+                edit["start"], edit["end"]
+            if not (0 <= start_line < len(lines)
+                    and 0 <= end_line < len(lines)):
+                return False
+            start_py = utf16_to_py_index(lines[start_line], start_col)
+            end_py = utf16_to_py_index(lines[end_line], end_col)
+            if start_line == y and start_py >= start_x:
+                return False
+            if start_line < y < end_line:
+                return False
+            if end_line == y and end_py > start_x:
+                return False
+        return True
+
+    def _lsp_apply_completion(self, event, context):
+        items = event.get("items")
+        if items is None:
+            items = [{"text": text, "additional_edits": []}
+                     for text in (event.get("result") or [])]
+        if not items:
+            return False  # 予測変換の候補をそのまま残す
+        if context.get("tab_id") != id(self.current_tab):
+            return False
+        y, start_x = context.get("y"), context.get("start_x")
+        if y != self.cursor_y \
+                or not (0 <= y < len(self.buffer.lines)):
+            return False
+        line = self.buffer.lines[y]
+        if not (0 <= start_x <= self.cursor_x <= len(line)):
+            return False
+        if line[start_x:self.cursor_x] != context.get("prefix"):
+            return False  # 入力が進んでいたら古い候補は捨てる
+        # 安全に当てられない追加編集を持つ候補は、import なしで
+        # 入って壊れるより候補ごと捨てる。
+        safe_items = [
+            item for item in items
+            if self._lsp_additional_edits_safe(
+                item.get("additional_edits") or [], y, start_x)]
+        if not safe_items:
+            return False
+        candidates = [item["text"] for item in safe_items]
+        merged = list(candidates)
+        for suggestion in self.suggestions:
+            if suggestion not in merged:
+                merged.append(suggestion)
+        self.suggestions = merged[:8]
+        self.suggestion_active = True
+        self.selected_suggestion_idx = 0
+        self.suggestion_word_start = (y, start_x)
+        self._lsp_completion_edits = {
+            item["text"]: item.get("additional_edits") or []
+            for item in safe_items
+            if item.get("additional_edits")}
+        self._lsp_completion_edits_context = (
+            id(self.current_tab), y, start_x, context.get("prefix"))
+        return True
+
+    def _lsp_apply_additional_edits(self, edits, cursor_y):
+        """補完確定時に additionalTextEdits を当てる。
+
+        戻り値はカーソル行のずれ (import 行が増えた分など)。
+        位置は後ろから当てるので、前の編集で後の座標がずれない。
+        """
+        line_shift = 0
+        ordered = sorted(
+            edits, key=lambda e: (e["start"], e["end"]), reverse=True)
+        for edit in ordered:
+            (start_line, start_col), (end_line, end_col) = \
+                edit["start"], edit["end"]
+            lines = self.buffer.lines
+            if not (0 <= start_line < len(lines)
+                    and 0 <= end_line < len(lines)):
+                continue
+            start_py = utf16_to_py_index(lines[start_line], start_col)
+            end_py = utf16_to_py_index(lines[end_line], end_col)
+            new_lines = edit["new_text"].split("\n")
+            merged = ([lines[start_line][:start_py] + new_lines[0]]
+                      + new_lines[1:-1]
+                      + [new_lines[-1] + lines[end_line][end_py:]]
+                      if len(new_lines) > 1 else
+                      [lines[start_line][:start_py]
+                       + new_lines[0]
+                       + lines[end_line][end_py:]])
+            self.buffer.lines[start_line:end_line + 1] = merged
+            if end_line < cursor_y:
+                line_shift += len(merged) - (end_line - start_line + 1)
+        return line_shift
+
+    def _lsp_maybe_request_completion(self, prefix, start_x):
+        client = getattr(self, "_lsp", None)
+        if not self._lsp_active_for(self.current_tab):
+            return
+        key = (id(self.current_tab), self.cursor_y, start_x, prefix,
+               self._lint_snapshot_key(self.current_tab))
+        if key == self._lsp_completion_key:
+            return
+        self._lsp_completion_key = key
+        line = self.buffer.lines[self.cursor_y]
+        client.request_completion(
+            os.path.abspath(self.filename), self.cursor_y,
+            self.cursor_x, line,
+            {"tab_id": id(self.current_tab), "y": self.cursor_y,
+             "start_x": start_x, "prefix": prefix})
+
+    def _word_at_cursor(self):
+        if not (0 <= self.cursor_y < len(self.buffer.lines)):
+            return ""
+        line = self.buffer.lines[self.cursor_y]
+        x = max(0, min(self.cursor_x, len(line)))
+        start = x
+        while start > 0 and (line[start - 1].isalnum()
+                             or line[start - 1] == "_"):
+            start -= 1
+        end = x
+        while end < len(line) and (line[end].isalnum()
+                                   or line[end] == "_"):
+            end += 1
+        return line[start:end]
+
+    def _command_definition(self, *args):
+        if self._reject_extra_args(args, "definition"):
+            return
+        word = self._word_at_cursor()
+        if not word:
+            self.set_status("No word at cursor.", timeout=2)
+            return
+        if self._lsp_active_for(self.current_tab):
+            line = self.buffer.lines[self.cursor_y]
+            sent = self._lsp.request_definition(
+                os.path.abspath(self.filename), self.cursor_y,
+                self.cursor_x, line,
+                {"tab_id": id(self.current_tab),
+                 "origin": self._current_pos(), "word": word,
+                 "y": self.cursor_y, "x": self.cursor_x})
+            if sent:
+                self.set_status(
+                    f"LSP: looking up '{word}'...", timeout=3)
+                return
+        self._definition_grep_fallback(word)
+
+    def _definition_grep_fallback(self, word):
+        """LSPが使えないときの定義候補 (grep)。定義行を先に出す。"""
+        results, truncated, error = grep_search(
+            ".", word, regex=False, case_sensitive=True,
+            whole_word=True,
+            respect_gitignore=self.config.get(
+                "respect_gitignore", True))
+        if not results:
+            self.set_status(
+                error or f"No definition candidates for '{word}'.",
+                timeout=3)
+            return
+        spec = language_for_filename(self.filename)
+        if spec is not None and spec.id == "go":
+            definition_re = re.compile(
+                r"^func\s+(\([^)]*\)\s*)?" + re.escape(word)
+                + r"\b|^type\s+" + re.escape(word)
+                + r"\b|^(var|const)\s+" + re.escape(word) + r"\b"
+                + r"|^\s*" + re.escape(word) + r"\s*[:=]")
+        else:
+            definition_re = re.compile(
+                r"^\s*(async\s+def|def|class)\s+" + re.escape(word)
+                + r"\b|^\s*" + re.escape(word) + r"\s*[:=]")
+        results = sorted(
+            results,
+            key=lambda r: (0 if definition_re.search(r[3]) else 1,
+                           r[0], r[1]))
+        items = [f"{path}:{lineno}:{col + 1}: {text.strip()}"
+                 for path, lineno, col, text in results]
+        title = f"--- Definition candidates: {word} " \
+                f"({len(results)} matches" \
+                + (", truncated)" if truncated else ")")
+        idx = self._select_from_list(title, items, return_index=True)
+        if idx is None:
+            return
+        path, lineno, col, _text = results[idx]
+        self._record_jump()
+        if self._command_open(path):
+            self.move_cursor_to(max(0, lineno - 1), col)
+            self._record_jump()
+            self.set_status(f"{path}:{lineno}:{col + 1}", timeout=3)
+
+    def _command_hover(self, *args):
+        if self._reject_extra_args(args, "hover"):
+            return
+        if not self._lsp_active_for(self.current_tab):
+            client = self._lsp_client_for(self.current_tab)
+            if client is not None:
+                reason = client.reason or client.state
+            elif language_for_filename(self.filename) is None:
+                reason = "not supported for this file type"
+            else:
+                reason = "not available"
+            self.set_status(f"LSP off: {reason}", timeout=3)
+            return
+        line = self.buffer.lines[self.cursor_y]
+        sent = self._lsp.request_hover(
+            os.path.abspath(self.filename), self.cursor_y,
+            self.cursor_x, line,
+            {"tab_id": id(self.current_tab)})
+        if sent:
+            self.set_status("LSP: hover...", timeout=3)
+
+    def _command_lsp_install(self, action, args):
+        """:lsp install/uninstall [python|go]。管理サーバーの手動導入/削除。
+
+        言語省略時は現在のファイルの言語。断った後・失敗後でも
+        明示的に入れ直せる。uninstall は管理フォルダだけ消し、
+        PATH 上の既存サーバーには触らない。
+        """
+        aliases = {"python": "python", "py": "python", "go": "go"}
+        if len(args) > 1:
+            self.set_status(
+                f"Usage: lsp {action} [python|go]", timeout=3)
+            return
+        if args:
+            language_id = aliases.get(args[0].lower())
+            if language_id is None:
+                self.set_status(
+                    f"Usage: lsp {action} [python|go]", timeout=3)
+                return
+        else:
+            spec = language_for_filename(self.filename)
+            if spec is None or spec.id not in MANAGED_INSTALLERS:
+                self.set_status(
+                    f"Usage: lsp {action} [python|go] "
+                    "(or open a Python/Go file)", timeout=4)
+                return
+            language_id = spec.id
+        server_name = MANAGED_INSTALLERS[language_id].server_name
+        if action == "install":
+            # 明示実行なので、断った記録があっても入れる。
+            # 記録自体は残す (確認を再開しないため)。
+            self._start_lsp_install(language_id)
+            return
+        if language_id in getattr(self, "_lsp_installing", set()):
+            self.set_status(
+                f"LSP: {server_name} install is running; "
+                "wait for it to finish.", timeout=4)
+            return
+        try:
+            removed = uninstall_managed_server(
+                language_id, base_dir=self._lsp_managed_dir())
+        except OSError as e:
+            self.set_status(
+                f"LSP: could not remove managed {server_name}: {e}",
+                timeout=5)
+            return
+        if not removed:
+            self.set_status(
+                f"LSP: no managed {server_name} installed "
+                f"({managed_language_dir(language_id, self._lsp_managed_dir())}).",
+                timeout=4)
+            return
+        manager = getattr(self, "_lsp", None)
+        if manager is not None:
+            manager.reset_language(language_id)
+        for tab in getattr(self, "tabs", []) or []:
+            spec = language_for_filename(tab.filename)
+            if spec is not None and spec.id == language_id:
+                self._lsp_synced.pop(
+                    os.path.abspath(tab.filename), None)
+                if getattr(tab, "_lsp_diagnostics_active", False):
+                    tab.diagnostics = []
+                    tab._lsp_diagnostics_active = False
+                    tab._auto_lint_done_snapshot = None
+        self.set_status(
+            f"LSP: managed {server_name} removed.", timeout=4)
+
+    def _command_lsp(self, *args):
+        if args and args[0] in ("install", "uninstall"):
+            self._command_lsp_install(args[0], args[1:])
+            return
+        if self._reject_extra_args(
+                args, "lsp [install|uninstall [python|go]]"):
+            return
+        manager = getattr(self, "_lsp", None)
+        if manager is None:
+            self.set_status("LSP: not initialized.", timeout=3)
+            return
+        if not manager.enabled:
+            self.set_status(
+                "LSP off: disabled in settings "
+                "(setting.json: lsp_enabled)", timeout=4)
+            return
+        client = self._lsp_client_for(self.current_tab)
+        if client is None:
+            spec = language_for_filename(self.filename)
+            if spec is None:
+                self.set_status(
+                    "LSP: Python / Go files only. "
+                    "F12 definition, Alt+H hover.", timeout=4)
+            else:
+                self.set_status(
+                    f"LSP: {spec.display_name} server not started yet.",
+                    timeout=3)
+            return
+        others = [c for c in manager.clients if c is not client]
+        suffix = ""
+        if others:
+            suffix = " | " + ", ".join(
+                f"{c.spec.display_name}: "
+                f"{c.server_name or c.state}" for c in others)
+        if client.state == "ready":
+            self.set_status(
+                f"LSP: {client.server_name} "
+                f"({client.spec.display_name}, {client.root_path}). "
+                "F12 definition, Alt+H hover." + suffix, timeout=5)
+        elif client.state == "starting":
+            self.set_status(
+                f"LSP: starting {client.server_name} "
+                f"({client.spec.display_name})..." + suffix,
+                timeout=4)
+        else:
+            self.set_status(
+                f"LSP off ({client.spec.display_name}): "
+                f"{client.reason or client.state} "
+                f"(:lsp install {client.language} to install, "
+                "setting.json: lsp_enabled / lsp_command)" + suffix,
+                timeout=5)
 
     # --- マクロ記録 ---
     def _record_op(self, op):
@@ -10288,6 +11046,8 @@ class Editor(EditorDrawMixin):
             "template": self._select_and_insert_template,
             "relative_linenum": self.toggle_relative_linenum,
             "split_pane": self.switch_split_pane,
+            "lsp_definition": self._command_definition,
+            "lsp_hover": self._command_hover,
         }
         if action == "mark":
             if self.mark_pos is not None:
@@ -10538,8 +11298,15 @@ class Editor(EditorDrawMixin):
 
     # --- Predictive Text Methods ---
     def _update_suggestions(self):
-        """カーソル位置に基づいて予測変換の候補を更新する (タブ単位)。"""
-        if not self.config.get("enable_predictive_text", False):
+        """カーソル位置に基づいて補完候補を更新する (タブ単位)。
+
+        予測変換を即座に出し、LSPが有効なら裏で候補を取りに行って
+        届いたら差し替える (入力をもたつかせない)。
+        """
+        predictive = bool(
+            self.config.get("enable_predictive_text", False))
+        if not predictive and not self._lsp_active_for(
+                self.current_tab):
             self._clear_suggestions()
             return
         if not (0 <= self.cursor_y < len(self.buffer.lines)):
@@ -10564,15 +11331,16 @@ class Editor(EditorDrawMixin):
             self._clear_suggestions()
             return
 
-        # Scan buffer for suggestions
+        # Scan buffer for suggestions (予測変換。LSP候補は後から差し替え)
         candidates = set()
-        # \b is word boundary, re.escape escapes special characters in the word
-        pattern = re.compile(r'\b' + re.escape(current_word) + r'\w*\b')
-        for buffer_line in self.buffer.lines:
-            for match in pattern.finditer(buffer_line):
-                # 自分自身は候補に含めない
-                if match.group(0) != current_word:
-                    candidates.add(match.group(0))
+        if predictive:
+            # \b is word boundary, re.escape escapes special characters in the word
+            pattern = re.compile(r'\b' + re.escape(current_word) + r'\w*\b')
+            for buffer_line in self.buffer.lines:
+                for match in pattern.finditer(buffer_line):
+                    # 自分自身は候補に含めない
+                    if match.group(0) != current_word:
+                        candidates.add(match.group(0))
 
         # Sort and limit suggestions
         sorted_candidates = sorted(list(candidates))
@@ -10584,6 +11352,7 @@ class Editor(EditorDrawMixin):
             self.suggestion_word_start = (self.cursor_y, start_x)
         else:
             self._clear_suggestions()
+        self._lsp_maybe_request_completion(current_word, start_x)
 
     def _apply_suggestion(self):
         """選択された予測候補を適用する。位置が合わなければ何もしない。"""
@@ -10622,10 +11391,23 @@ class Editor(EditorDrawMixin):
             self._clear_suggestions()
             return False
 
+        # LSP候補の追加編集 (Goの自動import等)。文脈が一致するときだけ。
+        additional_edits = []
+        if getattr(self, "_lsp_completion_edits_context", None) == \
+                (id(self.current_tab), y, start_x, current_word):
+            additional_edits = getattr(
+                self, "_lsp_completion_edits", {}).get(
+                    selected_suggestion) or []
+            if additional_edits and not \
+                    self._lsp_additional_edits_safe(
+                        additional_edits, y, start_x):
+                additional_edits = []
+
         self.save_history()
 
         group = self._snippet_current
-        if group and len(group.get("positions", [])) > 1 \
+        if not additional_edits and group \
+                and len(group.get("positions", [])) > 1 \
                 and self._snippet_group_valid(group):
             # ミラー付きタブストップ編集中ならミラーにも反映する
             py, px, plen = group["positions"][0]
@@ -10644,9 +11426,19 @@ class Editor(EditorDrawMixin):
         prefix = line[:self.cursor_x]
         suffix = line[self.cursor_x:]
         self.buffer.lines[y] = prefix + text_to_insert + suffix
+        new_cursor_x = self.cursor_x + len(text_to_insert)
+
+        # 追加編集 (自動import等) を当て、行ずれ分カーソルを追随させる
+        line_shift = 0
+        if additional_edits:
+            line_shift = self._lsp_apply_additional_edits(
+                additional_edits, y)
+        self._lsp_completion_edits = {}
+        self._lsp_completion_edits_context = None
 
         # カーソルを単語の末尾に移動
-        self.move_cursor(y, self.cursor_x + len(text_to_insert), update_desired_x=True)
+        self.move_cursor(y + line_shift, new_cursor_x,
+                         update_desired_x=True)
         self.modified = True
 
         # 候補表示をリセット
@@ -11692,7 +12484,9 @@ class Editor(EditorDrawMixin):
             return True
         if self._dispatch_custom_keybinding(alt_char=char):
             return True
-        if char == "b":
+        if char in ("h", "H"):
+            self._command_hover()
+        elif char == "b":
             self._move_word(-1)
         elif char == "f":
             self._move_word(1)
@@ -11702,6 +12496,19 @@ class Editor(EditorDrawMixin):
             self._delete_word(1)
         # その他の Alt+文字は消費して捨てる (本文汚染防止)
         return True
+
+    @staticmethod
+    def _csi_fkey(seq):
+        """F1〜F12 の CSI/SS3 シーケンスを番号にする (違えば None)。
+
+        keypad 変換されない端末では F12 等が ESC[24~ の形で来る。
+        """
+        return {
+            "OP": 1, "OQ": 2, "OR": 3, "OS": 4,
+            "[11~": 1, "[12~": 2, "[13~": 3, "[14~": 4,
+            "[15~": 5, "[17~": 6, "[18~": 7, "[19~": 8,
+            "[20~": 9, "[21~": 10, "[23~": 11, "[24~": 12,
+        }.get(seq)
 
     def _dispatch_csi_sequence(self, seq):
         """CSIシーケンスを現在のフォーカス先へ振り分ける。常に消費する。"""
@@ -11724,6 +12531,18 @@ class Editor(EditorDrawMixin):
                 self.terminal.restart()
                 return True
             self._terminal_write("\x1b" + seq)
+            return True
+        fkey = self._csi_fkey(seq)
+        if fkey is not None:
+            if self.active_pane == 'editor' \
+                    and not getattr(self, "search_mode", False):
+                if self._dispatch_custom_keybinding(
+                        key_code=curses.KEY_F1 + fkey - 1):
+                    return True
+                if fkey == 12:
+                    self._command_definition()
+                elif fkey == 6:
+                    self.switch_split_pane()
             return True
         if action is None:
             return True
@@ -12907,6 +13726,8 @@ class Editor(EditorDrawMixin):
                 if self.explorer.maybe_auto_refresh():
                     needs_redraw = True
             self._maybe_autosave()
+            if self._maybe_lsp():
+                needs_redraw = True
             if self._maybe_auto_lint():
                 needs_redraw = True
             if time.time() - self._last_session_save > 2:
@@ -13291,11 +14112,14 @@ class Editor(EditorDrawMixin):
                         curses.KEY_UP, curses.KEY_DOWN,
                         curses.KEY_LEFT, curses.KEY_RIGHT,
                         curses.KEY_HOME, curses.KEY_END,
-                        curses.KEY_PPAGE, curses.KEY_NPAGE):
+                        curses.KEY_PPAGE, curses.KEY_NPAGE,
+                        curses.KEY_F12):
                     self.set_status("This is a read-only buffer.", timeout=2)
                     continue
 
-            if key_code == CTRL_D:
+            if key_code == curses.KEY_F12:
+                self._command_definition()
+            elif key_code == CTRL_D:
                 self.show_diff()
             elif key_code == CTRL_C:
                 self.perform_copy()
@@ -13467,6 +14291,12 @@ def main(stdscr, start_time):
             try:
                 # 終了時点のタブ構成を保存 (復元待ち中は上書きしない)
                 editor._save_session_now()
+            except Exception:
+                pass
+            try:
+                # LSPサーバーを残さない
+                if getattr(editor, "_lsp", None) is not None:
+                    editor._lsp.shutdown()
             except Exception:
                 pass
         # ブラケットペーストモードを無効化

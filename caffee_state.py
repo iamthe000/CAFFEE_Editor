@@ -318,6 +318,17 @@ def sanitize_config(user_config, defaults):
             normalized = normalize_session_restore_value(value)
             if normalized is not None:
                 result[key] = normalized
+        elif key == "lsp_command":
+            # 文字列 (従来通り Python 用) か {言語id: コマンド} の辞書
+            if isinstance(value, str):
+                result[key] = value
+            elif isinstance(value, dict):
+                result[key] = {
+                    language: command
+                    for language, command in value.items()
+                    if isinstance(language, str) and language
+                    and isinstance(command, str)
+                }
         elif key == "snippets":
             if isinstance(value, dict):
                 cleaned = {}
