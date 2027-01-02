@@ -643,7 +643,7 @@ class WordAtCursorAndKeyTest(EditorTestCase):
         from caffee_constants import DEFAULT_KEYBINDINGS, VERSION
         self.assertEqual(
             DEFAULT_KEYBINDINGS["lsp_code_action"]["key"], "M-a")
-        self.assertEqual(VERSION, "2.17.0")
+        self.assertEqual(VERSION, "2.17.1")
         ed = make_editor(["x = 1"], filename="/tmp/x.py")
         seen = []
         ed._command_code_action = lambda: seen.append(True)
