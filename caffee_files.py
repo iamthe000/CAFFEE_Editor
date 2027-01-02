@@ -5,6 +5,8 @@
 """
 import fnmatch
 import os
+import stat
+import tempfile
 
 from caffee_command import parse_command_args_detailed
 from caffee_encoding import decode_bytes
@@ -419,3 +421,86 @@ def unique_backup_name(filename, timestamp, existing=()):
     return name
 
 
+
+
+def write_file_bytes(path, content):
+    """content (bytes) を path へ書く。警告文字列 or None を返す。
+
+    通常保存と LSP 編集 (未オープンファイル) で共通に使う:
+    - symlink はリンク先へ書き、リンク自体を残す
+    - hardlink は同じ inode へ直接書いてリンクを維持する
+    - 既存ファイルの権限 (実行ビット含む) を維持する
+    - 一時ファイルは mkstemp で一意に作る (既存 tmp を上書きしない)
+    - 親ディレクトリが書けない場合は、ファイル自体が書ければ
+      直接上書きし、その旨を警告として返す
+    失敗時は OSError を送出する。
+    """
+    write_path = os.path.realpath(path) if os.path.islink(path) \
+        else path
+    orig_mode = None
+    hard_linked = False
+    if os.path.exists(write_path):
+        try:
+            orig_stat = os.stat(write_path)
+            orig_mode = stat.S_IMODE(orig_stat.st_mode)
+            hard_linked = orig_stat.st_nlink > 1
+        except OSError:
+            orig_mode = None
+    if hard_linked:
+        with open(write_path, "wb") as f:
+            f.write(content)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        return None
+    directory = os.path.dirname(os.path.abspath(write_path))
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=directory, prefix=".caffee-", suffix=".tmp")
+    except OSError as mk_err:
+        if orig_mode is None or not os.access(write_path, os.W_OK):
+            raise OSError(
+                f"cannot create a temporary file in {directory} "
+                f"(directory is not writable?): {mk_err}"
+            ) from mk_err
+        with open(write_path, "wb") as f:
+            f.write(content)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        return (f"saved in place because the directory is "
+                f"not writable ({mk_err})")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        if orig_mode is not None:
+            try:
+                os.chmod(tmp_name, orig_mode)
+            except OSError:
+                pass
+        else:
+            # mkstemp は 0600。新規ファイルは通常の open と
+            # 同じく umask 相当 (0666 & ~umask) にする
+            try:
+                current_umask = os.umask(0)
+                os.umask(current_umask)
+                os.chmod(tmp_name, 0o666 & ~current_umask)
+            except OSError:
+                pass
+        os.replace(tmp_name, write_path)
+    except BaseException:
+        try:
+            os.remove(tmp_name)
+        except OSError:
+            pass
+        raise
+    return None

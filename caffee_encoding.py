@@ -9,10 +9,10 @@ EUC-JP を自動判定する。判定した符号化と BOM の有無を保持�
 # (BOM, encoding名, 表示名)
 _BOMS = (
     (b"\xef\xbb\xbf", "utf-8", "UTF-8 BOM"),
-    (b"\xff\xfe\x00\x00", "utf-32", "UTF-32 LE"),
-    (b"\x00\x00\xfe\xff", "utf-32", "UTF-32 BE"),
-    (b"\xff\xfe", "utf-16", "UTF-16 LE"),
-    (b"\xfe\xff", "utf-16", "UTF-16 BE"),
+    (b"\xff\xfe\x00\x00", "utf-32-le", "UTF-32 LE"),
+    (b"\x00\x00\xfe\xff", "utf-32-be", "UTF-32 BE"),
+    (b"\xff\xfe", "utf-16-le", "UTF-16 LE"),
+    (b"\xfe\xff", "utf-16-be", "UTF-16 BE"),
 )
 
 # EditorConfig の charset 値 → Python codec
@@ -62,14 +62,15 @@ def decode_bytes(raw):
     # NUL を含むものはバイナリとして弾く (UTF-16/32 BOM 付きを除く)
     if b"\x00" in raw[:8192] and not any(
             raw.startswith(bom) for bom, enc, _l in _BOMS
-            if enc in ("utf-16", "utf-32")):
+            if enc.startswith(("utf-16", "utf-32"))):
         raise UnicodeDecodeError(
             "utf-8", raw, 0, 1, "binary data (NUL byte)")
     for bom, encoding, label in _BOMS:
         if raw.startswith(bom):
-            codec = "utf-8" if encoding == "utf-8" else encoding
-            # utf-16/32 codec は BOM を食ってくれる
-            text = raw.decode(codec)
+            # BOM 分を除いてから -le/-be codec で読む。
+            # encoding 名にエンディアンを保持するので、保存時に
+            # BE が LE に化けない。
+            text = raw[len(bom):].decode(encoding)
             if encoding == "utf-8" and text.startswith("\ufeff"):
                 text = text[1:]
             _reject_binary(text, raw)
@@ -101,10 +102,22 @@ def encode_text(text, encoding="utf-8", bom=False):
     その符号化で表せない文字がある場合は UnicodeEncodeError。
     """
     if encoding in ("utf-16", "utf-32"):
-        # codec が BOM を付ける。bom=False の新規保存では付けない
+        # 旧形式の encoding 名 (エンディアン不明) は LE として書く
         if bom:
             return text.encode(encoding)
         return text.encode(encoding + "-le")
+    if encoding in ("utf-16-le", "utf-16-be",
+                    "utf-32-le", "utf-32-be"):
+        raw = text.encode(encoding)
+        if bom:
+            bom_bytes = {
+                "utf-16-le": b"\xff\xfe",
+                "utf-16-be": b"\xfe\xff",
+                "utf-32-le": b"\xff\xfe\x00\x00",
+                "utf-32-be": b"\x00\x00\xfe\xff",
+            }[encoding]
+            raw = bom_bytes + raw
+        return raw
     raw = text.encode(encoding or "utf-8")
     if bom and encoding == "utf-8":
         raw = b"\xef\xbb\xbf" + raw
@@ -130,6 +143,8 @@ def encoding_label(encoding, bom=False):
         "utf-16-le": "UTF-16 LE",
         "utf-16-be": "UTF-16 BE",
         "utf-32": "UTF-32",
+        "utf-32-le": "UTF-32 LE",
+        "utf-32-be": "UTF-32 BE",
         "cp932": "Shift_JIS",
         "euc_jp": "EUC-JP",
         "latin-1": "Latin-1",

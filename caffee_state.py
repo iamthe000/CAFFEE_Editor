@@ -329,6 +329,16 @@ def sanitize_config(user_config, defaults):
                     if isinstance(language, str) and language
                     and isinstance(command, str)
                 }
+        elif key in ("formatters", "linters"):
+            # 言語/拡張子 -> コマンド。false / null / "" は
+            # 「デフォルトも含めて無効」なので落とさず保持する
+            if isinstance(value, dict):
+                result[key] = {
+                    k: v for k, v in value.items()
+                    if isinstance(k, str) and k
+                    and (isinstance(v, str) or v is False
+                         or v is None)
+                }
         elif key == "snippets":
             if isinstance(value, dict):
                 cleaned = {}

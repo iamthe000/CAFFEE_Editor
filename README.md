@@ -238,9 +238,9 @@ Options you'll most likely touch:
 - `use_editorconfig` — read `.editorconfig` for indent width/style, line endings, trailing-whitespace/final-newline rules and charset for new files (default `true`)
 - `auto_reload_external` — when a file changes on disk, reload it automatically if the tab is unmodified; modified tabs just get a notice (default `true`)
 - `trim_trailing_whitespace_on_save` / `ensure_final_newline_on_save` — save-time cleanup (both `false` by default; EditorConfig can turn them on per file)
-- `format_on_save` / `formatters` / `linters` — external tools by extension or language. Supported languages have defaults, so no configuration is needed if the tool is installed: Python ruff, JavaScript/TypeScript/JSON/HTML/CSS/Markdown prettier + eslint/stylelint/htmlhint/markdownlint, C/C++ clang-format + clang-tidy, Go gofmt + go vet, Rust rustfmt + cargo clippy, Java google-java-format, Ruby rubocop, PHP php-cs-fixer + phpstan, shell shfmt + shellcheck, Lua stylua + luacheck, Perl perltidy + perlcritic, Kotlin ktlint, Swift swift-format + swiftlint, Dart dart format/analyze, Elixir mix format + credo, Makefile mbake. A missing tool is only reported, never blocks saving. Override per extension, e.g. `"formatters": {".py": "black -"}`, or disable a default with `""`. Without `{filename}` the buffer goes to stdin and stdout replaces it; with it, the tool rewrites the file. `:format` runs the formatter on demand, `:lint` + `:problems` for diagnostics
+- `format_on_save` / `formatters` / `linters` — external tools by extension or language. Supported languages have defaults, so no configuration is needed if the tool is installed: Python ruff, JavaScript/TypeScript/JSON/HTML/CSS/Markdown prettier + eslint/stylelint/htmlhint/markdownlint, C/C++ clang-format + clang-tidy, Go gofmt + go vet, Rust rustfmt + cargo clippy, Java google-java-format, Ruby rubocop, PHP php-cs-fixer + phpstan, shell shfmt + shellcheck, Lua stylua + luacheck, Perl perltidy + perlcritic, Kotlin ktlint, Swift swift-format + swiftlint, Dart dart format/analyze, Elixir mix format + credo, Makefile mbake. A missing tool is only reported, never blocks saving. Override per extension or language, e.g. `"formatters": {".py": "black -"}` or `"formatters": {"python": "black -"}`, or disable a default with `""`, `false`, or `null`. Without `{filename}` the buffer goes to stdin and stdout replaces it; with it, the tool rewrites the file. `:format` runs the formatter on demand, `:lint` + `:problems` for diagnostics
 - `auto_lint_interval` — automatic lint checking in seconds, e.g. `"auto_lint_interval": 5` (or `:set auto_lint_interval 5`). Default `0` (off). When set, the current file is checked in the background at most once per interval, shortly after editing stops; unsaved changes are checked via a temporary copy next to the file, input is never blocked, and the red message bar only flashes when the results change. Set it back to `0` to turn it off
-- `keybindings` — remap actions, e.g. `"keybindings": {"save": "^S", "quit_editor": "M-q", "search": "F5"}` (`^X`/`Ctrl+X`, `M-x`/`Alt+x`, `F1`–`F12`, single characters)
+- `keybindings` — move an action to another key, e.g. `"keybindings": {"save": "^S", "quit_editor": "M-q", "search": "F5"}` (`^X`/`Ctrl+X`, `M-x`/`Alt+x`, `F1`–`F12`, `S-F12`/`Shift+F12`, single characters). This replaces the default key rather than adding a second one: remapping `save` to `^S` disables `^O` for saving, and the footer shows the new key
 - `lsp_enabled` / `lsp_command` / `lsp_install_declined` — LSP for Python/Go (default on; if no server is found, CAFFEE asks once whether to install one into `~/.caffee_setting/lsp/` — see "What's in it"). `lsp_command` overrides server detection: a string for Python (`"lsp_command": "pylsp"`), or a per-language object (`"lsp_command": {"go": "gopls"}`; an empty string disables that language and suppresses the install prompt). `lsp_install_declined` lists languages whose install prompt you declined (they are never asked again; `:lsp install` still works)
 - Files are read with encoding auto-detection (UTF-8, BOM, Shift_JIS, EUC-JP, UTF-16/32) and saved back in the same encoding; non-UTF-8 shows in the status bar
 
@@ -313,7 +313,7 @@ Where things go:
 - Code that's tightly tied to editor state — tabs, buffers, key handling, commands — lives in the main body, `caffee.py`.
 - Stateless logic that can be tested without a screen goes in a module named after its job. Keep the modules coarse: a handful of purpose-sized files, not one file per feature, and not a catch-all either.
 
-Current layout (17 modules):
+Current layout (19 modules):
 
 | File | What's in it |
 |------|--------------|
@@ -339,7 +339,7 @@ Current layout (17 modules):
 
 Distribution is via pip; that's the main route. Copying by hand works too, but you need all the `caffee_*.py` files next to `caffee.py`, not just the one file.
 
-Tests live in `tests/` (833 at the time of writing). Bug fixes come with a regression test. Run them with `python -m unittest discover -s tests`.
+Tests live in `tests/` (853 at the time of writing). Bug fixes come with a regression test. Run them with `python -m unittest discover -s tests`.
 
 Branch flow: work PRs go to `develop`, and releases are a separate PR from `develop` to `main` (a tag on `main` triggers the PyPI publish). Large features grow on a long-lived beta branch first — small fixes keep landing on `develop` meanwhile and get taken into the beta periodically, and the beta merges back into `develop` once it stabilises.
 
