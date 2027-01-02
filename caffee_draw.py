@@ -1075,6 +1075,12 @@ class EditorDrawMixin:
                     cursor_diags[0]) + extra
 
         pos_info = f" {self.cursor_y + 1}:{self.cursor_x + 1} "
+        _lsp = getattr(self, "_lsp", None)
+        if _lsp is not None and _lsp.enabled:
+            from caffee_lsp import is_lsp_filename
+            if is_lsp_filename(self.filename):
+                pos_info = f" {_lsp.status_text_for(self.filename)} " \
+                    + pos_info
         if self.config.get("show_diagnostics_inline", True):
             _diags = getattr(self.current_tab, "diagnostics", []) or []
             if _diags:

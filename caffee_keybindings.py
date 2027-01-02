@@ -34,6 +34,8 @@ DEFAULT_ACTION_KEYS = {
     "template": 20,        # ^T
     "relative_linenum": 21,  # ^U
     "split_pane": 28,      # ^\
+    "lsp_definition": None,  # F12
+    "lsp_hover": None,       # M-h (Alt)
 }
 
 _CTRL_SPECIALS = {"[": 27, "\\": 28, "]": 29, "^": 30, "_": 31,
