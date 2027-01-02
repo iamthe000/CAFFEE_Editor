@@ -1,7 +1,9 @@
 """LSP (Language Server Protocol) クライアント。
 
-beta は Python と Go。診断・定義ジャンプ・ホバー・補完の
-4機能だけを扱い、リネームやコードアクションは入れない。
+対象は Python と Go。診断・定義ジャンプ・ホバー・補完に加え、
+リネーム・参照検索・コードアクションを扱う。編集を伴う
+WorkspaceEdit は全件を検証してから一括適用し、1件でも不正なら
+何も適用しない (部分適用で壊さない)。
 
 言語ごとの差 (拡張子、languageId、サーバー候補と起動引数、
 ルートマーカー、初期化オプション) は LANGUAGE_REGISTRY に集め、
@@ -387,6 +389,7 @@ def uninstall_managed_server(language_id, base_dir=None):
 
 INITIALIZE_TIMEOUT_SEC = 15.0
 REQUEST_TIMEOUT_SEC = 3.0
+EDIT_REQUEST_TIMEOUT_SEC = 15.0  # リネーム等は大きいプロジェクトで遅い
 COMPLETION_TIMEOUT_SEC = 2.0
 CHANGE_DEBOUNCE_SEC = 0.3
 MAX_FAILURES = 3  # これだけ失敗したらセッション中は諦める
@@ -624,15 +627,29 @@ def convert_diagnostics(path, raw_diagnostics, lines):
         col = utf16_to_py_index(line_text, start.get("character") or 0)
         code = diag.get("code")
         source = diag.get("source")
+        end = rng.get("end") or {}
+        end_line = end.get("line")
+        if not isinstance(end_line, int) or end_line < line_no:
+            end_line = line_no
+        end_text = lines[end_line] if end_line < len(lines) else ""
+        end_col = utf16_to_py_index(
+            end_text, end.get("character") or 0)
         out.append({
             "path": path,
             "line": line_no,
             "col": col,
+            "end_line": end_line,
+            "end_col": max(end_col, col) if end_line == line_no
+            else end_col,
             "severity": _SEVERITY_NAMES.get(diag.get("severity"), "INFO"),
             "code": str(code) if code not in (None, "") else "",
             "message": " ".join(
                 str(diag.get("message") or "").split()),
             "source": str(source) if source else "lsp",
+            # コードアクションの context へそのまま返せるよう、
+            # サーバーから来た診断を保持する (再構成すると
+            # data 等が落ちて quickfix が出なくなるサーバーがある)。
+            "lsp_diagnostic": diag,
         })
     return out
 
@@ -790,6 +807,282 @@ def convert_completion(result, prefix=""):
             for item in convert_completion_items(result, prefix)]
 
 
+# --- WorkspaceEdit (リネーム / コードアクション / applyEdit) ---
+
+MAX_WORKSPACE_EDIT_FILES = 200
+MAX_WORKSPACE_EDITS = 10000
+
+
+def _convert_text_edits(raw_edits, limit=MAX_WORKSPACE_EDITS):
+    """TextEdit のリストを検証済み形式にする。不正なら None。
+
+    戻り値: [{"start": (line, utf16col), "end": (...),
+              "new_text": str}]
+    """
+    if not isinstance(raw_edits, list) or len(raw_edits) > limit:
+        return None
+    edits = []
+    for raw in raw_edits:
+        if not isinstance(raw, dict) \
+                or not isinstance(raw.get("newText"), str):
+            return None
+        rng = raw.get("range") or {}
+        points = []
+        for key in ("start", "end"):
+            point = rng.get(key) or {}
+            line = point.get("line")
+            character = point.get("character")
+            if not isinstance(line, int) or isinstance(line, bool) \
+                    or line < 0 \
+                    or not isinstance(character, int) \
+                    or isinstance(character, bool) or character < 0:
+                return None
+            points.append((line, character))
+        if points[1] < points[0]:
+            return None
+        edits.append({"start": points[0], "end": points[1],
+                      "new_text": raw["newText"]})
+    return edits
+
+
+def parse_workspace_edit(edit):
+    """WorkspaceEdit を {path: [編集...]} にする。
+
+    戻り値: (edits_by_path, error)。error があれば edits は None。
+    changes / documentChanges (versioned 含む) 両対応。
+    create/rename/delete のファイル操作は未対応として error にする
+    (黙って無視すると、サーバーの意図と違う結果になるため)。
+    """
+    if edit is None:
+        return {}, None
+    if not isinstance(edit, dict):
+        return None, "invalid WorkspaceEdit"
+    edits_by_path = {}
+    total = 0
+
+    def add(uri, raw_edits):
+        nonlocal total
+        path = uri_to_path(uri)
+        if not path:
+            return f"unsupported URI in edit: {uri}"
+        edits = _convert_text_edits(raw_edits)
+        if edits is None:
+            return f"invalid text edits for {path}"
+        total += len(edits)
+        if total > MAX_WORKSPACE_EDITS:
+            return "too many edits in WorkspaceEdit"
+        if edits:
+            edits_by_path.setdefault(path, []).extend(edits)
+        return None
+
+    changes = edit.get("changes")
+    if changes is not None:
+        if not isinstance(changes, dict):
+            return None, "invalid WorkspaceEdit.changes"
+        for uri, raw_edits in changes.items():
+            error = add(uri, raw_edits)
+            if error:
+                return None, error
+    document_changes = edit.get("documentChanges")
+    if document_changes is not None:
+        if not isinstance(document_changes, list):
+            return None, "invalid WorkspaceEdit.documentChanges"
+        for change in document_changes:
+            if not isinstance(change, dict):
+                return None, "invalid document change"
+            kind = change.get("kind")
+            if kind in ("create", "rename", "delete"):
+                return None, (
+                    f"file {kind} operations in WorkspaceEdit "
+                    "are not supported")
+            text_document = change.get("textDocument") or {}
+            error = add(text_document.get("uri"),
+                        change.get("edits"))
+            if error:
+                return None, error
+    if len(edits_by_path) > MAX_WORKSPACE_EDIT_FILES:
+        return None, "too many files in WorkspaceEdit"
+    return edits_by_path, None
+
+
+def _utf16_col_to_py_strict(line, column):
+    """UTF-16 列を Python 添字へ。範囲外・文字の途中なら None。"""
+    units = 0
+    for i, ch in enumerate(line):
+        if units == column:
+            return i
+        width = 2 if ord(ch) > 0xFFFF else 1
+        if units < column < units + width:
+            return None  # サロゲートペアの途中
+        units += width
+    return len(line) if units == column else None
+
+
+def _apply_text_edits(lines, edits, final_newline=False):
+    """(new_lines, new_final_newline, error) を返す内部実装。
+
+    バッファの lines は末尾改行を別フラグで持つため、末尾改行が
+    あるファイルでは「最終行の次の行・列0」(EOF) が正当な編集
+    位置になる。pylsp の rope リネームはファイル全体を
+    (0,0)-(行数,0) の置換で返してくるので、これを受け付ける。
+    内部では仮想の空行を足して当て、結果から末尾改行の有無を
+    復元する (編集で末尾改行が増減しても追随する)。
+    """
+    work = list(lines) + ([""] if final_newline else [])
+    converted = []
+    for edit in edits:
+        points = []
+        for line_no, column in (edit["start"], edit["end"]):
+            if not (0 <= line_no < len(work)):
+                return None, final_newline, (
+                    f"edit line {line_no + 1} is out of range")
+            py_col = _utf16_col_to_py_strict(
+                work[line_no], column)
+            if py_col is None:
+                return None, final_newline, (
+                    f"edit column on line {line_no + 1} "
+                    "is out of range")
+            points.append((line_no, py_col))
+        if points[1] < points[0]:
+            return None, final_newline, "edit range is reversed"
+        converted.append((points[0], points[1], edit["new_text"]))
+    ordered = sorted(converted, key=lambda e: (e[0], e[1]))
+    for prev, cur in zip(ordered, ordered[1:]):
+        if cur[0] < prev[1]:
+            return None, final_newline, "edits overlap"
+    new_work = list(work)
+    for (start, end, new_text) in reversed(ordered):
+        start_line, start_col = start
+        end_line, end_col = end
+        parts = new_text.split("\n")
+        if len(parts) == 1:
+            merged = [new_work[start_line][:start_col]
+                      + parts[0]
+                      + new_work[end_line][end_col:]]
+        else:
+            merged = ([new_work[start_line][:start_col]
+                       + parts[0]]
+                      + parts[1:-1]
+                      + [parts[-1]
+                         + new_work[end_line][end_col:]])
+        new_work[start_line:end_line + 1] = merged
+    if len(new_work) > 1 and new_work[-1] == "":
+        return new_work[:-1], True, None
+    return new_work, False, None
+
+
+def apply_text_edits_to_lines(lines, edits, final_newline=False):
+    """検証済み編集を lines へ当てた新しい lines を返す。
+
+    戻り値: (new_lines, error)。範囲外・重なりが1件でもあれば
+    error を返し、何も適用しない (呼び出し側は元のまま)。
+    編集は後ろから当てるので、前の編集で後の座標がずれない。
+    final_newline=True なら EOF (行数, 0) の位置も受け付ける。
+    """
+    new_lines, _final, error = _apply_text_edits(
+        lines, edits, final_newline)
+    return new_lines, error
+
+
+def plan_workspace_edit(edit, lines_for_path):
+    """WorkspaceEdit を全ファイル分検証し、適用計画にする。
+
+    lines_for_path(path) は現在の行リスト、(行リスト, 末尾改行
+    有無) のタプル、または None (読めない) を返す。
+    戻り値: (plan, error)。plan は
+    {path: {"edits": [...], "new_lines": [...],
+            "final_newline": bool}}。
+    1ファイルでも検証に失敗したら全体を中止する。
+    """
+    edits_by_path, error = parse_workspace_edit(edit)
+    if error:
+        return None, error
+    plan = {}
+    for path, edits in edits_by_path.items():
+        current = lines_for_path(path)
+        if current is None:
+            return None, f"cannot read {path}"
+        if isinstance(current, tuple):
+            lines, final_newline = current
+        else:
+            lines, final_newline = current, False
+        new_lines, new_final, error = _apply_text_edits(
+            lines, edits, final_newline)
+        if error:
+            return None, f"{path}: {error}"
+        plan[path] = {"edits": edits, "new_lines": new_lines,
+                      "final_newline": new_final}
+    return plan, None
+
+
+def convert_prepare_rename(result, line_text):
+    """prepareRename 結果を (start_py, end_py, placeholder) にする。
+
+    リネーム不可 (null) なら None。{defaultBehavior: true} の
+    場合は "default" を返す (カーソル位置の単語が対象)。
+    """
+    if result is None:
+        return None
+    if isinstance(result, dict) and result.get("defaultBehavior"):
+        return "default"
+    rng = result.get("range") if isinstance(result, dict) \
+        else None
+    if rng is None and isinstance(result, dict) \
+            and "start" in result:
+        rng = result
+    if not isinstance(rng, dict):
+        return None
+    start = rng.get("start") or {}
+    end = rng.get("end") or {}
+    start_col = start.get("character")
+    end_col = end.get("character")
+    if not isinstance(start_col, int) \
+            or not isinstance(end_col, int):
+        return None
+    start_py = utf16_to_py_index(line_text, start_col)
+    end_py = utf16_to_py_index(line_text, end_col)
+    placeholder = result.get("placeholder") \
+        if isinstance(result, dict) else None
+    if not isinstance(placeholder, str) or not placeholder:
+        placeholder = line_text[start_py:end_py]
+    return (start_py, end_py, placeholder)
+
+
+def convert_code_actions(result):
+    """codeAction 結果を候補リストにする。
+
+    CodeAction と Command の両方を受け付ける。戻り値の各要素:
+    {title, kind, edit, command, raw, is_preferred}
+    edit / command が無いものは codeAction/resolve 対象 (raw 保持)。
+    """
+    actions = []
+    for item in (result or []):
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title")
+        if not isinstance(title, str) or not title:
+            continue
+        command = item.get("command")
+        if isinstance(command, str):
+            # Command 形式 {title, command, arguments}
+            command = {"title": title, "command": command,
+                       "arguments": item.get("arguments") or []}
+        elif not isinstance(command, dict) \
+                or not isinstance(command.get("command"), str):
+            command = None
+        actions.append({
+            "title": title,
+            "kind": item.get("kind") or "",
+            "edit": item.get("edit"),
+            "command": command,
+            "raw": item,
+            "is_preferred": bool(item.get("isPreferred")),
+        })
+    # preferred を先頭へ (サーバーの並びは他は保つ)
+    actions.sort(key=lambda a: 0 if a["is_preferred"] else 1)
+    return actions
+
+
 # --- クライアント本体 ---
 
 class LspClient:
@@ -830,6 +1123,11 @@ class LspClient:
         self._change_due = {}  # uri -> 送信予定時刻
         self._diagnostics = {}  # uri -> [診断...]
         self._shutdown = False
+        self.server_capabilities = {}
+        # workspace/applyEdit をエディタ側で適用するコールバック。
+        # edit -> {"applied": bool, "failureReason": str} を返す。
+        # poll() (メインスレッド) の中から呼ばれる。
+        self.apply_edit_handler = None
 
     # -- 状態表示 --
 
@@ -910,13 +1208,48 @@ class LspClient:
                         "relatedInformation": False,
                     },
                     "definition": {"linkSupport": True},
+                    "references": {"dynamicRegistration": False},
                     "hover": {"contentFormat": ["plaintext",
                                                 "markdown"]},
                     "completion": {
                         "completionItem": {"snippetSupport": False},
                     },
+                    "rename": {
+                        "dynamicRegistration": False,
+                        "prepareSupport": True,
+                        "prepareSupportDefaultBehavior": 1,
+                        "honorsChangeAnnotations": False,
+                    },
+                    "codeAction": {
+                        "dynamicRegistration": False,
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {"valueSet": [
+                                "", "quickfix", "refactor",
+                                "refactor.extract",
+                                "refactor.inline",
+                                "refactor.rewrite", "source",
+                                "source.organizeImports",
+                                "source.fixAll"]}},
+                        "isPreferredSupport": True,
+                        "resolveSupport": {
+                            "properties": ["edit", "command"]},
+                        "dataSupport": True,
+                    },
                 },
-                "workspace": {"configuration": True},
+                "workspace": {
+                    "configuration": True,
+                    "applyEdit": True,
+                    "workspaceEdit": {
+                        "documentChanges": True,
+                        "resourceOperations": [],
+                        "failureHandling": "abort",
+                        "normalizesLineEndings": True,
+                        "changeAnnotationSupport": {
+                            "groupsOnLabel": False},
+                    },
+                    "executeCommand": {
+                        "dynamicRegistration": False},
+                },
             },
             "general": {"positionEncodings": ["utf-16"]},
         }
@@ -1091,6 +1424,118 @@ class LspClient:
             kind="completion", context=context,
             timeout=COMPLETION_TIMEOUT_SEC) is not None
 
+    # -- リネーム / 参照 / コードアクション --
+
+    def _capability(self, name):
+        """サーバー能力の有無。能力が全く返っていない場合は None
+        (不明なので試してみる)。宣言済みで無ければ False。"""
+        if not self.server_capabilities:
+            return None
+        return bool(self.server_capabilities.get(name))
+
+    @property
+    def supports_rename(self):
+        return self._capability("renameProvider") is not False
+
+    @property
+    def supports_prepare_rename(self):
+        provider = self.server_capabilities.get("renameProvider")
+        return isinstance(provider, dict) \
+            and bool(provider.get("prepareProvider"))
+
+    @property
+    def supports_references(self):
+        return self._capability("referencesProvider") is not False
+
+    @property
+    def supports_code_action(self):
+        return self._capability("codeActionProvider") is not False
+
+    @property
+    def supports_code_action_resolve(self):
+        provider = self.server_capabilities.get(
+            "codeActionProvider")
+        return isinstance(provider, dict) \
+            and bool(provider.get("resolveProvider"))
+
+    def request_prepare_rename(self, path, line, col, line_text,
+                               context):
+        if not self.ready:
+            return False
+        self._flush_document(path_to_uri(path))
+        context = dict(context or {})
+        context.setdefault("line_text", line_text)
+        return self._send_request(
+            "textDocument/prepareRename",
+            self._position_params(path, line, col, line_text),
+            kind="prepare_rename", context=context,
+            timeout=EDIT_REQUEST_TIMEOUT_SEC) is not None
+
+    def request_rename(self, path, line, col, line_text, new_name,
+                       context):
+        if not self.ready:
+            return False
+        self._flush_document(path_to_uri(path))
+        params = self._position_params(path, line, col, line_text)
+        params["newName"] = new_name
+        return self._send_request(
+            "textDocument/rename", params,
+            kind="rename", context=context,
+            timeout=EDIT_REQUEST_TIMEOUT_SEC) is not None
+
+    def request_references(self, path, line, col, line_text,
+                           context):
+        if not self.ready:
+            return False
+        self._flush_document(path_to_uri(path))
+        params = self._position_params(path, line, col, line_text)
+        params["context"] = {"includeDeclaration": True}
+        return self._send_request(
+            "textDocument/references", params,
+            kind="references", context=context,
+            timeout=EDIT_REQUEST_TIMEOUT_SEC) is not None
+
+    def request_code_action(self, path, start, end, lines,
+                            diagnostics, context):
+        """start/end は (line, py_col)。diagnostics は生の診断。"""
+        if not self.ready:
+            return False
+        self._flush_document(path_to_uri(path))
+
+        def position(point):
+            line_no, col = point
+            line_text = lines[line_no] \
+                if 0 <= line_no < len(lines) else ""
+            return {"line": line_no,
+                    "character": py_index_to_utf16(line_text, col)}
+
+        return self._send_request(
+            "textDocument/codeAction",
+            {"textDocument": {"uri": path_to_uri(path)},
+             "range": {"start": position(start),
+                       "end": position(end)},
+             "context": {"diagnostics": diagnostics or []}},
+            kind="code_action", context=context,
+            timeout=EDIT_REQUEST_TIMEOUT_SEC) is not None
+
+    def request_code_action_resolve(self, action, context):
+        if not self.ready:
+            return False
+        return self._send_request(
+            "codeAction/resolve", action,
+            kind="code_action_resolve", context=context,
+            timeout=EDIT_REQUEST_TIMEOUT_SEC) is not None
+
+    def request_execute_command(self, command, context):
+        if not self.ready:
+            return False
+        return self._send_request(
+            "workspace/executeCommand",
+            {"command": command.get("command"),
+             "arguments": command.get("arguments") or []},
+            kind="execute_command", context=context,
+            timeout=EDIT_REQUEST_TIMEOUT_SEC) is not None
+
     # -- 受信処理 (メインループから) --
 
     def poll(self):
@@ -1172,6 +1617,9 @@ class LspClient:
             return
         result = message.get("result")
         if kind == "initialize":
+            if isinstance(result, dict) and isinstance(
+                    result.get("capabilities"), dict):
+                self.server_capabilities = result["capabilities"]
             self.state = "ready"
             self.failure_count = 0
             self.reason = ""
@@ -1195,6 +1643,33 @@ class LspClient:
                 "type": "completion", "context": context,
                 "result": [item["text"] for item in items],
                 "items": items})
+        elif kind == "prepare_rename":
+            line_text = context.get("line_text", "")
+            events.append({
+                "type": "prepare_rename", "context": context,
+                "result": convert_prepare_rename(result, line_text)})
+        elif kind == "rename":
+            events.append({"type": "rename", "context": context,
+                           "result": result})
+        elif kind == "references":
+            events.append({
+                "type": "references", "context": context,
+                "result": convert_definition(
+                    result, self._lines_for_path)})
+        elif kind == "code_action":
+            events.append({
+                "type": "code_action", "context": context,
+                "result": convert_code_actions(result)})
+        elif kind == "code_action_resolve":
+            actions = convert_code_actions(
+                [result] if isinstance(result, dict) else [])
+            events.append({
+                "type": "code_action_resolve", "context": context,
+                "result": actions[0] if actions else None})
+        elif kind == "execute_command":
+            events.append({
+                "type": "execute_command", "context": context,
+                "result": result})
 
     def _lines_for_path(self, path):
         lines = self.document_lines(path)
@@ -1210,7 +1685,24 @@ class LspClient:
     def _answer_server_request(self, message):
         method = message.get("method")
         params = message.get("params") or {}
-        if method == "workspace/configuration":
+        if method == "workspace/applyEdit":
+            handler = self.apply_edit_handler
+            if handler is None:
+                result = {"applied": False,
+                          "failureReason":
+                          "applyEdit is not available"}
+            else:
+                try:
+                    outcome = handler(params.get("edit"),
+                                      params.get("label"))
+                except Exception as e:
+                    outcome = {"applied": False,
+                               "failureReason": str(e)}
+                if isinstance(outcome, dict):
+                    result = outcome
+                else:
+                    result = {"applied": bool(outcome)}
+        elif method == "workspace/configuration":
             items = params.get("items") or []
             configuration = self.spec.configuration or {}
             result = [
@@ -1326,6 +1818,7 @@ class LspManager:
         self._clock = clock
         self._clients = {}  # (language_id, root) -> LspClient
         self._document_clients = {}  # path -> (language_id, root)
+        self._apply_edit_handler = None
 
     # -- クライアント取得 --
 
@@ -1353,8 +1846,15 @@ class LspManager:
                 root_path=root, which=self._which,
                 popen=self._popen, clock=self._clock,
                 language=spec, managed_dir=self.managed_dir)
+            client.apply_edit_handler = self._apply_edit_handler
             self._clients[key] = client
         return client
+
+    def set_apply_edit_handler(self, handler):
+        """workspace/applyEdit の適用先を全クライアントへ伝える。"""
+        self._apply_edit_handler = handler
+        for client in self._clients.values():
+            client.apply_edit_handler = handler
 
     @property
     def clients(self):
@@ -1412,6 +1912,40 @@ class LspManager:
         client = self.client_for_file(path, create=False)
         return bool(client and client.request_completion(
             path, line, col, line_text, context))
+
+    def request_prepare_rename(self, path, line, col, line_text,
+                               context):
+        client = self.client_for_file(path, create=False)
+        return bool(client and client.request_prepare_rename(
+            path, line, col, line_text, context))
+
+    def request_rename(self, path, line, col, line_text, new_name,
+                       context):
+        client = self.client_for_file(path, create=False)
+        return bool(client and client.request_rename(
+            path, line, col, line_text, new_name, context))
+
+    def request_references(self, path, line, col, line_text,
+                           context):
+        client = self.client_for_file(path, create=False)
+        return bool(client and client.request_references(
+            path, line, col, line_text, context))
+
+    def request_code_action(self, path, start, end, lines,
+                            diagnostics, context):
+        client = self.client_for_file(path, create=False)
+        return bool(client and client.request_code_action(
+            path, start, end, lines, diagnostics, context))
+
+    def request_code_action_resolve(self, path, action, context):
+        client = self.client_for_file(path, create=False)
+        return bool(client and client.request_code_action_resolve(
+            action, context))
+
+    def request_execute_command(self, path, command, context):
+        client = self.client_for_file(path, create=False)
+        return bool(client and client.request_execute_command(
+            command, context))
 
     # -- イベント集約 --
 
